@@ -24,16 +24,17 @@ The spike stays inside [ADR-0013](adr/0013-http-sync-protocol.md)'s envelope v1:
 
 ## Versions observed in this run
 
-| Component                     | Version observed          | Source                                                              |
-| ----------------------------- | ------------------------- | ------------------------------------------------------------------- |
-| Chromium (Chrome for Testing) | `156.0.8078.4`            | Playwright Core `1.64.1` browser revision `1248`                    |
-| Playwright Core               | `1.64.1`                  | `pkgs.playwright` from `flake.nix`                                  |
-| workerd                       | `1.20261019.1`            | `@cloudflare/vitest-plugin@1.4.6` via `miniflare@5.20261019.1-beta` |
-| Worker compatibility date     | `2026-10-12`              | `apps/api/test/wrangler.test.jsonc`                                 |
-| Vitest                        | `5.0.5`                   | `package.json`                                                      |
-| Node.js                       | `24.22.1`                 | `.node-version` from `nix develop`                                  |
-| pnpm                          | `12.9.0`                  | `package.json` `packageManager`                                     |
-| Host                          | macOS `27.2.1` on `arm64` | local run                                                           |
+| Component                     | Version observed          | Source                                                                                      |
+| ----------------------------- | ------------------------- | ------------------------------------------------------------------------------------------- |
+| Chromium (Chrome for Testing) | `156.0.8078.4`            | Playwright Core `1.64.1` browser revision `1248`                                            |
+| Playwright Core               | `1.64.1`                  | `pkgs.playwright` from `flake.nix`                                                          |
+| workerd                       | `1.20261019.1`            | `@cloudflare/vitest-plugin@1.4.6` via `miniflare@5.20261019.1-beta`                         |
+| Worker compatibility date     | `2026-10-12`              | `apps/api/test/wrangler.test.jsonc`                                                         |
+| Vitest                        | `5.0.5`                   | `package.json`                                                                              |
+| Node.js                       | `24.22.1`                 | `.node-version` from `nix develop`                                                          |
+| pnpm                          | `12.9.0`                  | `package.json` `packageManager`                                                             |
+| Local host                    | macOS `27.2.1` on `arm64` | local run                                                                                   |
+| Linux CI Chromium             | `156.0.8078.4`            | observed in [run 47355617007](https://github.com/beso1225/tanikun/actions/runs/47355617007) |
 
 `pnpm-lock.yaml` also pins `workerd 1.20261012.1` for the packaged Wrangler
 path. This spike does not run the packaged Worker, so the exercised workerd is
@@ -212,10 +213,13 @@ process restart, not a second page in the same context.
 No negative result was observed on this host. The documented fallback for a
 failure remains: re-enrollment, or an explicitly reviewed wrapped-private-key
 fallback, because [#213](https://github.com/beso1225/tanikun/issues/213)'s
-two-profile restart depends on this property. The Linux CI step added in this
-change runs the same test, but this page records only the local macOS arm64
-result. The Linux run is tracked on the pull request and is not recorded in
-this revision.
+two-profile restart depends on this property.
+
+Linux CI ran the same suite on x86_64. In
+[run 47355617007](https://github.com/beso1225/tanikun/actions/runs/47355617007)
+the `linux` job passed the 8 Chromium tests, including the persistent-profile
+restart, and the 8 workerd/D1 tests. The run observed Chromium
+`156.0.8078.4`, the same build as the local host, and its `lint` job passed.
 
 ## Envelope v1 compatibility
 
@@ -397,11 +401,17 @@ Observed on the Darwin arm64 host:
 - `just lint` passed.
 - `nix build path:.#web path:.#api --no-link` built both derivations.
 
+Observed on Linux CI:
+
+- [Run 47355617007](https://github.com/beso1225/tanikun/actions/runs/47355617007)
+  passed `lint` and `linux`. The crypto step passed 8 Chromium tests, including
+  the real browser restart, and 8 workerd/D1 tests at Chromium
+  `156.0.8078.4`.
+
 ## Limitations and handoff
 
-- The browser evidence is local macOS arm64 Chromium. The added Linux CI step
-  has not run at this commit, so the Linux persistent-profile restart is not
-  claimed.
+- The browser evidence covers macOS arm64 and one x86_64 Linux CI run. Neither
+  run is a physical-device, screen-reader, or deployment proof.
 - The pairing identifier and SAS transcript hash are spike strings. No pairing,
   QR, or SAS ceremony is implemented or proven.
 - The key envelope, membership, confirmation, and epoch transition records,
