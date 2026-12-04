@@ -63,6 +63,16 @@ relationship after decoding. IDs are scoped to a document.
 | `payload`          | Base64 string           | Opaque bytes, including the 16-byte authentication tag for AES                           |
 | `server_sequence`  | Absent on append        | Positive safe integer assigned by the server and added on pull                           |
 
+> **Amendment, 2026-12-04 ([#204](https://github.com/beso1225/tanikun/issues/204)).**
+> The `crypto_algorithm` row above is narrowed for session mode by
+> [ADR-0016](0016-phase-6-e2ee.md). `none` remains valid only for the dev-bearer
+> gate and for the sealed plaintext prefix at or below
+> `plaintext_cutoff_seq`; session mode rejects a `none` append. The envelope
+> shape, field set, algorithm set, and AAD are unchanged, so this is a mode
+> policy narrowing and not `/api/v2`. The cutover is specified in
+> [docs/PHASE_6.md](../PHASE_6.md#plaintext-cutover). This note does not rewrite
+> the Phase 4 evidence above.
+
 `aad.api_version` is the integer `1`; other AAD values must equal the envelope.
 AES authenticates the UTF-8 bytes of
 `JSON.stringify([1, document_id, change_id, 1, key_version])` as additional data.
