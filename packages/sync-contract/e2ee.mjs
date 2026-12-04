@@ -25,6 +25,9 @@ export const E2EE_RECORD = Object.freeze({
   SAS_COMMITMENT: "sas-commitment",
   SAS_REVEAL: "sas-reveal",
   SAS_TRANSCRIPT: "sas-transcript",
+  SAS_TRANSCRIPT_BINDING: "sas-transcript-binding",
+  GRANT_MANIFEST: "grant-manifest",
+  SUCCESSOR_KEY: "successor-key",
   WRAP_AAD: "key-wrap",
   MEMBERSHIP: "membership",
   CONFIRMATION: "epoch-confirmation",
@@ -39,6 +42,7 @@ export const E2EE_KEY_INFO = Object.freeze({
   MEMBERSHIP: "membership-key",
   CONFIRMATION: "confirmation-key",
   SAS: "sas-key",
+  GRANT: "grant-key",
 });
 
 export const E2EE_CONTEXTS = Object.freeze(["self", "enrollment", "rotation"]);
@@ -53,11 +57,12 @@ export const E2EE_LIMITS = Object.freeze({
   maxRequestBytes: 4 * 1024 * 1024,
   maxResponseBytes: 8 * 1024 * 1024,
   maxDevices: 10,
-  // Every wrap to a device for an epoch consumes one nonce share. The product
-  // of the share size and the share count stays at or below the NIST SP
-  // 800-38D Section 8.3 aggregate bound for one key: 64 * 2^24 = 2^30.
+  // Only an epoch that a device can still encrypt under consumes a nonce
+  // share. A closed epoch is read-only, so its historical wraps are exempt.
+  // The active epoch reserves one share per eligible encryptor, and
+  // 64 * 2^24 = 2^30 stays inside the NIST SP 800-38D Section 8.3 bound.
   deviceNonceShare: 16777216,
-  maxEpochShares: 64,
+  maxActiveEpochShares: 64,
   nonceBudgetPerKey: 4294967296,
   epochAppendCap: 1073741824,
   epochAppendRotationThreshold: 805306368,
@@ -179,11 +184,15 @@ function requirePublicKey(value, field) {
   return ["P-256", value.x, value.y];
 }
 
+function publicKeysEqual(left, right) {
+  return left[1] === right[1] && left[2] === right[2];
+}
+
 // Rejects every value that JSON cannot encode canonically or that the contract
 // does not use. Strings are printable ASCII, so Unicode normalization and lone
 // surrogates cannot produce two byte strings for one value.
 function assertCanonical(value, field, depth = 0) {
-  if (depth > 8) fail(field);
+  if (depth > 10) fail(field);
   if (value === undefined || value === null) fail(field);
   const type = typeof value;
   if (type === "string") {
@@ -202,9 +211,23 @@ function assertCanonical(value, field, depth = 0) {
   fail(field);
 }
 
+// Copies validated strings into a fresh array so a caller-supplied array with a
+// custom `toJSON` or a mutated prototype cannot serialize a different list from
+// the one that was validated.
 function canonicalBytes(array, field) {
   assertCanonical(array, field);
   return encoder.encode(JSON.stringify(array));
+}
+
+function copyChangeIds(value, field) {
+  if (!Array.isArray(value)) fail(field);
+  const changeIds = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const changeId = value[index];
+    requireHash(changeId, `${field}.${index}`);
+    changeIds.push(changeId);
+  }
+  return changeIds;
 }
 
 export function encodeDeviceIdPreimage(record) {
@@ -274,8 +297,7 @@ export function encodeSasReveal(record) {
   );
 }
 
-export function encodeSasTranscript(record) {
-  const field = "sas_transcript";
+function transcriptArray(record, field) {
   exactObject(
     record,
     [
@@ -308,34 +330,61 @@ export function encodeSasTranscript(record) {
   );
   requireFixedBase64Url(record.new_nonce, 32, `${field}.new_nonce`);
   requireFixedBase64Url(record.trusted_nonce, 32, `${field}.trusted_nonce`);
+  if (record.new_device_id === record.trusted_device_id) {
+    fail(`${field}.trusted_device_id`);
+  }
+  if (
+    record.new_public_key.x === record.trusted_public_key.x &&
+    record.new_public_key.y === record.trusted_public_key.y
+  ) {
+    fail(`${field}.trusted_public_key`);
+  }
+  return [
+    record.document_id,
+    record.pairing_id,
+    record.new_device_id,
+    newPublicKey,
+    record.trusted_device_id,
+    trustedPublicKey,
+    record.new_nonce,
+    record.trusted_nonce,
+  ];
+}
+
+// Input to the six-digit code. The code hash is never stored or uploaded.
+export function encodeSasTranscript(record) {
   return canonicalBytes(
     [
       E2EE_PROTOCOL,
       E2EE_RECORD.SAS_TRANSCRIPT,
-      record.document_id,
-      record.pairing_id,
-      record.new_device_id,
-      newPublicKey,
-      record.trusted_device_id,
-      trustedPublicKey,
-      record.new_nonce,
-      record.trusted_nonce,
+      ...transcriptArray(record, "sas_transcript"),
     ],
-    field,
+    "sas_transcript",
   );
 }
 
-// Converts the SAS transcript MAC into the six digit code. The MAC is
-// HMAC-SHA-256 under the static-static ECDH SAS key over the canonical
-// transcript, so the relay cannot recompute it. The value is the 128-bit MAC
-// prefix modulo 10^6, so the bias is below 2^-100 and is not a security
-// parameter. This is arithmetic, not hashing.
-export function sasCodeFromDigest(digest) {
-  if (!(digest instanceof Uint8Array) || digest.length !== 32) {
-    fail("sas_digest");
+// Public binding stored in the wrap AAD and grant manifest. It is a separate
+// HMAC under the same SAS key, so publishing it never exposes the code hash.
+export function encodeSasTranscriptBinding(record) {
+  return canonicalBytes(
+    [
+      E2EE_PROTOCOL,
+      E2EE_RECORD.SAS_TRANSCRIPT_BINDING,
+      ...transcriptArray(record, "sas_transcript_binding"),
+    ],
+    "sas_transcript_binding",
+  );
+}
+
+// Converts the SAS transcript HMAC into the six digit code. The value is the
+// 128-bit MAC prefix modulo 10^6, so the bias is below 2^-100 and is not a
+// security parameter. This is arithmetic, not hashing.
+export function sasCodeFromTranscriptHash(transcriptHash) {
+  if (!(transcriptHash instanceof Uint8Array) || transcriptHash.length !== 32) {
+    fail("transcript_hash");
   }
   let hex = "";
-  for (const byte of digest.subarray(0, 16)) {
+  for (const byte of transcriptHash.subarray(0, 16)) {
     hex += byte.toString(16).padStart(2, "0");
   }
   const code = BigInt(`0x${hex}`) % 1000000n;
@@ -361,7 +410,7 @@ export function encodeWrapAad(record) {
       "recipient_public_key",
       "ephemeral_public_key",
       "pairing_id",
-      "sas_transcript_hash",
+      "sas_transcript_binding",
     ],
     field,
   );
@@ -393,23 +442,32 @@ export function encodeWrapAad(record) {
   if (record.context === "enrollment") {
     requireFixedBase64Url(record.pairing_id, 16, `${field}.pairing_id`);
     requireFixedBase64Url(
-      record.sas_transcript_hash,
+      record.sas_transcript_binding,
       32,
-      `${field}.sas_transcript_hash`,
+      `${field}.sas_transcript_binding`,
     );
-    if (record.sender_device_id === record.recipient_device_id) {
+    if (
+      record.sender_device_id === record.recipient_device_id ||
+      publicKeysEqual(senderPublicKey, recipientPublicKey)
+    ) {
       fail(`${field}.recipient_device_id`);
     }
   } else {
     if (record.pairing_id !== "") fail(`${field}.pairing_id`);
-    if (record.sas_transcript_hash !== "") {
-      fail(`${field}.sas_transcript_hash`);
+    if (record.sas_transcript_binding !== "") {
+      fail(`${field}.sas_transcript_binding`);
     }
     if (
       record.context === "self" &&
       (record.sender_device_id !== record.recipient_device_id ||
-        senderPublicKey[1] !== recipientPublicKey[1] ||
-        senderPublicKey[2] !== recipientPublicKey[2])
+        !publicKeysEqual(senderPublicKey, recipientPublicKey))
+    ) {
+      fail(`${field}.recipient_device_id`);
+    }
+    if (
+      record.context === "rotation" &&
+      record.sender_device_id === record.recipient_device_id &&
+      !publicKeysEqual(senderPublicKey, recipientPublicKey)
     ) {
       fail(`${field}.recipient_device_id`);
     }
@@ -428,7 +486,7 @@ export function encodeWrapAad(record) {
       recipientPublicKey,
       ephemeralPublicKey,
       record.pairing_id,
-      record.sas_transcript_hash,
+      record.sas_transcript_binding,
     ],
     field,
   );
@@ -589,6 +647,7 @@ export function encodeEpochTransition(record) {
       "rotation_id",
       "roster_hash_from",
       "roster_hash_to",
+      "successor_key_commitment",
     ],
     field,
   );
@@ -605,6 +664,11 @@ export function encodeEpochTransition(record) {
     `${field}.roster_hash_from`,
   );
   requireFixedBase64Url(record.roster_hash_to, 32, `${field}.roster_hash_to`);
+  requireFixedBase64Url(
+    record.successor_key_commitment,
+    32,
+    `${field}.successor_key_commitment`,
+  );
   return canonicalBytes(
     [
       E2EE_PROTOCOL,
@@ -615,6 +679,7 @@ export function encodeEpochTransition(record) {
       record.rotation_id,
       record.roster_hash_from,
       record.roster_hash_to,
+      record.successor_key_commitment,
     ],
     field,
   );
@@ -631,6 +696,7 @@ export function validateEpochTransition(record) {
       "rotation_id",
       "roster_hash_from",
       "roster_hash_to",
+      "successor_key_commitment",
     ],
     "transition",
   );
@@ -638,6 +704,27 @@ export function validateEpochTransition(record) {
   requireFixedBase64Url(mac_from, 32, "transition.mac_from");
   requireFixedBase64Url(mac_to, 32, "transition.mac_to");
   return record;
+}
+
+// Old-epoch holders authenticate the exact successor DEK under the membership
+// key they already trust. A relay that substitutes the successor key cannot
+// produce this commitment, and `mac_from` already covers it.
+export function encodeSuccessorKeyCommitment(record) {
+  const field = "successor_key";
+  exactObject(record, ["document_id", "key_version", "dek"], field);
+  requireUuid(record.document_id, `${field}.document_id`);
+  requireEpoch(record.key_version, `${field}.key_version`);
+  requireFixedBase64Url(record.dek, 32, `${field}.dek`);
+  return canonicalBytes(
+    [
+      E2EE_PROTOCOL,
+      E2EE_RECORD.SUCCESSOR_KEY,
+      record.document_id,
+      record.key_version,
+      record.dek,
+    ],
+    field,
+  );
 }
 
 export function encodeRoster(record) {
@@ -697,16 +784,14 @@ export function encodePlaintextPrefix(record) {
   if (record.change_ids.length !== record.plaintext_cutoff_seq) {
     fail(`${field}.change_ids`);
   }
-  for (const changeId of record.change_ids) {
-    requireHash(changeId, `${field}.change_ids`);
-  }
+  const changeIds = copyChangeIds(record.change_ids, `${field}.change_ids`);
   return canonicalBytes(
     [
       E2EE_PROTOCOL,
       E2EE_RECORD.PLAINTEXT_PREFIX,
       record.document_id,
       record.plaintext_cutoff_seq,
-      record.change_ids,
+      changeIds,
     ],
     field,
   );
@@ -725,12 +810,19 @@ export function confirmationHkdfInfo(record) {
 }
 
 export function sasHkdfInfo(record) {
-  const field = "sas_key_info";
+  return pairingKeyInfo(E2EE_KEY_INFO.SAS, record, "sas_key_info");
+}
+
+export function grantHkdfInfo(record) {
+  return pairingKeyInfo(E2EE_KEY_INFO.GRANT, record, "grant_key_info");
+}
+
+function pairingKeyInfo(label, record, field) {
   exactObject(record, ["document_id", "pairing_id"], field);
   requireUuid(record.document_id, `${field}.document_id`);
   requireFixedBase64Url(record.pairing_id, 16, `${field}.pairing_id`);
   return canonicalBytes(
-    [E2EE_PROTOCOL, E2EE_KEY_INFO.SAS, record.document_id, record.pairing_id],
+    [E2EE_PROTOCOL, label, record.document_id, record.pairing_id],
     field,
   );
 }
@@ -766,7 +858,7 @@ export function validateKeyEnvelope(record) {
       "nonce",
       "wrapped_key",
       "pairing_id",
-      "sas_transcript_hash",
+      "sas_transcript_binding",
     ],
     field,
   );
@@ -790,11 +882,319 @@ export function validateKeyEnvelope(record) {
     recipient_public_key: record.recipient_public_key,
     ephemeral_public_key: record.ephemeral_public_key,
     pairing_id: record.pairing_id,
-    sas_transcript_hash: record.sas_transcript_hash,
+    sas_transcript_binding: record.sas_transcript_binding,
   });
   requireFixedBase64Url(record.hkdf_salt, 32, `${field}.hkdf_salt`);
   requireFixedBase64Url(record.nonce, 12, `${field}.nonce`);
   requireFixedBase64Url(record.wrapped_key, 48, `${field}.wrapped_key`);
+  return record;
+}
+
+// The complete ordered grant. The trusted device signs it with the SAS-derived
+// grant key; the new device verifies that MAC before it trusts any wrap,
+// confirmation, or membership in the grant. A relay that swaps a wrap and its
+// records together still fails the MAC.
+export function encodeGrantManifest(record) {
+  const field = "grant_manifest";
+  exactObject(
+    record,
+    [
+      "document_id",
+      "pairing_id",
+      "base_key_version",
+      "base_rotation_id",
+      "base_roster_hash",
+      "proposed_roster_hash",
+      "new_device_id",
+      "new_public_key",
+      "trusted_device_id",
+      "trusted_public_key",
+      "sas_transcript_binding",
+      "wraps",
+      "memberships",
+      "confirmations",
+    ],
+    field,
+  );
+  requireUuid(record.document_id, `${field}.document_id`);
+  requireFixedBase64Url(record.pairing_id, 16, `${field}.pairing_id`);
+  requireEpoch(record.base_key_version, `${field}.base_key_version`);
+  if (record.base_key_version === 1) {
+    if (record.base_rotation_id !== "") fail(`${field}.base_rotation_id`);
+  } else {
+    requireFixedBase64Url(
+      record.base_rotation_id,
+      16,
+      `${field}.base_rotation_id`,
+    );
+  }
+  requireFixedBase64Url(
+    record.base_roster_hash,
+    32,
+    `${field}.base_roster_hash`,
+  );
+  requireFixedBase64Url(
+    record.proposed_roster_hash,
+    32,
+    `${field}.proposed_roster_hash`,
+  );
+  requireFixedBase64Url(record.new_device_id, 32, `${field}.new_device_id`);
+  const newPublicKey = requirePublicKey(
+    record.new_public_key,
+    `${field}.new_public_key`,
+  );
+  requireFixedBase64Url(
+    record.trusted_device_id,
+    32,
+    `${field}.trusted_device_id`,
+  );
+  const trustedPublicKey = requirePublicKey(
+    record.trusted_public_key,
+    `${field}.trusted_public_key`,
+  );
+  if (
+    record.new_device_id === record.trusted_device_id ||
+    publicKeysEqual(newPublicKey, trustedPublicKey)
+  ) {
+    fail(`${field}.trusted_device_id`);
+  }
+  requireFixedBase64Url(
+    record.sas_transcript_binding,
+    32,
+    `${field}.sas_transcript_binding`,
+  );
+
+  // Each entry carries the fields that differ per epoch. The sender, recipient,
+  // enrollment context, pairing identifier, and transcript binding are fixed by
+  // the header and rebuilt into the wrap AAD by every verifier.
+  if (!Array.isArray(record.wraps)) fail(`${field}.wraps`);
+  if (record.wraps.length !== record.base_key_version) {
+    fail(`${field}.wraps`);
+  }
+  const wraps = [];
+  for (let index = 0; index < record.wraps.length; index += 1) {
+    const wrap = record.wraps[index];
+    exactObject(
+      wrap,
+      [
+        "key_version",
+        "ephemeral_public_key",
+        "hkdf_salt",
+        "nonce",
+        "wrapped_key",
+      ],
+      `${field}.wrap`,
+    );
+    if (wrap.key_version !== index + 1) fail(`${field}.wrap.key_version`);
+    const ephemeralPublicKey = requirePublicKey(
+      wrap.ephemeral_public_key,
+      `${field}.wrap.ephemeral_public_key`,
+    );
+    requireFixedBase64Url(wrap.hkdf_salt, 32, `${field}.wrap.hkdf_salt`);
+    requireFixedBase64Url(wrap.nonce, 12, `${field}.wrap.nonce`);
+    requireFixedBase64Url(wrap.wrapped_key, 48, `${field}.wrap.wrapped_key`);
+    wraps.push([
+      wrap.key_version,
+      ephemeralPublicKey,
+      wrap.hkdf_salt,
+      wrap.nonce,
+      wrap.wrapped_key,
+    ]);
+  }
+
+  if (!Array.isArray(record.memberships)) fail(`${field}.memberships`);
+  if (
+    record.memberships.length < 1 ||
+    record.memberships.length > E2EE_LIMITS.maxDevices
+  ) {
+    fail(`${field}.memberships`);
+  }
+  const memberships = [];
+  const membershipIds = [];
+  for (const membership of record.memberships) {
+    exactObject(
+      membership,
+      [
+        "document_id",
+        "key_version",
+        "device_id",
+        "public_key",
+        "role",
+        "approver_device_id",
+        "pairing_id",
+        "mac",
+      ],
+      `${field}.membership`,
+    );
+    if (
+      membership.document_id !== record.document_id ||
+      membership.key_version !== record.base_key_version
+    ) {
+      fail(`${field}.membership`);
+    }
+    validateMembershipRecord(membership);
+    const membershipPublicKey = requirePublicKey(
+      membership.public_key,
+      `${field}.membership.public_key`,
+    );
+    if (membership.device_id !== record.new_device_id) {
+      if (membership.role === "enrolled" && membership.pairing_id !== "") {
+        fail(`${field}.membership.pairing_id`);
+      }
+    } else if (
+      membership.role !== "enrolled" ||
+      membership.approver_device_id !== record.trusted_device_id ||
+      membership.pairing_id !== record.pairing_id ||
+      membership.public_key.x !== record.new_public_key.x ||
+      membership.public_key.y !== record.new_public_key.y
+    ) {
+      fail(`${field}.membership`);
+    }
+    if (
+      membershipIds.length > 0 &&
+      membership.device_id <= membershipIds.at(-1)
+    ) {
+      fail(`${field}.membership.device_id`);
+    }
+    membershipIds.push(membership.device_id);
+    memberships.push([
+      membership.document_id,
+      membership.key_version,
+      membership.device_id,
+      membershipPublicKey,
+      membership.role,
+      membership.approver_device_id,
+      membership.pairing_id,
+      membership.mac,
+    ]);
+  }
+  if (membershipIds.at(-1) === undefined) fail(`${field}.memberships`);
+  if (!membershipIds.includes(record.new_device_id)) {
+    fail(`${field}.membership.new_device_id`);
+  }
+  if (!membershipIds.includes(record.trusted_device_id)) {
+    fail(`${field}.membership.trusted_device_id`);
+  }
+  const trustedMembership = record.memberships.find(
+    (membership) => membership.device_id === record.trusted_device_id,
+  );
+  if (
+    trustedMembership.public_key.x !== record.trusted_public_key.x ||
+    trustedMembership.public_key.y !== record.trusted_public_key.y
+  ) {
+    fail(`${field}.trusted_public_key`);
+  }
+
+  if (!Array.isArray(record.confirmations)) fail(`${field}.confirmations`);
+  if (record.confirmations.length !== record.memberships.length) {
+    fail(`${field}.confirmations`);
+  }
+  const confirmations = [];
+  const confirmationIds = [];
+  const membershipKeys = new Map(
+    record.memberships.map((membership) => [
+      membership.device_id,
+      membership.public_key,
+    ]),
+  );
+  for (const confirmation of record.confirmations) {
+    exactObject(
+      confirmation,
+      [
+        "document_id",
+        "key_version",
+        "device_id",
+        "public_key",
+        "context",
+        "roster_hash",
+        "plaintext_cutoff_seq",
+        "plaintext_prefix_digest",
+        "mac",
+      ],
+      `${field}.confirmation`,
+    );
+    if (
+      confirmation.document_id !== record.document_id ||
+      confirmation.key_version !== record.base_key_version ||
+      confirmation.roster_hash !== record.proposed_roster_hash ||
+      confirmation.context !== "enrollment" ||
+      confirmation.plaintext_cutoff_seq !==
+        record.confirmations[0].plaintext_cutoff_seq ||
+      confirmation.plaintext_prefix_digest !==
+        record.confirmations[0].plaintext_prefix_digest
+    ) {
+      fail(`${field}.confirmation`);
+    }
+    validateEpochConfirmation(confirmation);
+    const confirmationPublicKey = requirePublicKey(
+      confirmation.public_key,
+      `${field}.confirmation.public_key`,
+    );
+    const membershipKey = membershipKeys.get(confirmation.device_id);
+    if (
+      !membershipKey ||
+      membershipKey.x !== confirmation.public_key.x ||
+      membershipKey.y !== confirmation.public_key.y
+    ) {
+      fail(`${field}.confirmation.public_key`);
+    }
+    if (
+      confirmationIds.length > 0 &&
+      confirmation.device_id <= confirmationIds.at(-1)
+    ) {
+      fail(`${field}.confirmation.device_id`);
+    }
+    confirmationIds.push(confirmation.device_id);
+    confirmations.push([
+      confirmation.document_id,
+      confirmation.key_version,
+      confirmation.device_id,
+      confirmationPublicKey,
+      confirmation.context,
+      confirmation.roster_hash,
+      confirmation.plaintext_cutoff_seq,
+      confirmation.plaintext_prefix_digest,
+      confirmation.mac,
+    ]);
+  }
+  if (membershipIds.join() !== confirmationIds.join()) {
+    fail(`${field}.confirmations`);
+  }
+
+  return canonicalBytes(
+    [
+      E2EE_PROTOCOL,
+      E2EE_RECORD.GRANT_MANIFEST,
+      record.document_id,
+      record.pairing_id,
+      record.base_key_version,
+      record.base_rotation_id,
+      record.base_roster_hash,
+      record.proposed_roster_hash,
+      record.new_device_id,
+      newPublicKey,
+      record.trusted_device_id,
+      trustedPublicKey,
+      record.sas_transcript_binding,
+      wraps,
+      memberships,
+      confirmations,
+    ],
+    field,
+  );
+}
+
+export function validateGrantManifest(record) {
+  encodeGrantManifest(record);
+  return record;
+}
+
+// Wire wrapper for the approved grant. The MAC is checked by the new device
+// under its grant key; the Worker checks only its canonical shape.
+export function validateGrant(record) {
+  exactObject(record, ["manifest", "mac"], "grant");
+  encodeGrantManifest(record.manifest);
+  requireFixedBase64Url(record.mac, 32, "grant.mac");
   return record;
 }
 
@@ -830,7 +1230,9 @@ export function validateKeyState(record) {
   );
   requireBoolean(record.write_paused, `${field}.write_paused`);
   requireBoolean(record.pending_cutover, `${field}.pending_cutover`);
-  if (record.pending_cutover && !record.write_paused) {
+  // Phase 6 has exactly one pause cause: a revocation committed without its
+  // cutover. The flags are therefore written and cleared together.
+  if (record.pending_cutover !== record.write_paused) {
     fail(`${field}.write_paused`);
   }
   if (record.active_key_version === 1) {

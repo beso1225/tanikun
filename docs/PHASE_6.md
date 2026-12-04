@@ -6,10 +6,11 @@ accepted
 
 This contract is the implementation target for
 [issue #204](https://github.com/beso1225/tanikun/issues/204). It takes effect
-when its contract PR is merged and defines the work for #205 through #213. It
-carries forward every handoff item from the
-[#203 crypto spike](PHASE_6_CRYPTO_SPIKE.md). The decision is
-[ADR-0016](adr/0016-phase-6-e2ee.md).
+when its contract PR is merged and defines the work for #205 through #213. No
+later issue may reopen a decided point without amending this contract and
+[ADR-0016](adr/0016-phase-6-e2ee.md). It carries forward every handoff item from
+the [#203 crypto spike](PHASE_6_CRYPTO_SPIKE.md), including the #203 label
+reconciliations in [Handoff reconciliation](#handoff-reconciliation).
 
 [ADR-0013](adr/0013-http-sync-protocol.md) keeps the change envelope, sequence,
 cursor, retry, and error contract. [ADR-0015](adr/0015-passkey-session-account-boundary.md)
@@ -26,15 +27,22 @@ this contract:
 - [`tests/integration/e2ee-contract.test.mjs`](../tests/integration/e2ee-contract.test.mjs)
   proves every vector and negative case.
 
+The fixture is a test artifact. It is never bundled into the web or Worker
+artifact.
+
 ## Scope and invariants
 
 - Session mode stores and relays ciphertext only. Every session-mode change is
   AES-256-GCM under the active document epoch. The Worker and D1 never receive a
   document key, a device private key, a wrap key, an ECDH shared secret, a
-  pairing code, or a canonical AAD byte string.
+  pairing code, a grant or membership key, or a secret value. It can
+  reconstruct public canonical inputs from the fields it relays, but it cannot
+  produce a valid tag, MAC, binding, or key.
 - The Worker performs no cryptographic operation in Phase 6. It validates
-  structure, identifiers, epochs, sequence, equality, and state. It does not
-  decrypt, verify a tag, compute a digest, derive a key, or verify a MAC.
+  structure, identifiers, epochs, sequence, equality, state, counters, and
+  ownership. It does not decrypt, verify a tag, compute a digest, derive a key,
+  or verify a MAC. Every MAC, digest, and key-possession claim is verified
+  client-side.
 - ADR-0013's envelope version 1, its AAD array, its sequence allocation, and its
   duplicate and conflict rules are unchanged. `key_version` already carries the
   epoch.
@@ -51,8 +59,8 @@ this contract:
 - Phase 7 owns garbage collection, compaction, backup, restore, historical
   re-encryption, and key-loss recovery. Phase 8 owns production deployment,
   public origins, and operations. Phase 6 claims neither.
-- PRF stays deferred. No Phase 6 flow requests, requires, stores, forwards, or
-  displays PRF output.
+- PRF stays deferred with the [Phase 5 physical evidence](PHASE_5_PRF_RESULTS.md).
+  No Phase 6 flow requests, requires, stores, forwards, or displays PRF output.
 - Every test and fixture uses fictional documents, keys, and planner content.
 
 ## Terms
@@ -62,18 +70,22 @@ this contract:
 | Document key (DEK)  | 32 random bytes used as an AES-256-GCM key. One DEK per epoch.                                                                     |
 | Epoch               | A positive `key_version` with one DEK, one roster, and one closed-or-active state.                                                 |
 | Device              | One account in one browser profile, identified by its ECDH P-256 public key.                                                       |
+| Device credential   | An opaque `__Host-tanikun_device` cookie whose digest binds one browser profile to one device row.                                 |
 | Membership record   | MAC'd statement that a device belongs to an epoch's roster with one public key and one role.                                       |
-| Epoch confirmation  | MAC'd statement that a key holder possesses an epoch's DEK, accepts that epoch's roster, and accepts the sealed prefix.            |
-| Epoch transition    | Dual-MAC'd record that closes epoch `N` and opens epoch `N + 1` under one rotation identifier.                                     |
+| Epoch confirmation  | MAC'd roster-acceptance statement under an epoch key. It proves key possession to the verifier; it is not a per-device signature.  |
+| Epoch transition    | Dual-MAC'd record that closes epoch `N` and opens epoch `N + 1`, including the successor-key commitment.                           |
 | Roster              | The verified membership set of one epoch, sorted by device identifier.                                                             |
 | Roster hash         | SHA-256 of the canonical roster bytes, including each membership MAC.                                                              |
 | Pairing             | One two-device ceremony that transfers retained epoch keys to a pending device.                                                    |
 | SAS                 | The short authentication string displayed by both devices and confirmed only on the trusted device.                                |
+| SAS code hash       | `HMAC-SHA-256(sas_key, encodeSasTranscript(...))`. It is the code input and is never stored or uploaded.                           |
+| SAS binding         | `HMAC-SHA-256(sas_key, encodeSasTranscriptBinding(...))`. It is public context stored in the wrap AAD and grant.                   |
+| Grant               | The complete ordered enrollment manifest, authenticated by a MAC under the SAS-derived grant key.                                  |
 | Sealed prefix       | The retained `crypto_algorithm: none` rows at sequences `1..plaintext_cutoff_seq`, bound by one digest.                            |
 | Wrap (key envelope) | One AES-256-GCM encryption of one epoch DEK to one device, stored per `(document, epoch, device)`.                                 |
-| Grant               | The approved envelope set for one pairing. Its authentication is the wrap AEAD tag over the canonical wrap AAD.                    |
 | Active epoch        | The epoch named by `document_key_state.active_key_version`.                                                                        |
 | Retained epoch      | An epoch in `1..active_key_version` that enrollment must transfer. An epoch with no retained change is proved by its confirmation. |
+| Nonce share         | A durable `2^24` encryption allowance reserved for one device in one active epoch. Closed epochs consume none.                     |
 
 ## Device authority and the device-blind envelope
 
@@ -82,8 +94,9 @@ this contract:
 Phase 6 sync requests stay device-blind. The append envelope, its AAD, and
 [`docs/contracts/sync-v1.json`](contracts/sync-v1.json) gain no device field,
 device identifier, or per-append signature. A device is a separate resource, not
-an envelope field. Confidentiality and membership integrity are established
-client-side by the SAS ceremony and the authenticated membership records.
+an envelope field. Confidentiality is established client-side by the SAS
+ceremony. Membership and epoch integrity are established by the authenticated
+grant, membership, confirmation, and transition records.
 
 ### Consequences
 
@@ -92,15 +105,70 @@ client-side by the SAS ceremony and the authenticated membership records.
 - `last_seen` is not derivable and is therefore not in the device model. The
   device list returns only identifier, creation time, state, activation time,
   and revocation time.
-- A signed-in profile whose device was revoked can still present another
-  device's public identifier. It gains nothing. Registration creates a
-  `pending` row, activation requires a grant from an active device, and the new
-  device must prove possession by successfully unwrapping its epoch wrap and
-  verifying its confirmation. A public identifier without the private key
-  cannot pass that proof. A different key under the same identifier fails
-  `device_key_conflict`.
+- A signed-in revoked profile can still present another device's public
+  identifier. It gains no authority. Registration creates a `pending` row bound
+  to its own device credential, activation requires a grant authenticated by the
+  SAS-authenticated trusted device, and the new device must prove possession by
+  unwrapping its epoch wrap and verifying its confirmation and the grant MAC. A
+  public identifier without the private key and without the matching device
+  credential cannot pass those checks. A different key under the same identifier
+  fails `device_key_conflict`.
 - Registration is pending by default. Registering a public key alone authorizes
   no append, no key read, and no wrap.
+
+### Residual append-poisoning stop
+
+The device-blind append has one real availability consequence. A signed-in
+revoked or pending profile, or the relay itself, can submit a structurally valid
+AES envelope labelled with the active `key_version` and garbage payload bytes.
+The Worker cannot attribute it and does not verify the tag, so the row is
+accepted if its nonce is unique, the epoch is active, and the document is not
+paused. Every client that pulls the row then fails `decrypt_failed`.
+
+Phase 6 has no skip, deletion, or repair rule for a committed row. The client
+therefore fails permanently and surfaces an explicit unrecoverable document
+stop. It keeps the cursor, planner, outbox, and any pending changes, and it does
+not advance past the row. Recovery is a later contract or an explicit operator
+action; Phase 7 may define history repair, but this contract does not promise
+it. The threat-model outline records this stop as an accepted residual risk with
+owner #210 for server-side limits and #212 for evidence.
+
+Append denial is otherwise enforceable only through epoch state: a revoked
+device cannot produce a _decryptable_ change after a verified cutover because it
+does not hold the new epoch key, and a new change under a retired epoch fails
+`epoch_superseded`. Device-identified actions are denied separately by the
+device credential and state checks below.
+
+### Device-identified caller authority
+
+The append envelope stays device-blind, but device-identified endpoints need a
+server-enforceable caller binding. The account session and CSRF authenticate
+the account, not the browser profile.
+
+- Registration creates a device row and an opaque device credential: 32 random
+  bytes in the `__Host-tanikun_device` cookie. Attributes are `Secure`,
+  `HttpOnly`, `SameSite=Strict`, `Path=/`, no `Domain`, and a one-year
+  `Max-Age`. The server stores only its SHA-256 digest on the device row.
+- Every device-identified route requires both the session cookie and the device
+  cookie. The server requires the device row owner to equal the session owner,
+  the row state to allow the operation, and the cookie digest to match. A
+  mismatched owner or digest returns `403 device_session_invalid` and clears the
+  cookie.
+- The activation transaction consumes the pairing, the pending state, and the
+  stored device digest. It does not rotate the credential, so a lost activation
+  response retries with the same cookie and produces the same result. A
+  registration retry may re-issue the credential, because the previous response
+  was never received.
+- The credential survives sign-in because it is bound to the device row, not to
+  one session. Sign-in as another account makes the owner check fail closed.
+  Sign-out leaves the cookie but no session, so it authorizes nothing.
+- A same-account profile that presents another device's public identifier does
+  not have that device's credential. The server compares the cookie's row to the
+  requested identifier and returns `device_session_invalid` or `404 not_found`.
+  The local unwrap proof is a separate client check; it never substitutes for
+  the server binding.
+- Appends and pulls do not require the device cookie. They remain device-blind
+  and account-scoped.
 
 ### Deferred device-bound append signal
 
@@ -126,12 +194,15 @@ Phase 6 writes none of them.
 
 The server may deny service, delay responses, withhold rows, refuse a rotation,
 drop a pairing, replay old public records, reorder pages, and observe traffic.
-It cannot cause a wrap to a key that no trusted device authenticated, because
-every enrollment wrap binds the SAS transcript hash into its AAD and only a
-trusted device creates it. It cannot forge a new encrypted change, because it
-holds no epoch DEK. It cannot change the plaintext of an existing change without
-failing the AEAD tag. It can still hide history, serve a consistent fork, and
-serve stale state to a client without local rollback evidence.
+It cannot cause a wrap to a key the user authenticated: the control is the
+human comparison of the six-digit code on the trusted device, and a user who
+confirms a substituted code defeats it. The canonical binding makes a
+substitution that skips the comparison fail the grant MAC and the wrap tag; it
+does not replace the comparison. The server cannot forge a new encrypted change
+because it holds no epoch DEK. It cannot change the plaintext of an existing
+change without failing the AEAD tag. It can still hide history, serve a
+consistent fork, serve stale state to a client without local evidence, and
+append undecryptable rows as described above.
 
 ## Key state, epochs, and authenticated side records
 
@@ -139,40 +210,48 @@ serve stale state to a client without local rollback evidence.
 
 One row per document.
 
-| Field                     | Type and range                     | Meaning                                                                             |
-| ------------------------- | ---------------------------------- | ----------------------------------------------------------------------------------- |
-| `document_id`             | UUID v4 string                     | Primary key and the ADR-0013 document.                                              |
-| `active_key_version`      | safe integer, at least 1           | Current epoch.                                                                      |
-| `roster_hash`             | 32 bytes                           | SHA-256 of the active epoch's canonical roster.                                     |
-| `plaintext_cutoff_seq`    | safe integer, 0 through `last_seq` | Last retained `none` sequence. Fixed at epoch-1 initialization.                     |
-| `plaintext_prefix_digest` | 32 bytes                           | SHA-256 of the canonical sealed-prefix bytes. Fixed at epoch-1 initialization.      |
-| `write_paused`            | boolean                            | When true, every new append fails `write_paused`.                                   |
-| `pending_cutover`         | boolean                            | True when a revocation committed without its epoch cutover. Implies `write_paused`. |
-| `rotation_id`             | empty at epoch 1, else 16 bytes    | Identifier of the most recently committed rotation.                                 |
-| `updated_at`              | safe integer epoch milliseconds    | Server write time. Not authenticated and never used as a security value.            |
+| Field                     | Type and range                     | Meaning                                                                              |
+| ------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------ |
+| `document_id`             | UUID v4 string                     | Primary key and the ADR-0013 document.                                               |
+| `active_key_version`      | safe integer, at least 1           | Current epoch.                                                                       |
+| `roster_hash`             | 32 bytes                           | SHA-256 of the active epoch's canonical roster.                                      |
+| `plaintext_cutoff_seq`    | safe integer, 0 through `last_seq` | Last retained `none` sequence. Assigned once by the epoch-1 CAS and immutable after. |
+| `plaintext_prefix_digest` | 32 bytes                           | SHA-256 of the canonical sealed-prefix bytes. Fixed at epoch-1 initialization.       |
+| `write_paused`            | boolean                            | When true, every new append fails `write_paused`.                                    |
+| `pending_cutover`         | boolean                            | True exactly when a revocation committed without its epoch cutover.                  |
+| `rotation_id`             | empty at epoch 1, else 16 bytes    | Identifier of the most recently committed rotation.                                  |
+| `updated_at`              | safe integer epoch milliseconds    | Server write time. Not authenticated and never used as a security value.             |
 
 The roster hash is authenticated twice. Each epoch confirmation binds it under
 the confirmation key, and any client recomputes it from the MAC-verified
 membership records. A mismatch fails `roster_mismatch`. Because a hostile relay
 cannot forge a confirmation, it cannot present a truncated roster as complete.
 
-Server CHECK constraints reject a zero or negative epoch, a cutoff beyond the
-document's `last_seq`, and `pending_cutover` without `write_paused`. The key
-state row is complete by construction: initialization writes every field in one
-batch, so there is no partial or unconfirmed key-state row.
+`write_paused` and `pending_cutover` are written and cleared together. Phase 6
+has exactly one pause cause, a revocation without cutover, and only a rotation
+clears it. A row with one flag set and the other clear is invalid.
+
+The `plaintext_cutoff_seq` relationship is not a SQLite CHECK against another
+table. SQLite cannot enforce a cross-table CHECK. The epoch-1 CAS verifies
+`cutoff = documents.last_seq`, and the column is immutable afterwards.
 
 ### `document_epochs`
 
 One row per `(document_id, key_version)`.
 
-| Field          | Type and range                  | Meaning                                                              |
-| -------------- | ------------------------------- | -------------------------------------------------------------------- |
-| `document_id`  | UUID v4 string                  | Document.                                                            |
-| `key_version`  | safe integer, at least 1        | Epoch.                                                               |
-| `created_at`   | safe integer epoch milliseconds | Server write time.                                                   |
-| `closed_at`    | null or server time             | Null exactly for the active epoch. Every other row is closed.        |
-| `change_count` | safe integer                    | Accepted AES changes for this epoch. Used for the append cap.        |
-| `roster_hash`  | 32 bytes                        | Current roster hash while active; the final roster hash after close. |
+| Field          | Type and range                  | Meaning                                                                        |
+| -------------- | ------------------------------- | ------------------------------------------------------------------------------ |
+| `document_id`  | UUID v4 string                  | Document.                                                                      |
+| `key_version`  | safe integer, at least 1        | Epoch.                                                                         |
+| `created_at`   | safe integer epoch milliseconds | Server write time.                                                             |
+| `closed_at`    | null or server time             | Null exactly for the active epoch. Every other row is closed.                  |
+| `change_count` | safe integer                    | Accepted AES changes for this epoch. Used for the append cap.                  |
+| `roster_hash`  | 32 bytes                        | Current roster hash while active; the final roster hash after close.           |
+| `share_count`  | safe integer, 0 through 64      | Reserved nonce shares while active. Fixed at close; not a lifetime device cap. |
+
+The `share_count` column is additive to the base epoch row and is owned by
+issue #205. It records durable active-epoch shares, never decrements, and is
+fixed when the epoch closes.
 
 Exactly one epoch row has a null `closed_at`, and it equals
 `document_key_state.active_key_version`. A request for a `key_version` with no
@@ -197,28 +276,55 @@ Rules:
   devices.
 - Confirmation and transition rows have no Automerge sequence and no
   `change_id`. `/pull` never returns them. They are served only by the key-state
-  and epoch resources.
+  resource and its epoch pages.
 - A membership record, confirmation, or transition whose MAC fails is a hard
   stop. The client aborts the sync, keeps its cursor and local plan, and reports
   `membership_unverified` or `transition_unverified`. It never accepts the page,
   never appends, and never falls back to the server roster.
+- A roster change rewrites the epoch's confirmation set. Every confirmation
+  binds the new roster hash, so the set is always one confirmation per roster
+  member. A client verifies the set before accepting the roster.
 - Rotation allocates its epoch with one conditional update from the expected
   current value. The winner commits every row; a loser receives
   `rotation_conflict` and the winner's current key state, and keeps no partial
   row.
-- A roster change rewrites the epoch's confirmation set. Every confirmation
-  binds the new roster hash, so the set is always one confirmation per roster
-  member. A client verifies the set before accepting the roster.
-- Cleanup deletes only expired pairing rows and unused wraps. Change rows,
-  epochs, confirmations, transitions, and memberships are never deleted in
-  Phase 6. Garbage collection is Phase 7.
+- Phase 6 deletes only expired pairing rows. Key envelopes, memberships,
+  confirmations, transitions, and change rows are never deleted. Garbage
+  collection is Phase 7.
+
+### Epoch acceptance rule
+
+Every client applies the same rule to every epoch it accepts, not only during
+enrollment:
+
+1. Verify every membership MAC with that epoch's membership key and recompute
+   the roster hash.
+2. Verify every confirmation MAC with that epoch's confirmation key, check that
+   the confirmation device set equals the roster set, and check that each
+   confirmation's roster hash equals the recomputed hash.
+3. Verify the epoch transition chain from the last checkpoint, including both
+   MACs and the successor-key commitment.
+4. Verify that the receiver's own membership record is present in the roster for
+   the epoch it will use to append. A confirmation is a roster-acceptance
+   statement under a key shared by all epoch holders and re-issued by the
+   approving device; it proves possession to the verifier, not that the named
+   device signed it. An active member that is absent from the
+   accepted roster must not append and must stop with `membership_unverified`.
+5. Verify the sealed-prefix cutoff and digest from the confirmations.
+6. When a retained change exists for the epoch, decrypt the lowest-sequence one
+   and check that the bytes hash to its `change_id`.
+
+A failure in any step is a hard stop for that page or epoch. A historical epoch
+can still be verified and read even when the receiver is not in its roster,
+because that epoch is read-only. The receiver may never append under it.
 
 ## First device and epoch 1
 
 The first device of an account creates the only epoch-1 key. Exactly one
 compare-and-set may succeed.
 
-1. The device registers its ECDH P-256 public key and creates a `pending` row.
+1. The device registers its ECDH P-256 public key, receives a pending row and
+   device credential, and pins its account and generation.
 2. The client pulls the session log from `after=0`. Before key state exists, the
    log is read-only, so the high-water `S` is stable. `S` is the sealed-prefix
    cutoff.
@@ -230,48 +336,70 @@ compare-and-set may succeed.
    `expected_cutoff = S`, the digest, `active_key_version = 1`, the roster hash
    of its one-member roster, `write_paused: false`, `pending_cutover: false`,
    `rotation_id: ""`, and those three authenticated records.
-5. The server checks the session, exact Origin, CSRF token, recent auth, and
-   device registration, then runs one D1 batch. The batch:
+5. The server checks the session, exact Origin, CSRF token, recent auth, the
+   device credential, and the pending device state, then runs one D1 batch. The
+   batch:
 
    - inserts `document_key_state` only from the owned document whose
-     `last_seq` equals `expected_cutoff` and which has no key-state row and no
-     AES change row;
-   - aborts the whole batch when that insert wrote no row, using a guarded
-     NOT NULL update on `documents.last_seq`;
+     `last_seq` equals `expected_cutoff`, which has no key-state row, and which
+     has no AES change row;
+   - immediately checks the insert's row count with
+     `UPDATE documents SET last_seq = NULL WHERE id = ?1 AND changes() <> 1`.
+     A zero-row insert therefore aborts the whole batch through NOT NULL, even
+     when a key-state row already exists and the `NOT EXISTS` guard alone would
+     not fire;
    - inserts the epoch-1 row, the self wrap, the epoch-1 membership record, and
-     the epoch confirmation;
+     the epoch confirmation, and reserves the first nonce share;
    - marks the calling device `active`;
    - returns the committed key state and the caller's records.
 
-   The guard uses ADR-0013's measured technique: the batch sets
-   `documents.last_seq = NULL` only when the state row is still absent after the
-   conditional insert. That violates NOT NULL and rolls back every statement.
-   Classification reads the state on the primary after rollback.
-
 6. On success the client keeps the DEK handle and may append AES changes.
-7. On `409 key_state_conflict` the response carries the current key state. The
-   loser deletes its generated DEK handles and local self wrap, sends no bytes,
-   never adopts its own key, stays `pending`, and enters the enrollment flow
-   using the winner's epoch-1 key. A same-document cutoff mismatch uses the same
-   code and the same recovery: re-pull and retry with the new cutoff. If an AES
-   row exists without key state, the initialization guard fails closed with
-   `temporarily_unavailable` instead of overwriting anything.
+7. On a lost success response, the client retries the exact request. If the
+   committed key state's epoch-1 self wrap, membership, and confirmation are
+   byte-equal to the submitted records and belong to this device, the server
+   returns `200` with the current key state. The client recovers without
+   enrolling.
+8. If another device's self wrap won, the server returns
+   `409 key_state_conflict` with the current key state. The loser deletes its
+   generated DEK handles and local self wrap, sends no bytes, never adopts its
+   own key, stays `pending`, and enters the enrollment flow using the winner's
+   epoch-1 key.
+9. If no key state exists but `documents.last_seq` differs from
+   `expected_cutoff`, the server returns `409 cutoff_conflict` with the current
+   `cutoff`. The client re-pulls and retries. If an AES row exists without key
+   state, the initialization guard fails closed with `temporarily_unavailable`
+   instead of overwriting anything.
 
 Client tab locks are a convenience. The single D1 compare-and-set is the
 guarantee.
 
 ## Device identity and registration
 
-- A device key is ECDH P-256 with a non-extractable private `CryptoKey`. The
-  browser persists it in IndexedDB through structured clone, scoped to account,
-  origin, profile, and document. It never appears in JSON, URLs, logs, traces, or
-  evidence.
+- A device key is ECDH P-256 with a non-extractable private `CryptoKey`. Private
+  key usages are `deriveKey` and `deriveBits`; the public key is exportable. The
+  browser persists the private key in IndexedDB through structured clone,
+  scoped to account, origin, profile, and document. It never appears in JSON,
+  URLs, logs, traces, or evidence.
+- The public wire shape is exactly `{"crv":"P-256","x":...,"y":...}`: three
+  fields, unpadded base64url coordinates, no `kty`, no `d`, no extra member.
+  The browser builds the platform JWK `{kty:"EC",crv:"P-256",x,y}` only for
+  `crypto.subtle.importKey` and projects it back to three fields on export.
+  Import performs curve-point validation; a point that is off the curve or not
+  in canonical base64url is rejected before use.
 - The device identifier is the canonical base64url of
   `SHA-256(["tanikun-e2ee-v1", "device-id", ["P-256", x, y]])`, 43 characters.
-  The public JWK exports only `kty`, `crv`, `x`, and `y`.
-- Registration is session-authenticated, same-origin, and CSRF-protected. It
-  creates a `pending` row. Re-registering the same device and key is idempotent.
-  A different key under the same identifier fails `device_key_conflict`.
+- Every client that receives a device identifier with a public key recomputes
+  the identifier from the canonical preimage and rejects a mismatch with
+  `membership_unverified`. This applies to device rows, memberships, rosters,
+  and wrap AADs. The Worker compares only stored identifiers; it never computes
+  a digest.
+- The two SAS participants must have distinct device identifiers and distinct
+  static public keys. The encoder rejects a transcript whose participants
+  coincide.
+- Registration is session-authenticated, same-origin, CSRF-protected, and
+  issues the device credential. It creates a `pending` row. Re-registering the
+  same device and key is idempotent and may re-issue the credential. A different
+  key under the same identifier fails `device_key_conflict`.
 - The account may hold at most 10 non-revoked devices (`pending` or `active`).
   An eleventh registration fails `device_limit_exceeded`. Registration is rate
   limited to 10 per hour per account with `429 rate_limited`.
@@ -284,17 +412,31 @@ guarantee.
   after approval its own grant. It may not append, read key state, or receive a
   wrap before approval.
 
+### IndexedDB layout
+
+Phase 6 adds a separate database and leaves the planner layout untouched:
+
+- Database `tanikun-e2ee`, version 1.
+- Stores: `keys` (device private `CryptoKey` and non-extractable epoch
+  handles), `wraps` (the device's own key envelopes by epoch), `counters` (the
+  persisted nonce counter per epoch), and `pairings` (pinned ceremony state).
+- Keys are scoped by account handle, normalized API origin, profile, document,
+  and epoch.
+- `tanikun-planner` stays at version 1 with its `documents` store and the
+  Phase 5 key layout. No Phase 6 upgrade touches it. A future version is
+  additive and never rewrites planner bytes.
+
 ## Key wrapping and the DEK handle
 
 ### Construction
 
 | Step             | Pinned value                                                                                                                                           |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| DEK              | 32 random bytes from the browser CSPRNG, one per epoch.                                                                                                |
+| DEK              | 32 random bytes from the browser CSPRNG, one per epoch. A rotation generates a new DEK; it never reuses or rewraps the old one as the new epoch key.   |
 | Key agreement    | ECDH P-256. One fresh ephemeral sender keypair per wrap. Recipient uses its static device keypair.                                                     |
 | KDF              | HKDF-SHA-256 over the ECDH shared secret with the 32-byte `hkdf_salt` stored in the envelope and `wrapHkdfInfo`. Output: 256-bit AES-256-GCM wrap key. |
 | Key wrapping     | AES-256-GCM `wrapKey` of the 32-byte DEK, fresh 12-byte nonce stored in the envelope, 128-bit tag. Wrapped bytes: 48.                                  |
-| AAD              | `encodeWrapAad` from `packages/sync-contract/e2ee.mjs`, stored context rebuilt on unwrap.                                                              |
+| AAD              | `encodeWrapAad` from `packages/sync-contract/e2ee.mjs`, rebuilt from stored fields on unwrap.                                                          |
 | Suite identifier | `P-256/HKDF-SHA-256/AES-256-GCM`, bound into the AAD.                                                                                                  |
 
 `context` carries the role pair: `self` for the first-device self wrap,
@@ -302,25 +444,26 @@ guarantee.
 for a member wrapping the new epoch to the roster. The sender and recipient
 identifiers and public keys say which side holds which role. A `self` wrap
 requires equal sender and recipient keys. An `enrollment` wrap requires distinct
-devices, a pairing identifier, and a transcript hash. A `rotation` wrap may be
-the rotating device's own record, so equal sender and recipient is allowed there.
+devices and distinct public keys, a pairing identifier, and a SAS binding. A
+`rotation` wrap may be the rotating device's own record, so equal sender and
+recipient is allowed there.
 
-A wrap's nonce does not need the change-payload budget. Every wrap uses a fresh
-ephemeral key and a fresh 32-byte HKDF salt, so every wrap has a distinct wrap
-key. A random 12-byte nonce per wrap is sufficient. The change-payload nonce
-budget in [Nonce budget](#nonce-budget-and-payload-limits) applies only to DEK
-encryptions of changes.
+The wrap AAD carries `sas_transcript_binding`, never the SAS code hash. Only an
+enrollment wrap has a non-empty binding. Memory wraps for the same epoch each
+have a fresh ephemeral key and salt, so each has a distinct wrap key; a random
+12-byte nonce per wrap is sufficient and does not consume the change-payload
+budget.
 
 ### AES-KW rejection
 
 AES-KW is removed from the design. Its Web Crypto parameter dictionary has no
 additional-authenticated-data member, so it cannot bind the protocol version,
 document, epoch, suite, both static public keys, the ephemeral public key, the
-pairing identifier, or the SAS transcript hash. The #203 spike measured the
-rejection: adding `additionalData` and `epoch` members produced identical
-40-byte output. AES-KW also requires a multiple-of-8 wrapped key length, which is
-incidental for a 32-byte DEK. A format with no context binding is exactly the
-drift this contract exists to prevent.
+pairing identifier, or the SAS binding. The #203 spike measured the rejection:
+adding `additionalData` and `epoch` members produced identical 40-byte output.
+AES-KW also requires a multiple-of-8 wrapped key length, which is incidental for
+a 32-byte DEK. A format with no context binding is exactly the drift this
+contract exists to prevent.
 
 ### Two handles and rewrappable DEK recovery
 
@@ -332,8 +475,8 @@ drift this contract exists to prevent.
 `crypto.subtle.wrapKey` requires an extractable source. The document therefore
 keeps only non-extractable handles for normal use.
 
-An authorized device still needs rewrappable DEK bytes to enroll another device
-or to rotate. It recovers them on demand:
+An authorized device needs rewrappable DEK bytes only when it enrolls another
+device into retained epochs. It recovers them on demand:
 
 1. It keeps its own wrap for each epoch it holds, locally and from the key-state
    resource.
@@ -341,14 +484,24 @@ or to rotate. It recovers them on demand:
    with an intentionally extractable result handle. It holds the device private
    key and the envelope's ephemeral sender key, so the unwrap is available after
    a reload.
-3. It wraps the DEK to the new device or to the new epoch roster, then drops the
+3. It wraps the recovered DEK only into an `enrollment` wrap, then drops the
    transient handle in `finally`.
 
-No extractable key and no raw DEK bytes are persisted at rest. A device that
-loses both its private key and every stored wrap cannot recover the DEK and must
-re-enroll through the trusted-device ceremony. JavaScript cannot guarantee
-zeroization or garbage-collection timing. "Cleared" means the reference was
-dropped.
+A rotation never uses this path for the new epoch key. The rotating device
+generates a fresh random DEK, wraps it to the survivor roster, and confirms it.
+Recovered handles never become a successor epoch key.
+
+No extractable key and no raw DEK bytes are persisted at rest. The loss matrix
+is:
+
+| Lost material                 | Consequence                                                                                    |
+| ----------------------------- | ---------------------------------------------------------------------------------------------- |
+| Device private key            | The device cannot unwrap any epoch wrap. It is dead and must register as a new pending device. |
+| Stored wrap, private key kept | The device re-fetches its own wrap from the key-state resource and continues.                  |
+| Private key and every wrap    | The device cannot recover the DEK. It must re-enroll through the trusted-device ceremony.      |
+
+JavaScript cannot guarantee zeroization or garbage-collection timing. "Cleared"
+means the reference was dropped.
 
 Neither handle protects against XSS, malicious delivered JavaScript, a
 compromised device, or plaintext at rest outside the encrypted payload.
@@ -375,7 +528,10 @@ Validation happens before encoding:
   exponent, `NaN`, or `Infinity`;
 - only arrays, booleans, strings, and safe integers are accepted;
 - the encoder re-walks the finished array and rejects any `null` or `undefined`
-  element before `JSON.stringify` runs.
+  element before `JSON.stringify` runs;
+- arrays are copied element by element into fresh arrays, so a caller-supplied
+  array with a custom `toJSON` or mutated prototype cannot serialize a different
+  list from the one that was validated.
 
 That last rule closes the #203 hazard: `JSON.stringify` turns an array hole, an
 `undefined` element, or an `undefined` object member into `null`, which would
@@ -385,8 +541,10 @@ otherwise produce a second encoding for a missing value.
 encoders are rejected. Drift between two encoders is the exact failure this
 binding exists to prevent: one side would authenticate bytes the other side
 never produced, and the failure would surface as an unexplained tag error after
-deployment. The browser and the Worker will import the same module and the same
-fixture in #208 through #210; no second copy is allowed.
+deployment. The browser and the Worker import the same module. Their tests read
+the same fixture, and the fixture is never bundled. The browser build copies
+`contract.mjs` today; #208 adds `e2ee.mjs` to the same
+`scripts/build-sync-contract.mjs` copy step.
 
 MAC-bearing wire records keep the MAC outside the MAC preimage. The encoder
 functions return the preimage bytes. Validators require the MAC field and check
@@ -397,18 +555,31 @@ its length and canonical encoding. Server timestamps are not in any preimage.
 `protocol` is `"tanikun-e2ee-v1"`. `pk` is `["P-256", x, y]` with unpadded
 base64url coordinates.
 
-| Record         | Canonical array                                                                                                                                                       | Used as                               |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| Device id      | `[protocol,"device-id",pk]`                                                                                                                                           | SHA-256 input                         |
-| SAS commitment | `[protocol,"sas-commitment",document_id,pairing_id,role,device_id,pk,nonce]`                                                                                          | SHA-256 input                         |
-| SAS reveal     | `[protocol,"sas-reveal",document_id,pairing_id,role,device_id,nonce]`                                                                                                 | HMAC input under the SAS key          |
-| SAS transcript | `[protocol,"sas-transcript",document_id,pairing_id,new_device_id,pk_new,trusted_device_id,pk_trusted,new_nonce,trusted_nonce]`                                        | HMAC input under the SAS key          |
-| Wrap AAD       | `[protocol,"key-wrap",suite,document_id,key_version,context,sender_device_id,pk_sender,recipient_device_id,pk_recipient,pk_ephemeral,pairing_id,sas_transcript_hash]` | AES-GCM additional data               |
-| Membership     | `[protocol,"membership",document_id,key_version,device_id,pk,role,approver_device_id,pairing_id]`                                                                     | HMAC input under the membership key   |
-| Confirmation   | `[protocol,"epoch-confirmation",document_id,key_version,device_id,pk,context,roster_hash,plaintext_cutoff_seq,plaintext_prefix_digest]`                               | HMAC input under the confirmation key |
-| Transition     | `[protocol,"epoch-transition",document_id,from_key_version,to_key_version,rotation_id,roster_hash_from,roster_hash_to]`                                               | HMAC input under both membership keys |
-| Roster         | `[protocol,"roster",document_id,key_version,[[device_id,pk,membership_mac],...]]`                                                                                     | SHA-256 input                         |
-| Sealed prefix  | `[protocol,"plaintext-prefix",document_id,plaintext_cutoff_seq,[change_id,...]]`                                                                                      | SHA-256 input                         |
+| Record               | Canonical array                                                                                                                                                                                                                       | Used as                                 |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| Device id            | `[protocol,"device-id",pk]`                                                                                                                                                                                                           | SHA-256 input                           |
+| SAS commitment       | `[protocol,"sas-commitment",document_id,pairing_id,role,device_id,pk,nonce]`                                                                                                                                                          | SHA-256 input                           |
+| SAS reveal           | `[protocol,"sas-reveal",document_id,pairing_id,role,device_id,nonce]`                                                                                                                                                                 | HMAC input under the SAS key            |
+| SAS transcript       | `[protocol,"sas-transcript",document_id,pairing_id,new_device_id,pk_new,trusted_device_id,pk_trusted,new_nonce,trusted_nonce]`                                                                                                        | HMAC input for the code hash            |
+| SAS binding          | `[protocol,"sas-transcript-binding",document_id,pairing_id,new_device_id,pk_new,trusted_device_id,pk_trusted,new_nonce,trusted_nonce]`                                                                                                | HMAC input for the public binding       |
+| Wrap AAD             | `[protocol,"key-wrap",suite,document_id,key_version,context,sender_device_id,pk_sender,recipient_device_id,pk_recipient,pk_ephemeral,pairing_id,sas_transcript_binding]`                                                              | AES-GCM additional data                 |
+| Membership           | `[protocol,"membership",document_id,key_version,device_id,pk,role,approver_device_id,pairing_id]`                                                                                                                                     | HMAC input under the membership key     |
+| Confirmation         | `[protocol,"epoch-confirmation",document_id,key_version,device_id,pk,context,roster_hash,plaintext_cutoff_seq,plaintext_prefix_digest]`                                                                                               | HMAC input under the confirmation key   |
+| Transition           | `[protocol,"epoch-transition",document_id,from_key_version,to_key_version,rotation_id,roster_hash_from,roster_hash_to,successor_key_commitment]`                                                                                      | HMAC input under both membership keys   |
+| Successor commitment | `[protocol,"successor-key",document_id,key_version,dek]`                                                                                                                                                                              | HMAC input under the old membership key |
+| Roster               | `[protocol,"roster",document_id,key_version,[[device_id,pk,membership_mac],...]]`                                                                                                                                                     | SHA-256 input                           |
+| Sealed prefix        | `[protocol,"plaintext-prefix",document_id,plaintext_cutoff_seq,[change_id,...]]`                                                                                                                                                      | SHA-256 input                           |
+| Grant manifest       | `[protocol,"grant-manifest",document_id,pairing_id,base_key_version,base_rotation_id,base_roster_hash,proposed_roster_hash,new_device_id,pk_new,trusted_device_id,pk_trusted,sas_transcript_binding,wraps,memberships,confirmations]` | HMAC input under the grant key          |
+
+`wraps` entries are `[key_version, pk_ephemeral, hkdf_salt, nonce, wrapped_key]`
+in ascending `key_version`. The header supplies the document, sender, recipient,
+`enrollment` context, pairing identifier, and SAS binding for every wrap, and
+every verifier rebuilds the wrap AAD from those header fields. `memberships`
+entries are the full wire fields `[document_id,key_version,device_id,pk,role,
+approver_device_id,pairing_id,mac]` in ascending `device_id`. `confirmations`
+entries are `[document_id,key_version,device_id,pk,context,roster_hash,
+plaintext_cutoff_seq,plaintext_prefix_digest,mac]` in ascending `device_id`. The
+membership and confirmation device sets must be equal.
 
 Roster members are sorted by `device_id` in ascending ASCII order, with no
 duplicate. The sealed-prefix `change_id` list is in ascending sequence order and
@@ -420,7 +591,9 @@ HKDF `info` is UTF-8 of these arrays. The array carries the same values as the
 issue #204 `domain || document || epoch || purpose` shorthand: protocol,
 purpose, document, and epoch (or pairing). The fixed array elements remove the
 concatenation ambiguity of the shorthand. The record labels and key labels are
-distinct, so a MAC preimage can never equal key-derivation input.
+distinct, so a MAC preimage can never equal key-derivation input. The four
+labels from the #203 era are reconciled in
+[Handoff reconciliation](#handoff-reconciliation).
 
 | Key              | Info array                                              |
 | ---------------- | ------------------------------------------------------- |
@@ -428,6 +601,7 @@ distinct, so a MAC preimage can never equal key-derivation input.
 | Membership key   | `[protocol,"membership-key",document_id,key_version]`   |
 | Confirmation key | `[protocol,"confirmation-key",document_id,key_version]` |
 | SAS key          | `[protocol,"sas-key",document_id,pairing_id]`           |
+| Grant key        | `[protocol,"grant-key",document_id,pairing_id]`         |
 
 The subkeys are derived as follows:
 
@@ -435,6 +609,11 @@ The subkeys are derived as follows:
 - `confirmation_key = HKDF-SHA-256(ikm = DEK, salt = 32 zero bytes, info = confirmation info, 32 bytes)`.
 - `wrap_key = HKDF-SHA-256(ikm = ECDH(ephemeral private, recipient public), salt = envelope salt, info = wrap info, 32 bytes)`.
 - `sas_key = HKDF-SHA-256(ikm = ECDH(new static private, trusted static public), salt = 32 zero bytes, info = SAS info, 32 bytes)`. Both sides derive the same key because they hold their own static private key and the other static public key.
+- `grant_key = HKDF-SHA-256(ikm = ECDH(new static private, trusted static public), salt = 32 zero bytes, info = grant info, 32 bytes)`.
+
+The browser calls ECDH `deriveBits` for 256 bits (32 bytes) and passes that
+buffer as the HKDF `ikm`. The HKDF output is 32 bytes, imported as a
+non-extractable HMAC key or AES-256-GCM wrap key as the step requires.
 
 Membership and confirmation subkeys are derived through the same transient
 extractable handle and may be cached as non-extractable HMAC keys. Verifying a
@@ -453,272 +632,404 @@ separation. No salt reuse can mix two purposes.
 - the same bytes as base64url;
 - the SHA-256 of those bytes;
 - for MAC-bearing records, the full wire record including the MAC;
-- the SAS synthetic key, transcript hash, six-digit code, and `XXX XXX` display;
+- the synthetic keys that make every fixture MAC and commitment reproducible;
+- the SAS code hash, transcript binding, six-digit code, and `XXX XXX` display;
+- the grant manifest and its MAC;
 - the derived device identifier and roster and prefix digests;
+- epoch-1, enrolled, paused, and rotated key state, an empty sealed prefix, and
+  all five HKDF `info` byte strings;
 - rejections that must fail `malformed_request`.
 
-The fixture values are synthetic constants. They pin encoding, not a real
-cryptographic transcript. The test also enumerates every negative case: missing
-field, `undefined`, `null`, wrong type, unused field, out-of-range epoch, counter,
-or non-ASCII string, non-canonical base64url, invalid role and pairing
-combination, unsorted or duplicate roster, and inconsistent key state.
+The fixture keys are valid P-256 points generated for the fixture; the test
+imports every one through the platform API and recomputes every device id. The
+nonces, salts, wrapped bytes, and timestamps are synthetic constants. They pin
+encoding, not a live cryptographic transcript.
+
+The test fails if a fixture vector is missing or unmapped, so a new record
+without an encoder cannot silently skip the golden check. It enumerates every
+negative case: missing field, `undefined`, `null`, wrong type, extra field,
+out-of-range epoch or counter, non-ASCII string, non-canonical base64url, invalid
+role and pairing combination, unsorted or duplicate roster, mixed grant sets, a
+custom array serializer, and inconsistent key state.
 
 ## Pairing and the SAS ceremony
 
-### Roles and identifiers
+### Reservation, pinning, and state
 
-- The `new` device is the pending device. The `trusted` device is an active
-  device that holds every retained epoch key.
-- The server issues a 16-byte pairing identifier, 22 base64url characters. One
-  active pairing exists per `(document, new device)`; a second creation while one
-  is live returns `409 pairing_replayed`.
-- The pairing identifier is public and displayed. The code is derived, never
-  transmitted.
+- The new device registers `pending` and reserves a pairing first with
+  `POST /pairings`. The server returns a 16-byte pairing identifier (22
+  base64url characters) and state `reserved`. Reserving before the commitment
+  exists fixes the identifier that the commitment will include.
+- The new device then commits `SHA-256(encodeSasCommitment(new))`, including the
+  reserved pairing identifier, its device id, key, and a fresh 32-byte nonce.
+- The trusted device fetches the pairing, checks that the commitment's device id
+  and public key match the registered pending device, pins the full participant
+  tuple and the new commitment locally, and only then uploads its own
+  commitment. The new device verifies the trusted commitment and pins the peer
+  tuple before it reveals.
+- A side refuses to reveal unless the peer commitment it pinned is unchanged. A
+  changed peer key, commitment, role, pairing id, or document is
+  `sas_mismatch` and burns the pairing immediately. It is not one of the three
+  human attempts.
+- Each browser refuses a parallel ceremony for the same `(document, new device)`
+  and never auto-retries or auto-approves a comparison. A new comparison needs a
+  new pairing identifier and fresh nonces.
+- Both browsers enforce the 10-minute expiry locally and delete pinned state on
+  expiry. The server also checks server time at every transition.
+
+State machine: `reserved`, `new_committed`, `trusted_committed`, `revealed`,
+`approved`, `activated`, plus `expired`, `canceled`, `rejected`, and
+`failed_attempts`. One live pairing exists per `(document, new device)`. A second
+reservation while one is live fails `pairing_replayed`.
 
 ### Two-round commit and reveal
 
-1. The new device registers `pending`, generates a 32-byte nonce, commits
-   `SHA-256(encodeSasCommitment(new))`, and creates the pairing. It displays the
-   pairing identifier.
-2. The trusted device fetches the pairing, checks that the commitment's device
-   id and public key match the registered pending device, generates its own
-   32-byte nonce, and uploads its commitment.
+1. The new device reserves the pairing, generates a 32-byte nonce, commits, and
+   displays the pairing identifier.
+2. The trusted device fetches, verifies, pins, and commits its own nonce
+   commitment.
 3. Both sides reveal their nonce and
    `HMAC-SHA-256(sas_key, encodeSasReveal(role))`. Each side verifies the other's
    commitment against the revealed nonce and verifies the reveal MAC. A mismatch
-   fails `sas_mismatch` and closes the pairing.
-4. Both sides compute `sas_key`, then
-   `transcript_hash = HMAC-SHA-256(sas_key, encodeSasTranscript(...))`, then the
-   six-digit code from the first 128 bits of `transcript_hash` modulo `10^6`.
-   The result is displayed as `XXX XXX` on both devices.
-5. The user compares the two displays and confirms only on the trusted device.
-   The trusted device is the only side that authorizes the wraps. The new device
-   may never authorize itself.
-6. The trusted device verifies every retained epoch and uploads the grant. The
-   new device proves key possession and activates.
+   fails `sas_mismatch` and burns the pairing.
+4. Both sides compute `sas_key`, then two separate values:
+   - `code_hash = HMAC-SHA-256(sas_key, encodeSasTranscript(...))`, used only for
+     the six-digit code;
+   - `transcript_binding = HMAC-SHA-256(sas_key,
+     encodeSasTranscriptBinding(...))`, the public binding stored in the wrap AAD
+     and grant.
+     The code is the first 128 bits of `code_hash` modulo `10^6`, displayed as
+     `XXX XXX` on both devices. The code hash is never uploaded or stored.
+5. The user compares the displays and confirms only on the trusted device. The
+   trusted device is the only side that authorizes the grant. The new device may
+   never authorize itself.
+6. The trusted device verifies every retained epoch, uploads the grant manifest
+   and its MAC, and the new device verifies the grant before it trusts any
+   candidate key.
 
-The SAS key is static-static ECDH between the two device keys, so the relay
-cannot compute `transcript_hash` or the code even after it relays both revealed
-nonces. The relay stores the finished `sas_transcript_hash` as an opaque wrap-AAD
-field, which it cannot invert without the SAS key. The code is a comparison
-value, not a shared secret: its security comes from binding both static public
-keys, the pairing identifier, and both nonces. A key substitution changes the
-ECDH input and therefore changes the code on the other side. The transcript hash
-is also bound into the wrap AAD, so a key swapped between display and approval
-fails the AEAD tag.
+The SAS key is static-static ECDH between the two device keys. The relay can
+reconstruct the canonical transcript _input_ bytes, the binding input bytes, and
+the wrap AAD field bytes from the public fields it relays. It cannot compute the
+SAS key, the code hash, the six-digit code, `transcript_binding`, the grant key,
+the grant MAC, the wrap key, the DEK, the membership or confirmation keys, or
+plaintext. It receives `transcript_binding` and the grant MAC as opaque fields;
+it cannot forge either. The control that stops a substituted wrap is the human
+comparison on the trusted device. The binding and grant MAC make a substitution
+that skips comparison fail closed.
 
 ### Exact parameters
 
-| Parameter             | Value                                                                                                       |
-| --------------------- | ----------------------------------------------------------------------------------------------------------- |
-| Code                  | 6 decimal digits, about 20 bits, `10^6` values, displayed `XXX XXX`.                                        |
-| Derivation            | 128-bit big-endian prefix of the keyed transcript hash modulo `10^6`.                                       |
-| Bias                  | Below `2^-100`; not a security parameter.                                                                   |
-| Expiry                | 10 minutes from pairing creation, checked at every transition.                                              |
-| Active pairings       | One per `(document, new device)`.                                                                           |
-| Confirmation attempts | 3, then the pairing is destroyed with `attempts_exceeded`.                                                  |
-| Creation rate limit   | 5 per 10 minutes per `(account, new device)` and 20 per hour per account.                                   |
-| Approval rate limit   | 10 per hour per account.                                                                                    |
-| State machine         | `pending`, `committed`, `revealed`, `approved`, `activated`, plus `expired`, `canceled`, `failed_attempts`. |
+| Parameter             | Value                                                                                                          |
+| --------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Code                  | 6 decimal digits, about 20 bits, `10^6` values, displayed `XXX XXX`.                                           |
+| Derivation            | 128-bit big-endian prefix of the code hash modulo `10^6`.                                                      |
+| Bias                  | Below `2^-100`; not a security parameter.                                                                      |
+| Expiry                | 10 minutes from reservation, checked locally and by the server at every transition.                            |
+| Active pairings       | One per `(document, new device)`.                                                                              |
+| Confirmation attempts | 3 human-reported rejections, then the pairing is destroyed with `attempts_exceeded`.                           |
+| Creation rate limit   | 5 per 10 minutes per `(account, new device)` and 20 per hour per account.                                      |
+| Approval rate limit   | 10 per hour per account.                                                                                       |
+| State machine         | `reserved`, `new_committed`, `trusted_committed`, `revealed`, `approved`, `activated`, plus terminal failures. |
 
-A failed comparison is reported by the trusted device through the pairing
+A failed human comparison is reported by the trusted device through the pairing
 reject operation. The server never learns whether the code matched; it records
-that the trusted device reported a failure. The third report destroys the
-pairing with `attempts_exceeded`. The new device cannot report, approve, or
-confirm a pairing.
+that the trusted device reported a failure, and the third report destroys the
+pairing. The new device cannot reject, approve, or confirm a pairing. A
+commitment or reveal MAC failure is a cryptographic failure: the pairing is
+burned immediately with `sas_mismatch`, not charged as a human attempt. The
+intended bound is one guess in `10^6` per independent, correctly compared
+ceremony; rate limits and local pinning close the retry loop under the
+honest-relay model.
 
-Every transition is a conditional update on the previous state and the attempt
-count with server-time expiry. A lost response is retried by pairing identifier.
-A consumed pairing, a different account, a foreign device, a revoked approver, a
-wrap for the wrong document or epoch, a substituted commitment, and a failed
-grant MAC all fail closed.
+Pairing failures use distinct codes. A changed commitment, reveal MAC, or pinned
+peer tuple is `sas_mismatch`. A wrap for the wrong document or epoch, a manifest
+that does not match the pinned participants, or a failed grant MAC is
+`grant_unverified`. A revoked approver is `device_revoked`; a pending device
+that tries an active action is `device_pending`; expiry, replay, and attempt
+exhaustion use `pairing_expired`, `pairing_replayed`, and `attempts_exceeded`.
+
+### Grant authentication
+
+The trusted device uploads the complete ordered grant manifest defined in
+[Canonical encodings](#canonical-encodings) and
+`grant_mac = HMAC-SHA-256(grant_key, encodeGrantManifest(manifest))`.
+
+The new device verifies `grant_mac` with its locally derived `grant_key`
+**before** it unwraps any wrap or trusts any confirmation, membership, or
+roster. This is the trust anchor that confirmations under candidate keys cannot
+provide on their own, and it is essential on an empty log. The manifest binds
+the base epoch, base rotation id, base roster hash, proposed roster hash, both
+participants, the SAS binding, every wrap entry, the proposed membership set,
+and the re-issued confirmation set. A relay that replaces a wrap and its
+records together still fails the MAC.
+
+The server validates the manifest structure with `e2ee.mjs`, the participant
+and device identities, the one-wrap-per-epoch rule, and the proposed roster
+shape. It cannot verify the MAC and does not try. The activation transaction
+stores the manifest as an immutable grant snapshot and consumes it.
 
 ### Secret discipline
 
 The server receives commitments, revealed nonces, public keys, device and
-pairing identifiers, wraps, memberships, confirmations, and transitions. It
-stores the finished transcript hash as an opaque wrap-AAD field. It never
-receives or can derive the SAS key, the transcript bytes, the six-digit code,
-the canonical AAD byte strings, the wrap key, the DEK, or the ECDH shared
-secret. No flow requests, requires, stores, or forwards PRF output.
+pairing identifiers, `transcript_binding`, the grant manifest and MAC, wraps,
+memberships, confirmations, and transitions. It can reconstruct the public
+canonical inputs, including the transcript fields and the wrap AAD fields,
+because it relays every field. It never receives and cannot derive the SAS key,
+the code hash, the six-digit code, the wrap key, the DEK, the membership,
+confirmation, or grant keys, or the ECDH shared secret, and it cannot forge a
+tag, the public binding, or the grant MAC. No flow
+requests, requires, stores, or forwards PRF output.
 
 ## Enrollment scope and proof of key
 
 ### Retained epochs
 
-Enrollment transfers every epoch referenced by a retained change. Because
-epochs are contiguous from 1 and the log is retained, that set is every epoch
-`1..active_key_version`. An epoch with no retained change is still transferred,
-because the transition chain needs its membership key; its proof is its
-confirmation rather than a decryption. The retained set is bounded by the
-retained log, the 4096 retained-epoch cap, and the rotation rate limit. The order
-is ascending `key_version`, then ascending `device_id` inside a page. The grant
-includes:
+Enrollment transfers every epoch in `1..active_key_version`, whether or not
+that epoch still has a retained change. The transition chain needs each epoch's
+membership key, and an epoch without a change is proved by its confirmation. The
+set is bounded by the retained log, the 4096 retained-epoch cap, and the
+rotation rate limit. The order is ascending `key_version`, then ascending
+`device_id` inside the manifest.
 
-- one wrap for the new device per transferred epoch, in `enrollment` context,
-  with the pairing identifier and transcript hash in its AAD;
-- every epoch's membership records, one per roster member;
-- every epoch's confirmations, exactly one per roster member, all under that
-  epoch's roster hash;
-- every epoch transition from 1 to the active epoch.
+The grant contains one wrap for the new device for every retained epoch, the
+proposed active-epoch membership set, and one re-issued confirmation per
+proposed roster member. Historical memberships, confirmations, and transitions
+are served by the key-state epoch pages and verified under the transferred epoch
+keys.
 
-The response is paged by `after_epoch`, up to 16 epochs per page, and each page
-is capped at 8 MiB. A page is never truncated inside one epoch. The number of
-retained epochs is capped at 4096; exceeding the cap at rotation fails
-`epoch_limit_exceeded`, and Phase 7 compaction is the only remedy.
+### Prospective grant snapshot and CAS
+
+Approval binds the base key state and the proposed roster to one immutable
+grant:
+
+- `base_key_version`, `base_rotation_id`, and `base_roster_hash` equal the key
+  state the trusted device verified.
+- `proposed_roster_hash` is the hash of the base roster plus exactly the new
+  device, with the new device's `enrolled` membership.
+- The confirmation set is exactly the proposed roster, all under
+  `proposed_roster_hash`, with the same cutoff and digest.
+- The grant MAC covers the complete ordered manifest.
+
+The server serves the frozen grant snapshot from that immutable copy, never from
+live tables. The manifest is one ordered body capped by the 4 MiB request
+limit; at 4096 epochs with one wrap per epoch it is about 1 MiB. A manifest that
+cannot fit fails `request_too_large` before approval. Activation compares and sets `base_rotation_id` and
+`base_roster_hash` against the current key state in the same batch, rechecks
+that the base epoch is still active, that the document is not paused, that the
+approver and new device states still allow activation, and that the grant
+snapshot is still the approved one. It then inserts the wraps and membership,
+replaces the epoch's confirmation set, updates both roster-hash rows atomically,
+marks the device active, and consumes the pairing.
+
+A second approval against the same base epoch cannot commit: the first
+activation changes the roster hash, so the second activation fails
+`key_state_conflict` with the current state and the new device must restart the
+ceremony with fresh nonces. If a stale grant has already delivered a wrap, the
+new device discards it and the grant; it never activates or appends from it.
 
 ### Proof of key
 
 Before activation, and before the device is marked active, the new device:
 
-1. verifies each wrap's AAD against its own identifier and public key, the
-   document, the epoch, the pairing identifier, and the transcript hash;
-2. verifies every membership MAC with that epoch's membership key and recomputes
-   each roster hash;
-3. verifies every confirmation MAC with that epoch's confirmation key, checks
-   that the confirmation device set equals the roster set, and checks that each
-   confirmation's roster hash equals the recomputed roster hash;
-4. verifies every transition's two MACs with the two epoch membership keys and
-   checks the epoch chain is contiguous from 1;
-5. checks the cutoff and prefix digest in every confirmation against the key
+1. verifies the grant MAC and that the header matches its pinned ceremony and
+   its verified base key state;
+2. verifies each wrap's AAD against its own identifier and public key, the
+   document, the epoch, the pairing identifier, and the binding;
+3. verifies every membership MAC for the proposed roster with the base epoch's
+   membership key and recomputes the roster hash;
+4. verifies every confirmation MAC with the base epoch's confirmation key,
+   checks that the confirmation device set equals the proposed roster, and
+   checks each roster hash;
+5. verifies every historical epoch's memberships, confirmations, and transitions
+   under its transferred key, and checks the chain is contiguous from 1;
+6. checks the cutoff and prefix digest in every confirmation against the key
    state;
-6. verifies its own confirmation for the active epoch, which is the empty-log
-   proof: it succeeds even when no ciphertext exists;
-7. additionally decrypts the lowest-sequence retained change of each transferred
-   epoch that has one and checks that the decrypted bytes hash to its
-   `change_id`.
+7. verifies its own confirmation, which is the empty-log proof: it succeeds even
+   when no ciphertext exists;
+8. decrypts the lowest-sequence retained change of each transferred epoch that
+   has one and checks that the bytes hash to its `change_id`.
 
-Failure at any step fails `membership_unverified`, `transition_unverified`, or
-`decrypt_failed`, and the device never activates. A trusted device that cannot
-recover every retained epoch key aborts with `retained_epoch_missing`; it never
-enrolls a partial set.
+Failure at any step fails `grant_unverified`, `membership_unverified`,
+`transition_unverified`, or `decrypt_failed`, and the device never activates. A
+trusted device that cannot recover every retained epoch key aborts with
+`retained_epoch_missing`; it never enrolls a partial set.
 
-### Atomic activation
+### Idempotent activation
 
-The activation transaction re-checks the owner, the pending grant, the
-approver's active state, the epoch, the expiry, and the session or step-up state
-in one D1 batch. It inserts every transferred wrap and the active-epoch
-membership record, replaces the active epoch's confirmation set with the
-re-issued confirmations, and updates the roster hash; marks the device active;
-and consumes the pairing.
-Any failure leaves no half-enrolled device. Activation is idempotent by pairing
-identifier and grant, so a lost response retried returns the same result without
-a second device or membership. Two tabs that enroll the same device serialize on
-the pairing lock and the account generation, and only one approval can win.
+Activation is idempotent by pairing identifier and grant. A lost activation
+response retried with the same device credential returns the same result
+without a second device or membership. Two tabs that enroll the same device
+serialize on the pairing lock and the account generation, and only one approval
+can win.
 
 ## Rotation, epoch transitions, and revocation
 
-### Rotation
+### Rotation predicate
 
-A rotation allocates the next epoch and closes the current one. One conditional
-update from the expected `active_key_version` and `rotation_id` wins. The batch:
+A rotation allocates the next epoch and closes the current one. The request
+carries `expected_active_key_version`, `expected_rotation_id`,
+`expected_roster_hash`, `rotation_id`, the survivor device identifiers, the new
+wraps, the new memberships, the new confirmations, and the transition.
 
-- verifies the caller's active device, session, CSRF, recent auth, and epoch;
-- verifies the expected roster hash, that the submitted membership set equals
-  the account's active device set, and that every submitted membership verified
-  locally; a mismatch fails `roster_mismatch`;
-- inserts the next epoch row, new membership records with role `rotation`, new
-  wraps in `rotation` context for every active member including the caller, new
-  confirmations for every active member, and the dual-MAC'd transition;
-- closes the previous epoch, sets `document_epochs.roster_hash`, updates
-  `document_key_state.active_key_version`, `roster_hash`, `rotation_id`, and
-  clears `write_paused` and `pending_cutover`;
-- never reuses a DEK, a nonce, or a rotation identifier.
+The server applies one conditional batch:
 
-The rotating client wraps only to devices whose membership record it verified
-under the current epoch's membership key. A device in the server roster without
-a verifiable membership record aborts the rotation with
-`membership_unverified`. The client never falls back to the server's roster and
-never wraps to a server-supplied public key. A concurrent second rotation loses
-`rotation_conflict` and leaves the first winner fully committed.
+- compare-and-set `(active_key_version, rotation_id, roster_hash)` against the
+  key state;
+- load the from-epoch memberships, require the survivor set to be a subset, and
+  require every omitted member to be `revoked` and every survivor to be
+  `active` at the moment of the batch;
+- require the submitted new membership set to equal the survivor set and the
+  submitted confirmations to equal that roster;
+- recheck the active-device count and the last-device acknowledgement in the
+  same batch;
+- insert the next epoch row, wraps, memberships, confirmations, and transition;
+  close the previous epoch; update both roster hashes, `active_key_version`,
+  `rotation_id`, and the share count; clear both pause flags.
 
-Rotation is rate limited to 5 per hour per document with at least 60 seconds
-between committed rotations, and `429 rate_limited` applies beyond that.
+The rotating client must have verified every submitted membership locally
+before it wraps. The Worker cannot observe that fact, and does not claim to. It
+enforces the roster hash, the survivor set, the device states, and the count.
+The client never falls back to the server roster and never wraps to a
+server-supplied public key. A device present in the server roster without a
+verified membership record aborts locally with `membership_unverified`.
 
-### Epoch transition record
+A revocation that committed after the client prepared the rotation changed a
+device state without changing the roster hash. The per-device state recheck
+catches it and fails `rotation_conflict`; the client re-prepares excluding the
+revoked device. A concurrent activation changes the roster hash and fails the
+same compare-and-set. A concurrent second rotation loses the same way and leaves
+the first winner fully committed.
 
-A rotating device's own membership record names itself as the approver. An
-enrolled membership names a different active device.
+`rotation_id` makes retries idempotent: if the key state already names this
+`rotation_id` and the expected target epoch, the server returns the committed
+state instead of a conflict. Rotation is rate limited to 5 per hour per document
+with at least 60 seconds between committed rotations.
+
+### Epoch transition and successor binding
 
 `epoch_transitions` stores `document_id`, `from_key_version`, `to_key_version`,
-`rotation_id`, `roster_hash_from`, `roster_hash_to`, `mac_from`, and `mac_to`.
-`mac_from` is HMAC-SHA-256 under the from-epoch membership key and `mac_to` is
-HMAC-SHA-256 under the to-epoch membership key, both over the canonical
-transition array. A device that holds both epoch keys verifies both.
+`rotation_id`, `roster_hash_from`, `roster_hash_to`,
+`successor_key_commitment`, `mac_from`, and `mac_to`. `mac_from` is HMAC-SHA-256
+under the from-epoch membership key and `mac_to` is HMAC-SHA-256 under the
+to-epoch membership key, both over the canonical transition array.
+
+`successor_key_commitment = HMAC-SHA-256(from_membership_key,
+encodeSuccessorKeyCommitment({document_id, key_version, dek}))` over the exact
+new epoch DEK. `mac_from` covers the commitment. Every holder of the old epoch
+unwraps the new DEK, recomputes the commitment under the old key it already
+trusts, and rejects a mismatch with `transition_unverified`. A relay that
+substitutes the successor key or its wraps cannot produce the commitment,
+because it does not hold the old membership key.
 
 `roster_hash_from` is checked against the closed from-epoch's final roster.
 `roster_hash_to` is the to-epoch roster at rotation time and is authenticated by
 `mac_to`; a later enrollment legitimately changes the active roster, so a client
-must not require it to equal the current roster. Current roster integrity comes
-from the membership MACs and the roster-hash-bearing confirmations.
+must not require it to equal the current roster. This contract chooses the
+successor-key commitment over a retained rotation-time roster snapshot. The
+commitment binds the exact successor DEK to the old-epoch authorization; current
+roster completeness comes from the confirmation-bound roster hash, not from a
+historical snapshot. Current roster integrity comes
+from the membership MACs and the roster-hash-bearing confirmations. A rotating
+device's own membership record names itself as the approver; an enrolled
+membership names a different active device.
 
 ### Revocation and cutover
 
-Revocation is session-authenticated, CSRF-protected, and requires recent auth.
+Revocation is session-authenticated, device-credential-bound, CSRF-protected,
+and requires recent auth. It carries `revocation_id`, the expected
+`active_key_version`, `rotation_id`, and `roster_hash`, and
+`acknowledge_unrecoverable` when the target is the last active device.
+
 The batch commits the revocation and the cutover together:
 
 - The revoked device receives no wrap for a new epoch.
 - Its historical wraps remain, so it can still read what it already had.
 - New appends require the new epoch.
-- If a complete verified new-epoch wrap set is not available, the same batch
+- If a complete verified new-epoch grant is not available, the same batch
   commits the revocation with `write_paused: true` and `pending_cutover: true`.
   Every append then fails `write_paused` until a rotation completes.
-- Either way, the previous epoch is closed or the document is paused. A revoked
-  device can never append.
 - A revocation without cutover does not change the epoch's roster, membership
-  records, confirmations, or roster hash. It sets `write_paused` and
-  `pending_cutover`. The rotation that clears the pause creates the new epoch
-  with the reduced roster.
-- While `write_paused` is set, approval and activation fail `write_paused`.
-  Rotation is the only state-changing key operation allowed.
+  records, confirmations, or roster hash. The rotation that clears the pause
+  builds the reduced survivor set from current device states.
+- While paused, approval and activation fail `write_paused`. Rotation is the only
+  state-changing key operation allowed.
+- A stale expected epoch or roster returns `key_state_conflict`. A repeated
+  `revocation_id` on an already revoked device returns the committed result.
 
-A revoked device is denied appends of new changes, new-epoch wraps, pairing
-creation and approval, rotation, and managing other devices. Pulling retained
-ciphertext, its own historical wraps, its confirmations, and the authenticated
-key state remain allowed because it already holds or can verify them. It can
-still read historical ciphertext for the epochs it held; it cannot read future
-epochs. Historical re-encryption, compaction, and backup are Phase 7.
+A revoked device is denied appends of _decryptable_ changes, new-epoch wraps,
+pairing creation and approval, rotation, and device management. It can still
+pull retained ciphertext, its own historical wraps, its confirmations, and the
+authenticated key state. It can read historical ciphertext for the epochs it
+held; it cannot read future epochs after a verified cutover. The append-poisoning
+residual in [Device authority](#device-authority-and-the-device-blind-envelope)
+still applies: a revoked profile with a signed-in account can inject an
+undecryptable active-epoch row and cause the hard stop.
 
 ### Last-device policy
 
-Revoking the last active device is rejected unless the request explicitly
-acknowledges unrecoverability under recent auth. A last-device revocation never
-deletes key state, epochs, wraps, memberships, or confirmations. Losing every
-device makes the document unreadable in Phase 6. Authentication recovery is not
-document-key recovery.
+Revoking the last active device is rejected with `last_device_revocation` unless
+the request sends `acknowledge_unrecoverable: true` under recent auth. A
+last-device revocation never deletes key state, epochs, wraps, memberships, or
+confirmations. Losing every device makes the document unreadable in Phase 6.
+Authentication recovery is not document-key recovery.
 
-### Monotonic checkpoint and offline catch-up
+### Checkpoint, historical transitions, and catch-up
 
-The client persists `(active_key_version, rotation_id)` as its last verified
-checkpoint. It rejects any key state or transition with a lower epoch, or the
-same epoch with a different rotation identifier, as a rollback with
-`key_state_conflict`. A same-epoch roster change is allowed and is verified
-against the membership MACs.
+The client persists `(active_key_version, rotation_id)` plus the last verified
+roster hash and membership set for the active epoch. It rejects:
 
-An offline device that missed an epoch pulls the key state, its wraps for every
-retained epoch, and the transitions it missed. It authenticates the chain from
-its checkpoint before appending. A device that cannot authenticate a transition
-stops with `transition_unverified`, keeps its cursor, and does not append.
+- a key state with a lower `active_key_version`;
+- a key state with the same version and a different `rotation_id`;
+- an active roster that removes or changes a device while the epoch stays the
+  same. A legitimate same-epoch change is an enrollment, so the new roster must
+  be a strict superset of the stored roster, with verified membership records.
+
+Historical transitions below the checkpoint are verified for chain continuity
+and never advance the checkpoint. A transition at or below the checkpoint with a
+different rotation identifier is a rollback and fails `transition_unverified`.
+A client without local history has no rollback evidence; it verifies the chain
+it receives and accepts the absence of freshness.
+
+The checkpoint is persisted only after the terminal verified transition and the
+key state agree on `(active_key_version, rotation_id)`. An offline device that
+missed an epoch pulls the key state, its wraps for every retained epoch, and the
+missed transitions, and runs the general epoch-acceptance rule before appending.
+A device that cannot authenticate a transition stops with
+`transition_unverified`, keeps its cursor, and does not append.
 
 ## Append, retry, supersession, and the outbox
 
-| Rule                        | Behavior                                                                                                                                                               |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Active epoch                | A new change must carry `key_version = active_key_version`.                                                                                                            |
-| Exact duplicate             | An envelope exactly equal to a committed row for the same `(document_id, change_id)` is a no-write duplicate at any epoch.                                             |
-| Duplicate after revocation  | The exact-duplicate rule holds even after the sending device is revoked, because no new bytes are written and the row is already readable. It grants no new authority. |
-| Same change, other envelope | ADR-0013's `409 change_conflict` and whole-batch rollback still apply.                                                                                                 |
-| Retired epoch, new change   | A new change under a closed epoch fails `409 epoch_superseded`.                                                                                                        |
-| Unknown or future epoch     | A `key_version` without an epoch row, or above the active epoch, fails `409 epoch_unknown`.                                                                            |
-| Mixed batch                 | One invalid envelope fails the whole batch; no sequence is consumed.                                                                                                   |
-| Nonce reuse                 | A distinct change that reuses `(document_id, key_version, nonce)` fails `409 nonce_reuse`.                                                                             |
-| Paused document             | Any new append fails `409 write_paused` until the cutover completes.                                                                                                   |
+### Evaluation order
 
-A revoked device cannot be identified on the append wire, so append itself has
-no device check. A revoked device is stopped by the epoch rule and by not
-holding the new epoch key. Device-identified resources return `device_revoked`.
+The Worker evaluates an append in this order, and the first match wins:
 
-The outbox keeps byte fidelity:
+1. Structural envelope validation, AAD equality, base64, nonce length, and
+   payload length.
+2. An envelope byte-equal to a committed row for the same
+   `(document_id, change_id)` is a no-write duplicate and returns `200` at any
+   epoch, including a committed `none` row and a row from a retired epoch.
+3. No key state in session mode: `key_not_initialized` for any new append.
+4. A session `none` envelope: `plaintext_not_allowed`, even at or below the
+   cutoff. A `none` row is read-only history; only a byte-equal duplicate
+   succeeds.
+5. `write_paused`: `write_paused`.
+6. An epoch with no row or above the active epoch: `epoch_unknown`.
+7. A closed epoch: `epoch_superseded`.
+8. A distinct change reusing `(document_id, key_version, nonce)`:
+   `nonce_reuse`.
+9. Write.
+
+The exact-duplicate rule intentionally precedes the epoch and pause checks,
+because a lost append response must reconcile without writing bytes. It cannot
+change a row and grants no new authority. A same-ID different-envelope request
+keeps ADR-0013's `change_conflict`. A mixed batch fails whole and consumes no
+sequence.
+
+A revoked device cannot be identified on the append wire. It is stopped by the
+epoch rule and by not holding the new epoch key. Device-identified resources
+return `device_revoked`.
+
+### Outbox and supersession
 
 - The client persists the finished encrypted envelope before upload and retries
   those exact bytes. It never re-encrypts the same change under a new nonce.
@@ -735,11 +1046,26 @@ Supersession after a rotation:
    atomically replaces the outbox entry.
 4. This is bounded to one re-encode per pending change per epoch transition.
 
-A preexisting plaintext outbox entry is read, its `change_id` is verified against
-the local change, and the same change bytes are re-encoded under the active
-epoch in an atomic replacement. If the change no longer exists locally, the entry
-is dropped and the count is reported. Legacy plaintext bytes are never uploaded,
-and the planner is never silently reset.
+### Legacy plaintext outbox
+
+A preexisting plaintext outbox entry is reconciled only after the client has
+pulled and authenticated the **entire** sealed prefix `1..cutoff`, across every
+page, and re-derived the prefix digest. A client with an existing cursor cannot
+skip staging; it must already have verified the full prefix and stored its
+digest, otherwise it stages from `0`. A later-page or digest failure stops with
+`plaintext_prefix_mismatch` and keeps the outbox unchanged.
+
+For each legacy entry:
+
+- If its `change_id` is in the verified prefix, the entry already committed.
+  Drop it only after the successful local planner commit; never re-encode it.
+- If the change no longer exists locally, drop the entry and report the count.
+- Otherwise re-encode the same change bytes under the active epoch in an atomic
+  replacement.
+
+Legacy plaintext bytes are never uploaded, and the planner is never silently
+reset. Response loss, a failed local commit, and a mismatch on a later prefix
+page each have a fixture in #208.
 
 ## Plaintext cutover
 
@@ -747,20 +1073,20 @@ and the planner is never silently reset.
 
 At epoch-1 initialization the client records inside the authenticated key state:
 
-- `plaintext_cutoff_seq = S`, where `S` is the document's `last_seq` at
-  initialization;
+- `plaintext_cutoff_seq = S`, where `S` is the document's `last_seq` at the
+  epoch-1 CAS;
 - `plaintext_prefix_digest = SHA-256(encodePlaintextPrefix(...))` over the
   retained `change_id` values at sequences `1..S`, ascending.
 
-Both values are also bound into every epoch confirmation. A client accepts a
+Both values are bound into every epoch confirmation. A client accepts a
 `crypto_algorithm: none` row only when
 `server_sequence <= plaintext_cutoff_seq` and the digest it recomputes over the
-pulled prefix `1..cutoff` equals the digest in the MAC-verified confirmation. A
+staged prefix `1..cutoff` equals the digest in the MAC-verified confirmation. A
 mismatch fails `plaintext_prefix_mismatch`. Any other `none` row, including a
 post-cutover row, fails `plaintext_not_allowed`. Neither failure advances the
 merged cursor or overwrites the local planner.
 
-Until key state exists, a session-mode log is read-only: every append fails
+Until key state exists, a session-mode log is read-only: every new append fails
 `key_not_initialized`, and pull remains available so the first device can seal
 the prefix. After key state exists, an append requires key state whose
 confirmation the client has verified locally; an unverified confirmation fails
@@ -769,7 +1095,8 @@ confirmation the client has verified locally; an unverified confirmation fails
 The Worker also fails closed. A session-mode pull that would return a `none` row
 above the stored cutoff fails `plaintext_not_allowed` for that page instead of
 skipping the row, because skipping would create a false gap. A session-mode
-append of `none` fails `plaintext_not_allowed` at any sequence.
+append of `none` fails `plaintext_not_allowed` unless it is a byte-equal
+duplicate, which writes nothing.
 
 Data already disclosed remains disclosed. The cutover stops future plaintext
 storage and binds the retained prefix; it does not make disclosed history
@@ -780,8 +1107,8 @@ confidential again.
 `documents.owner_id` is UNIQUE. A new `document_id` for encryption would either
 abandon the retained rows, which only Phase 7 garbage collection could remove,
 or break the one-document-per-owner invariant that ADR-0013's bootstrap,
-ownership resolution, and foreign `404` rely on. Rewriting committed envelopes in
-place would break the immutability and change identity that ADR-0013's
+ownership resolution, and foreign `404` rely on. Rewriting committed envelopes
+in place would break the immutability and change identity that ADR-0013's
 duplicate, conflict, and replay rules depend on. The sealed-prefix cutover keeps
 one document, one log, and one immutable history.
 
@@ -811,34 +1138,65 @@ ADR-0013's envelope table carries a dated amendment note on the
 ### NIST bound and allocation
 
 NIST SP 800-38D Section 8.2.2 covers the random 96-bit IV construction this
-contract uses. Section 8.3 caps the total number of authenticated encryption
-invocations with one key at `2^32` for that construction. That is an aggregate
-bound over every device and every invocation that never reaches the Worker.
+contract uses. Section 8.3 caps authenticated encryption invocations with one
+key at `2^32` for that construction. That is an aggregate bound over every
+device and every invocation that never reaches the Worker.
 
-| Quantity                     | Value                     | Rule                                                                   |
-| ---------------------------- | ------------------------- | ---------------------------------------------------------------------- |
-| Aggregate bound per key      | `2^32` invocations        | NIST SP 800-38D Section 8.3.                                           |
-| Budget scope                 | `(document, key_version)` | One DEK per epoch, shared by every holder.                             |
-| Per-device nonce share       | `2^24` (`16777216`)       | A device never encrypts more than its share in one epoch.              |
-| Maximum epoch shares         | `64`                      | At most 64 distinct device wraps per epoch, including revoked devices. |
-| Allocated aggregate          | `2^30`                    | `64 * 2^24`, four times below the NIST bound.                          |
-| Server accepted-append cap   | `2^30`                    | `document_epochs.change_count` never exceeds the allocated aggregate.  |
-| Operational rotation trigger | `805306368`               | Three quarters of the cap; rotation is required before the cap.        |
+| Quantity                     | Value                     | Rule                                                                         |
+| ---------------------------- | ------------------------- | ---------------------------------------------------------------------------- |
+| Aggregate bound per key      | `2^32` invocations        | NIST SP 800-38D Section 8.3.                                                 |
+| Budget scope                 | `(document, key_version)` | One DEK per epoch, shared by every holder.                                   |
+| Per-device nonce share       | `2^24`                    | Each device that can encrypt in an epoch never exceeds its share.            |
+| Maximum active-epoch shares  | `64`                      | Only the active epoch, the one a device can still encrypt under.             |
+| Active allocated aggregate   | `2^30`                    | `64 * 2^24`, four times below the NIST bound.                                |
+| Server accepted-append cap   | `2^30`                    | `document_epochs.change_count` never exceeds the active allocated aggregate. |
+| Operational rotation trigger | `805306368`               | Three quarters of the cap; rotation is required before the cap.              |
 
-The per-device share is the accounting unit because the server cannot count
-offline encryptions. Every holder of the key, including a revoked device, can
-encrypt offline, so the client persists a monotonic counter per
-`(account, origin, document, key_version)` and increments it before every
-encryption. The counter counts uploaded and never-uploaded ciphertexts. It is
-never reset, restored backwards, or shared across epochs. Concurrent tabs update
-it in one IndexedDB transaction. A device refuses to encrypt at its share with
-`epoch_budget_exhausted`; the server refuses a 65th wrap for the epoch and an
-append at `2^30` with the same code and requires an immediate rotation.
+### Share reservation and closed epochs
 
-The 12-byte IV is random per encryption from the platform CSPRNG. The counter is
-accounting, not a deterministic IV. A deterministic 96-bit construction would
-need its own contract decision, a sized invocation field, and a rule that the
-counter never resets.
+A share is durable and is reserved before any usable **active-epoch** wrap can
+leave the relay:
+
+- Approval reserves exactly one active-epoch share and zero historical shares in
+  the same batch that stores the wraps. If the active epoch is already at 64
+  shares, approval fails `epoch_budget_exhausted` before the wrap is stored.
+- Rotation reserves one share per new-epoch wrap in the rotation batch, capped
+  at 64.
+- A reserved share is never reclaimed, including after cancellation, expiry,
+  grant rejection, revocation, or cleanup.
+- A wrap for a **closed** epoch is read-only for the recipient. No device
+  encrypts new changes under a closed epoch: the client refuses to encrypt
+  unless `key_version = active_key_version`, and the Worker rejects a
+  closed-epoch append with `epoch_superseded`. A closed-epoch wrap therefore
+  consumes no nonce share. This removes the accidental 64-device lifetime
+  ceiling while keeping the active-epoch aggregate at `2^30 < 2^32`.
+- The NIST bound is an honest-client bound. A revoked or hostile holder can
+  always invoke a key it holds offline, but it can already read that epoch's
+  plaintext, so such an invocation does not add confidentiality loss. Honest
+  invocations under a closed epoch were counted by that epoch's shares while it
+  was active, and honest clients stop encrypting at cutover.
+
+A device consumes its share by incrementing a persisted counter before every
+encryption, including uploads that later fail, change, or never reach the
+Worker. The counter is per `(account, origin, document, key_version)`, is
+monotonic, and is never reset, restored backwards, or shared across epochs.
+Concurrent tabs update it in one IndexedDB transaction. A device refuses to
+encrypt at its share with `epoch_budget_exhausted`. The server refuses a 65th
+active-epoch wrap and an append at `2^30` with the same code and requires an
+immediate rotation.
+
+If the persisted counter is missing while the device holds an active-epoch key,
+the device stops with `nonce_counter_lost` and re-enrolls; it never starts at
+zero and reuses nonces. A restored older value is detected by the same stored
+high-water check and fails closed. The 12-byte IV is random per encryption from
+the platform CSPRNG; the counter is accounting, not a deterministic IV.
+
+A random-IV collision cannot be detected by the counter. If the Worker returns
+`nonce_reuse`, or the client otherwise suspects a collision, the client stops
+using that epoch, preserves the pending change and local plan, and requires an
+authenticated rotation. It never retries the same nonce. Rejecting the second
+append cannot undo the exposure of the first, so the collision is treated as a
+compromise signal for the epoch.
 
 ### Payload and size limits
 
@@ -851,12 +1209,15 @@ counter never resets.
 | Response body        | 8 MiB               | ADR-0013 limit, also applied per enrollment page.                    |
 | Append batch         | 20 envelopes        | ADR-0013 limit.                                                      |
 | Pull page            | 100 changes         | ADR-0013 limit.                                                      |
+| Grant manifest       | 4 MiB request cap   | At most one wrap per retained epoch and 10 roster records.           |
 
-A plaintext above `262128` bytes is rejected locally with `payload_too_large`,
-kept editable, and never truncated, split at the envelope layer, or uploaded in
-part. The server's `413 request_too_large` remains the backstop. Splitting an
-oversized change belongs to an Automerge or snapshot decision, not this
-envelope.
+A plaintext above `262128` bytes is rejected locally with `payload_too_large` and
+is never uploaded, so it never becomes an HTTP 413. The `413 request_too_large`
+response is the backstop for an oversized ciphertext or an oversized batch that
+a nonconforming client submits. The oversized change stays editable and local;
+it is never truncated, split at the envelope layer, or uploaded in part.
+Splitting an oversized change belongs to an Automerge or snapshot decision, not
+this envelope.
 
 ### Padding interaction
 
@@ -875,63 +1236,68 @@ Phase 6 adds no padding. If a later revision adds it:
 
 Every new route uses `{"error":{"code":"CODE"}}`. `429` adds `Retry-After`,
 `405` adds `Allow`, and `403` auth failures reuse the Phase 5 auth envelope.
-`key_state_conflict` and `rotation_conflict` add the current `key_state` object as
-a top-level member of the error body. No error echoes a key, nonce, AAD value,
-pairing code, token, or planner value.
+`key_state_conflict` and `rotation_conflict` add the current `key_state` object
+as a top-level member; `cutoff_conflict` adds the current `cutoff` integer. No
+error echoes a key, nonce, AAD value, pairing code, token, or planner value.
 
-| Code                        | Layer             | HTTP | Condition                                                                              | Client action                                                   | Test owner       |
-| --------------------------- | ----------------- | ---- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------------- |
-| `plaintext_not_allowed`     | Worker            | 409  | Session-mode `none` append, or a pull page with a post-cutoff `none` row.              | Encrypt the change; never upload plaintext.                     | #208, #212       |
-| `plaintext_prefix_mismatch` | Client only       | n/a  | Recomputed sealed-prefix digest differs from the MAC-verified digest.                  | Stop; keep cursor and planner; report history mismatch.         | #208, #212       |
-| `key_not_initialized`       | Worker            | 409  | Session-mode append before epoch-1 key state exists.                                   | Initialize key state, then retry.                               | #208             |
-| `key_not_confirmed`         | Client only       | n/a  | Local epoch confirmation has not been verified.                                        | Verify the confirmation before appending.                       | #208             |
-| `key_state_conflict`        | Worker and client | 409  | Epoch-1 CAS lost, cutoff mismatch, or a replayed older key state.                      | Discard the generated key, read current state, enroll, re-pull. | #208, #210       |
-| `epoch_superseded`          | Worker            | 409  | New change under a closed epoch.                                                       | Pull and authenticate; re-encode under the active epoch.        | #210             |
-| `epoch_unknown`             | Worker            | 409  | `key_version` has no epoch row or exceeds the active epoch.                            | Pull key state; never invent an epoch.                          | #208, #210       |
-| `epoch_budget_exhausted`    | Worker and client | 409  | Device share, 65th epoch wrap, or accepted-append cap reached.                         | Rotate immediately; stop appends.                               | #210             |
-| `epoch_limit_exceeded`      | Worker            | 409  | The retained-epoch cap would be exceeded at rotation.                                  | Stop; Phase 7 compaction is required.                           | #210             |
-| `write_paused`              | Worker            | 409  | A revocation committed without cutover.                                                | Wait for rotation; keep pending changes.                        | #210             |
-| `rotation_conflict`         | Worker            | 409  | Rotation CAS lost, or the expected epoch or rotation id is stale.                      | Read the winner's key state; never force a second rotation.     | #210             |
-| `roster_mismatch`           | Worker and client | 409  | Expected roster hash or membership set differs from the committed roster.              | Re-fetch and re-verify memberships.                             | #209, #210       |
-| `membership_unverified`     | Client only       | n/a  | A membership MAC, roster, or membership chain fails, or a roster member has no record. | Abort; keep cursor; never use the server roster.                | #209, #210       |
-| `transition_unverified`     | Client only       | n/a  | A transition MAC or the epoch chain fails.                                             | Abort; keep cursor; do not append.                              | #210             |
-| `retained_epoch_missing`    | Client only       | n/a  | The trusted device cannot recover an epoch key for the retained set.                   | Enroll from a fully provisioned device or re-enroll.            | #209             |
-| `pairing_expired`           | Worker            | 409  | Server time passed the 10-minute expiry.                                               | Start a new ceremony.                                           | #206, #209       |
-| `pairing_replayed`          | Worker            | 409  | The pairing is consumed, canceled, or already active, or a second live pairing exists. | Start a new ceremony; never reuse a pairing id.                 | #206, #209       |
-| `attempts_exceeded`         | Worker            | 409  | Three failed confirmations destroyed the pairing.                                      | Start a new ceremony.                                           | #206, #209       |
-| `sas_mismatch`              | Client only       | n/a  | Commitment, reveal MAC, or the displayed code does not match.                          | Abort; destroy the pairing; never auto-retry.                   | #209             |
-| `device_pending`            | Worker            | 409  | A pending device requests an active-device action or key material before approval.     | Complete the approved ceremony.                                 | #207, #209       |
-| `device_revoked`            | Worker            | 403  | A revoked device requests a device-identified action.                                  | Stop; enroll a new device if needed.                            | #207, #210       |
-| `device_key_conflict`       | Worker            | 409  | The same device identifier arrives with a different public key.                        | Generate a new device key and register a new pending device.    | #207             |
-| `device_limit_exceeded`     | Worker            | 409  | The account already has 10 non-revoked devices.                                        | Revoke one first.                                               | #207             |
-| `nonce_reuse`               | Worker            | 409  | A distinct change reuses `(document, epoch, nonce)`.                                   | Stop; inspect the client counter; never reuse the nonce.        | #205, #210       |
-| `payload_too_large`         | Client only       | n/a  | Plaintext exceeds `262128` bytes.                                                      | Keep local; surface explicit recovery.                          | #208             |
-| `request_too_large`         | Worker            | 413  | An ADR-0013 payload, batch, or body limit is exceeded.                                 | Split the batch; a single large change needs explicit recovery. | #208             |
-| `rate_limited`              | Worker            | 429  | A pairing, registration, rotation, or initialization window is exceeded.               | Wait for `Retry-After`, then retry.                             | #206, #207, #210 |
-| `decrypt_failed`            | Client only       | n/a  | Wrong key, bad tag, mismatched AAD, or modified ciphertext.                            | Fail the page; keep cursor, planner, and outbox.                | #208, #212       |
-| `payload_truncated`         | Client only       | n/a  | AES payload is shorter than 17 bytes.                                                  | Fail closed; keep local data.                                   | #208             |
-| `crypto_unavailable`        | Client only       | n/a  | Missing `crypto.subtle` or an insecure context.                                        | Stop; explain the secure-context requirement.                   | #208             |
+| Code                        | Layer             | HTTP | Condition                                                                                    | Client action                                                                       | Test owner             |
+| --------------------------- | ----------------- | ---- | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------- |
+| `plaintext_not_allowed`     | Worker            | 409  | Session-mode new `none` append, or a pull page with a post-cutoff `none` row.                | Encrypt the change; never upload plaintext.                                         | #208, #212             |
+| `plaintext_prefix_mismatch` | Client only       | n/a  | Staged sealed-prefix digest differs from the MAC-verified digest, including a later page.    | Stop; keep cursor, planner, and outbox; report history mismatch.                    | #208, #212             |
+| `key_not_initialized`       | Worker            | 409  | Any new session append before epoch-1 key state exists.                                      | Initialize key state, then retry.                                                   | #208                   |
+| `key_not_confirmed`         | Client only       | n/a  | Local epoch confirmation has not been verified.                                              | Verify the confirmation before appending.                                           | #208                   |
+| `key_state_conflict`        | Worker and client | 409  | Another device won epoch 1, activation base is stale, or a replayed older state is rejected. | Read current state; if the self wrap matches, retry idempotently; otherwise enroll. | #208, #210             |
+| `cutoff_conflict`           | Worker            | 409  | No key state exists but `documents.last_seq` differs from `expected_cutoff`.                 | Re-pull the stable high-water and retry initialization.                             | #208                   |
+| `epoch_superseded`          | Worker            | 409  | New change under a closed epoch.                                                             | Pull and authenticate; re-encode under the active epoch.                            | #210                   |
+| `epoch_unknown`             | Worker            | 409  | `key_version` has no epoch row or exceeds the active epoch.                                  | Pull key state; never invent an epoch.                                              | #208, #210             |
+| `epoch_budget_exhausted`    | Worker and client | 409  | Active-epoch share, 65th active wrap, or accepted-append cap reached.                        | Rotate immediately; stop appends.                                                   | #210                   |
+| `epoch_limit_exceeded`      | Worker            | 409  | The retained-epoch cap would be exceeded at rotation.                                        | Stop; Phase 7 compaction is required.                                               | #210                   |
+| `write_paused`              | Worker            | 409  | A new append, approval, or activation while a revocation awaits cutover.                     | Wait for rotation; keep pending changes.                                            | #210                   |
+| `rotation_conflict`         | Worker            | 409  | Rotation CAS lost, or a revocation or activation changed the base state.                     | Re-read state and re-prepare; never force a second rotation.                        | #210                   |
+| `roster_mismatch`           | Worker and client | 409  | Expected roster hash, survivor set, or membership set differs from the committed roster.     | Re-fetch and re-verify memberships.                                                 | #209, #210             |
+| `membership_unverified`     | Client only       | n/a  | A membership MAC, roster, device id, or membership chain fails, or the receiver is absent.   | Abort; keep cursor; never use the server roster.                                    | #209, #210             |
+| `transition_unverified`     | Client only       | n/a  | A transition MAC, successor commitment, chain, or checkpoint fails.                          | Abort; keep cursor; do not append.                                                  | #210                   |
+| `retained_epoch_missing`    | Client only       | n/a  | The trusted device cannot recover an epoch key for the retained set.                         | Enroll from a fully provisioned device or re-enroll.                                | #209                   |
+| `grant_unverified`          | Client only       | n/a  | The grant MAC, header, or manifest set fails verification.                                   | Stop; destroy the grant; restart the ceremony.                                      | #209                   |
+| `pairing_expired`           | Worker            | 409  | Server time passed the 10-minute expiry.                                                     | Start a new ceremony.                                                               | #206, #209             |
+| `pairing_replayed`          | Worker            | 409  | The pairing is consumed, canceled, or already live, or a second live pairing exists.         | Start a new ceremony; never reuse a pairing id.                                     | #206, #209             |
+| `attempts_exceeded`         | Worker            | 409  | Three human-reported failed comparisons destroyed the pairing.                               | Start a new ceremony.                                                               | #206, #209             |
+| `sas_mismatch`              | Client only       | n/a  | A commitment or reveal MAC, or a pinned peer tuple, does not match.                          | Burn the pairing; never auto-retry.                                                 | #209                   |
+| `device_pending`            | Worker            | 409  | A pending device requests an active-device action or key material before approval.           | Complete the approved ceremony.                                                     | #207, #209             |
+| `device_revoked`            | Worker            | 403  | A revoked device requests a device-identified action.                                        | Stop; register a new device if needed.                                              | #207, #210             |
+| `device_session_invalid`    | Worker            | 403  | The device credential is missing, mismatched, or bound to another account or device.         | Clear the cookie; sign in and register or activate again.                           | #207, #212             |
+| `device_key_conflict`       | Worker            | 409  | The same device identifier arrives with a different public key.                              | Generate a new device key and register a new pending device.                        | #207                   |
+| `device_limit_exceeded`     | Worker            | 409  | The account already has 10 non-revoked devices.                                              | Revoke one first.                                                                   | #207                   |
+| `last_device_revocation`    | Worker            | 409  | Revoking the last active device without `acknowledge_unrecoverable`.                         | Send the explicit acknowledgement or keep the device.                               | #210                   |
+| `nonce_reuse`               | Worker            | 409  | A distinct change reuses `(document, epoch, nonce)`.                                         | Stop the epoch; keep the change; rotate; never retry the nonce.                     | #205, #210             |
+| `nonce_counter_lost`        | Client only       | n/a  | The persisted active-epoch counter is missing or restored backwards.                         | Stop; re-enroll; never start the counter at zero.                                   | #208                   |
+| `payload_too_large`         | Client only       | n/a  | Plaintext exceeds `262128` bytes.                                                            | Keep local; surface explicit recovery; never upload.                                | #208                   |
+| `request_too_large`         | Worker            | 413  | An ADR-0013 payload, batch, or body limit is exceeded by a submitted request.                | Split the batch; a single large change needs explicit recovery.                     | #208                   |
+| `rate_limited`              | Worker            | 429  | A pairing, registration, rotation, or initialization window is exceeded.                     | Wait for `Retry-After`, then retry.                                                 | #206, #207, #208, #210 |
+| `decrypt_failed`            | Client only       | n/a  | Wrong key, bad tag, mismatched AAD, modified ciphertext, or a poisoned active-epoch row.     | Fail permanently; surface the unrecoverable stop; keep local data.                  | #208, #212             |
+| `payload_truncated`         | Client only       | n/a  | AES payload is shorter than 17 bytes.                                                        | Fail closed; keep local data.                                                       | #208                   |
+| `crypto_unavailable`        | Client only       | n/a  | Missing `crypto.subtle` or an insecure context.                                              | Stop; explain the secure-context requirement.                                       | #208                   |
 
-Reused non-Phase-6 codes keep their existing meaning: `400 malformed_request`,
-`401 unauthorized`, `403 origin_forbidden`, `403 csrf_forbidden`,
-`403 recent_auth_required`, `404 not_found`, `405 method_not_allowed`,
+Reused non-Phase-6 codes keep their existing meaning: `400 malformed_request`
+for malformed syntax or type, `401 unauthorized`, `403 origin_forbidden`,
+`403 csrf_forbidden`, `403 recent_auth_required`, `404 not_found` for a missing
+or foreign document, device, or pairing, `405 method_not_allowed`,
 `415 unsupported_media_type`, and `503 temporarily_unavailable`. A closed
-deployment gate, a foreign document, a foreign device, and an unknown pairing
-are all indistinguishable `404 not_found`.
+deployment gate is also an indistinguishable `404 not_found`.
 
 ### Caps and rate limits
 
 | Limit                           | Value                                                |
 | ------------------------------- | ---------------------------------------------------- |
 | Non-revoked devices per account | 10                                                   |
-| Epoch wraps (shares)            | 64 per `(document, epoch)`                           |
+| Active-epoch nonce shares       | 64 per `(document, active epoch)`                    |
 | Device nonce share              | `2^24` per `(document, epoch, device)`               |
 | Aggregate nonce bound           | `2^32` per `(document, epoch)`                       |
 | Accepted appends per epoch      | `2^30`                                               |
 | Retained epochs                 | 4096                                                 |
 | Enrollment page                 | 16 epochs, 8 MiB                                     |
 | Pairing lifetime                | 10 minutes                                           |
-| Pairing attempts                | 3                                                    |
+| Pairing attempts                | 3 human rejections                                   |
 | Pairing creation                | 5 per 10 minutes per device; 20 per hour per account |
 | Pairing approval                | 10 per hour per account                              |
 | Device registration             | 10 per hour per account                              |
@@ -944,28 +1310,30 @@ are all indistinguishable `404 not_found`.
 ## Resources and operations
 
 These are contract targets, not implemented routes. "Recent auth" means
-ADR-0015's five-minute recent-auth window. Each row names the
-implementing issue. All routes are session-authenticated, same-origin, and
-closed unless the Phase 6 gate is on. `{id}` is the document. State-changing
-routes require CSRF.
+ADR-0015's five-minute recent-auth window. Each row names the implementing
+issue. All routes are session-authenticated, same-origin, and closed unless the
+Phase 6 gate is on. `{id}` is the document. State-changing routes require CSRF.
+A device-identified route also requires the `__Host-tanikun_device` credential
+and a matching device owner.
 
-| Method | Path                                                          | Device state        | Recent auth | Success                                                            | Owner |
-| ------ | ------------------------------------------------------------- | ------------------- | ----------- | ------------------------------------------------------------------ | ----- |
-| GET    | `/api/v1/sync/documents/{id}/key-state`                       | active, revoked     | no          | Key state, caller's wraps, memberships, confirmations, transitions | #208  |
-| POST   | `/api/v1/sync/documents/{id}/key-state`                       | pending, active     | yes         | Epoch-1 CAS result and key state                                   | #208  |
-| GET    | `/api/v1/sync/documents/{id}/key-state/epochs`                | active, revoked     | no          | Paged epoch records for catch-up                                   | #210  |
-| POST   | `/api/v1/sync/documents/{id}/rotations`                       | active              | yes         | Committed rotation and key state                                   | #210  |
-| POST   | `/api/v1/sync/documents/{id}/devices`                         | any session         | no          | Pending device row                                                 | #207  |
-| GET    | `/api/v1/sync/documents/{id}/devices`                         | any session         | no          | Device list                                                        | #207  |
-| POST   | `/api/v1/sync/documents/{id}/devices/{device}/revoke`         | active              | yes         | Revocation and cutover or paused state                             | #210  |
-| POST   | `/api/v1/sync/documents/{id}/pairings`                        | pending             | no          | Pairing identifier and expiry                                      | #209  |
-| GET    | `/api/v1/sync/documents/{id}/pairings/{pairing}`              | participant         | no          | Public pairing state                                               | #209  |
-| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/commit`       | trusted active      | no          | Committed pairing                                                  | #209  |
-| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/reveal`       | participant         | no          | Revealed pairing                                                   | #209  |
-| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/approve`      | trusted active      | yes         | Approved grant and stored wraps                                    | #209  |
-| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/activate`     | new pending         | no          | Activated device and key state                                     | #209  |
-| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/cancel`       | participant         | no          | Canceled pairing                                                   | #209  |
-| GET    | `/api/v1/sync/documents/{id}/pairings/{pairing}/key-material` | approved new device | no          | Paged wraps, memberships, confirmations, transitions               | #209  |
+| Method | Path                                                          | Device state                         | Recent auth | Success                                                            | Owner |
+| ------ | ------------------------------------------------------------- | ------------------------------------ | ----------- | ------------------------------------------------------------------ | ----- |
+| GET    | `/api/v1/sync/documents/{id}/key-state`                       | active, revoked                      | no          | Key state, caller's wraps, memberships, confirmations, transitions | #208  |
+| POST   | `/api/v1/sync/documents/{id}/key-state`                       | pending, active                      | yes         | Epoch-1 CAS result and key state                                   | #208  |
+| GET    | `/api/v1/sync/documents/{id}/key-state/epochs`                | active, revoked                      | no          | Paged epoch records for catch-up                                   | #210  |
+| POST   | `/api/v1/sync/documents/{id}/rotations`                       | active                               | yes         | Committed rotation and key state                                   | #210  |
+| POST   | `/api/v1/sync/documents/{id}/devices`                         | any session                          | no          | Pending device row and credential                                  | #207  |
+| GET    | `/api/v1/sync/documents/{id}/devices`                         | any session                          | no          | Device list                                                        | #207  |
+| POST   | `/api/v1/sync/documents/{id}/devices/{device}/revoke`         | active                               | yes         | Revocation and cutover or paused state                             | #210  |
+| POST   | `/api/v1/sync/documents/{id}/pairings`                        | pending                              | no          | Reserved pairing identifier and expiry                             | #209  |
+| GET    | `/api/v1/sync/documents/{id}/pairings/{pairing}`              | new pending or active trusted device | no          | Public pairing state                                               | #209  |
+| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/commit`       | new pending or active trusted device | no          | Committed pairing                                                  | #209  |
+| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/reveal`       | participant                          | no          | Revealed pairing                                                   | #209  |
+| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/reject`       | trusted active                       | no          | Failed comparison recorded; third report destroys the pairing      | #209  |
+| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/approve`      | trusted active                       | yes         | Approved grant snapshot and stores wraps                           | #209  |
+| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/activate`     | new pending                          | no          | Activated device and key state                                     | #209  |
+| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/cancel`       | participant                          | no          | Canceled pairing                                                   | #209  |
+| GET    | `/api/v1/sync/documents/{id}/pairings/{pairing}/key-material` | approved new device                  | no          | Frozen grant snapshot                                              | #209  |
 
 The existing `GET` and `POST /api/v1/sync/document` bootstrap and the two
 changes routes keep ADR-0013 and ADR-0015 behavior. No new field is added to
@@ -991,18 +1359,18 @@ configuration failure returns `503` and never bypasses a gate.
 
 ### Residual metadata review
 
-| Metadata                                 | Observable by | Phase 6 decision                                                                                |
-| ---------------------------------------- | ------------- | ----------------------------------------------------------------------------------------------- |
-| Owner-to-document linkage                | Server and D1 | Accepted. One document per owner is the Phase 4 and Phase 5 invariant.                          |
-| `change_id`                              | Server and D1 | Accepted. It is the plaintext Automerge hash; see the guess-confirmation note below.            |
-| Payload length                           | Server and D1 | Accepted. Padding is not enabled; the option is in [Padding interaction](#padding-interaction). |
-| `crypto_algorithm`                       | Server and D1 | Accepted. It is needed to route and to reject plaintext.                                        |
-| `key_version`                            | Server and D1 | Accepted. It is needed for epoch policy and rotation.                                           |
-| Sequence and page order                  | Server and D1 | Accepted. It is ADR-0013's cursor contract.                                                     |
-| Timing and IP                            | Server        | Accepted. Logs stay redacted; encrypted timing is not hidden.                                   |
-| Device count and enrollment events       | Server and D1 | Accepted. The account sees its own devices; the server sees counts, times, and pairing state.   |
-| Roster size and rotation times           | Server and D1 | Accepted. Rotation is user- and revocation-driven.                                              |
-| Pairing commitments, nonces, public keys | Server        | Accepted. They are public ceremony values and cannot produce the SAS key or code without it.    |
+| Metadata                                                         | Observable by | Phase 6 decision                                                                                |
+| ---------------------------------------------------------------- | ------------- | ----------------------------------------------------------------------------------------------- |
+| Owner-to-document linkage                                        | Server and D1 | Accepted. One document per owner is the Phase 4 and Phase 5 invariant.                          |
+| `change_id`                                                      | Server and D1 | Accepted. It is the plaintext Automerge hash; see the guess-confirmation note below.            |
+| Payload length                                                   | Server and D1 | Accepted. Padding is not enabled; the option is in [Padding interaction](#padding-interaction). |
+| `crypto_algorithm`                                               | Server and D1 | Accepted. It is needed to route and to reject plaintext.                                        |
+| `key_version`                                                    | Server and D1 | Accepted. It is needed for epoch policy and rotation.                                           |
+| Sequence and page order                                          | Server and D1 | Accepted. It is ADR-0013's cursor contract.                                                     |
+| Timing and IP                                                    | Server        | Accepted. Logs stay redacted; encrypted timing is not hidden.                                   |
+| Device count and enrollment events                               | Server and D1 | Accepted. The account sees its own devices; the server sees counts, times, and pairing state.   |
+| Roster size and rotation times                                   | Server and D1 | Accepted. Rotation is user- and revocation-driven.                                              |
+| Pairing commitments, nonces, public keys, SAS binding, grant MAC | Server        | Accepted. They are public ceremony values and cannot produce the SAS key, code hash, or code.   |
 
 The guess-confirmation attack is accepted. A server that can guess a change's
 content can hash it and compare the result with `change_id`. Repeated identical
@@ -1013,6 +1381,12 @@ can be served a consistent but incomplete or stale log. The high-water rollback
 check still works for a client that already observed a higher value. Changing
 `change_id`, keying it, or adding a completeness proof would be wire-breaking and
 belongs to a later contract.
+
+The append-poisoning stop in
+[Device authority](#device-authority-and-the-device-blind-envelope) is accepted
+and recorded separately. A signed-in revoked or pending profile, or the relay,
+can force a permanent `decrypt_failed` stop with one structurally valid row. The
+contract chooses an explicit local unrecoverable state over silent skipping.
 
 ### Approved `docs/threat-model/e2ee.md` outline
 
@@ -1033,14 +1407,18 @@ needs an amendment to this contract.
      authenticated side records.
    - Residual: the metadata table above.
 3. Active-relay class.
-   - The server substitutes public keys, wraps, rosters, memberships,
+   - The server substitutes public keys, wraps, grants, rosters, memberships,
      confirmations, transitions, epochs, or pages; withholds, reorders, replays,
-     forks, rolls back, or denies.
-   - Controls: canonical AAD, SAS confirmation on the trusted device, dual-MAC
-     transitions, MAC-verified memberships and confirmations, monotonic
-     checkpoint, sealed-prefix digest, AEAD tag, cursor high-water.
-   - Residual: denial, incompleteness, freshness, and a consistent fork for a
-     client without local evidence.
+     forks, rolls back, denies, or withholds a cutover from an offline client.
+   - Controls: canonical AAD, human code comparison on the trusted device,
+     grant MAC under the SAS-derived key, dual-MAC transitions with the
+     successor-key commitment, MAC-verified memberships and confirmations,
+     monotonic checkpoint with roster superset, device credential owner and
+     digest checks for device-identified routes, sealed-prefix digest, AEAD
+     tag, cursor high-water.
+   - Residual: denial, incompleteness, freshness, a consistent fork for a client
+     without local evidence, and the append-poisoning stop. Forward
+     confidentiality is scoped to clients that have authenticated the cutover.
 4. Compromised-client class.
    - Malicious delivered JavaScript, XSS, a hostile extension, a compromised
      browser profile, and a stolen unlocked device.
@@ -1052,6 +1430,22 @@ needs an amendment to this contract.
 6. Residual leakage table and each accepted risk with its owner issue.
 7. Verification mapping to the tests and proofs in #212 and #213, with the
    limits of loopback and virtual-authenticator evidence.
+
+## Handoff reconciliation
+
+Every #203 handoff item is decided here. The spike's proposed names map to this
+contract as follows:
+
+| #203 item                                  | Phase 6 decision                                                                                               |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `unsupported_key_version`                  | Renamed to `epoch_unknown`; a closed epoch is `epoch_superseded`.                                              |
+| `nonce_exhausted`                          | Renamed to `epoch_budget_exhausted`; the budget is per active epoch and rotation is required.                  |
+| `tanikun-v1:device-key-wrap` HKDF label    | Replaced by the canonical `wrap` `info` array with the protocol, document, and epoch.                          |
+| Per-device nonce allocation and accounting | Active-epoch durable shares, `2^24` each, 64 maximum; closed epochs are exempt.                                |
+| Wrap AAD and HKDF `info` ownership         | Canonical in `e2ee.mjs` and the golden fixture; inline encoders are rejected.                                  |
+| Two-handle DEK transfer question           | Own-wrap recovery for retained-epoch enrollment; rotation generates a new DEK; the loss matrix is pinned.      |
+| No nonce history or IV-length enforcement  | Client counter, active-epoch shares, server `nonce_reuse` detection, and a stop-and-rotate collision response. |
+| `nonce_reuse` as a product check           | Required by #204 and enforced by a D1 uniqueness index, not left as a detection query.                         |
 
 ## Artifact ownership and case inventory
 
@@ -1079,21 +1473,26 @@ an envelope version decision.
 
 ### `docs/contracts/sync-v1.json` cases owned by #208
 
-New setup keys and cases:
-
-| Fixture section or case                            | Assertion                                                                                   |
-| -------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `key_state.epoch_one`                              | A committed epoch-1 key state with cutoff and digest.                                       |
-| `key_state.paused`                                 | A paused cutover row with `write_paused` and `pending_cutover`.                             |
-| `key_state_conflict`                               | The second epoch-1 initialization returns `409 key_state_conflict` plus the current state.  |
-| `session_aes_append`                               | A valid AES envelope is accepted with the active `key_version`.                             |
-| `session_none_append`                              | A session `none` append returns `409 plaintext_not_allowed` with no write.                  |
-| `session_append_before_key_state`                  | A session AES append before initialization returns `409 key_not_initialized`.               |
-| `post_cutoff_none_pull`                            | A pull page containing a post-cutoff `none` row returns `409 plaintext_not_allowed`.        |
-| `sealed_prefix_boundary`                           | `none` rows at or below the cutoff are returned; the client checks the digest.              |
-| `oversized_plaintext`                              | `262129` plaintext bytes map to `413 request_too_large`; `262128` maps to a 262144 payload. |
-| `malformed_key_state_id` and `malformed_device_id` | Foreign, missing, and malformed resource identifiers are `404` or `400`.                    |
-| `session_none_append_dev_bearer_control`           | The dev-bearer `none` path still succeeds, proving the downgrade gate is mode-scoped.       |
+| Fixture section or case                            | Assertion                                                                                 |
+| -------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `key_state.epoch_one`                              | A committed epoch-1 key state with cutoff, digest, and one active share.                  |
+| `key_state.paused`                                 | A paused cutover row with both pause flags and the unchanged roster.                      |
+| `key_state_conflict`                               | Another device's epoch-1 win returns `409 key_state_conflict` plus the current state.     |
+| `init_retry_same_device`                           | The winning initialization retried byte-equal returns `200` and the current state.        |
+| `cutoff_conflict`                                  | A stale `expected_cutoff` with no key state returns `409 cutoff_conflict` and the cutoff. |
+| `session_aes_append`                               | A valid AES envelope is accepted with the active `key_version`.                           |
+| `session_none_append`                              | A new session `none` append returns `409 plaintext_not_allowed` with no write.            |
+| `session_none_duplicate`                           | A byte-equal duplicate of a committed `none` row is a no-write `200`.                     |
+| `session_append_before_key_state`                  | A session append before initialization returns `409 key_not_initialized`.                 |
+| `post_cutoff_none_pull`                            | A pull page containing a post-cutoff `none` row returns `409 plaintext_not_allowed`.      |
+| `sealed_prefix_boundary`                           | `none` rows at or below the cutoff are returned; the client stages and checks the digest. |
+| `oversized_plaintext_local`                        | `262129` plaintext bytes stop locally with `payload_too_large` and are never uploaded.    |
+| `oversized_ciphertext_backstop`                    | A submitted payload above 262144 bytes returns `413 request_too_large`.                   |
+| `paused_duplicate_precedence`                      | A byte-equal duplicate succeeds while paused; a new envelope returns `write_paused`.      |
+| `stale_same_id_conflict`                           | A different envelope for a committed `change_id` returns `409 change_conflict`.           |
+| `byte_capped_batch`                                | A 20-envelope batch above 4 MiB is rejected without a partial write.                      |
+| `malformed_key_state_id` and `malformed_device_id` | Malformed identifiers are `400`; missing or foreign identifiers are `404`.                |
+| `session_none_append_dev_bearer_control`           | The dev-bearer `none` path still succeeds, proving the downgrade gate is mode-scoped.     |
 
 `packages/sync-contract/contract.mjs` edits owned by #208:
 
@@ -1106,19 +1505,21 @@ New setup keys and cases:
 
 ### `docs/contracts/sync-v1.json` cases owned by #210
 
-| Fixture section or case     | Assertion                                                                            |
-| --------------------------- | ------------------------------------------------------------------------------------ |
-| `epoch_superseded`          | A new change under a closed epoch returns `409 epoch_superseded` and writes nothing. |
-| `epoch_unknown`             | An unknown or future `key_version` returns `409 epoch_unknown`.                      |
-| `nonce_reuse`               | A distinct change reusing `(document, epoch, nonce)` returns `409 nonce_reuse`.      |
-| `exact_duplicate_any_epoch` | An identical envelope is a no-write duplicate after rotation and after revocation.   |
-| `mixed_epoch_batch`         | One invalid envelope rolls back the whole batch and consumes no sequence.            |
-| `write_paused`              | An append while paused returns `409 write_paused`.                                   |
-| `rotation_conflict`         | The losing rotation returns `409 rotation_conflict` plus the winner's state.         |
-| `roster_mismatch`           | A stale expected roster hash returns `409 roster_mismatch`.                          |
-| `revoked_device_denial`     | Device-identified actions return `403 device_revoked`; retained reads still succeed. |
-| `key_state_replay`          | An older key state is rejected by the client checkpoint.                             |
-| `epoch_budget_exhausted`    | The 65th share and the append cap return `409 epoch_budget_exhausted`.               |
+| Fixture section or case        | Assertion                                                                            |
+| ------------------------------ | ------------------------------------------------------------------------------------ |
+| `epoch_superseded`             | A new change under a closed epoch returns `409 epoch_superseded` and writes nothing. |
+| `epoch_unknown`                | An unknown or future `key_version` returns `409 epoch_unknown`.                      |
+| `nonce_reuse`                  | A distinct change reusing `(document, epoch, nonce)` returns `409 nonce_reuse`.      |
+| `idempotent_retry_every_epoch` | A byte-equal envelope is a no-write duplicate after rotation and after revocation.   |
+| `mixed_epoch_batch`            | One invalid envelope rolls back the whole batch and consumes no sequence.            |
+| `write_paused`                 | A new append while paused returns `409 write_paused`.                                |
+| `rotation_conflict`            | The losing rotation returns `409 rotation_conflict` plus the winner's state.         |
+| `rotation_retry_same_id`       | A retried committed `rotation_id` returns `200` with the committed state.            |
+| `roster_mismatch`              | A stale expected roster hash or survivor set returns `409 roster_mismatch`.          |
+| `revoked_device_denial`        | Device-identified actions return `403 device_revoked`; retained reads still succeed. |
+| `key_state_replay`             | An older key state or same-epoch roster is rejected by the client checkpoint.        |
+| `epoch_budget_exhausted`       | The 65th active share and the append cap return `409 epoch_budget_exhausted`.        |
+| `closed_epoch_share_exempt`    | A closed-epoch wrap does not increment the active share count.                       |
 
 `packages/sync-contract/contract.mjs` edits owned by #210: none. Epoch policy,
 rotation, revocation, and the checkpoint are server and client state, not
@@ -1143,20 +1544,20 @@ fixture's response assertions and this contract first.
 
 | #204 acceptance area                                                            | Contract section                            | Proof owner            |
 | ------------------------------------------------------------------------------- | ------------------------------------------- | ---------------------- |
-| Device authority, consequences, deferred signal, narrowed claim                 | Device authority                            | #204, #212             |
-| First-device CAS, loser behavior                                                | First device and epoch 1                    | #208                   |
-| Key state, epochs, side records, one wrap, MAC hard stop                        | Key state, epochs, and side records         | #205, #208, #210       |
-| Canonical bindings, one encoder, fixture, inline encoders rejected              | Canonical encodings                         | #204, #208, #209, #210 |
-| AES-GCM wrapping, AES-KW rejection, HKDF info, DEK handles                      | Key wrapping and the DEK handle             | #208, #209             |
-| SAS commit and reveal, code, expiry, attempts, trusted confirmation             | Pairing and the SAS ceremony                | #206, #209             |
-| Retained epochs, deterministic order, empty-log proof                           | Enrollment scope and proof of key           | #209                   |
-| Dual-MAC transitions, verified roster, revocation, pause, last device, catch-up | Rotation, epoch transitions, and revocation | #210                   |
-| Append epoch rule, duplicate, supersession, outbox fidelity                     | Append, retry, supersession, and the outbox | #208, #210             |
+| Device authority, consequences, device credential, append stop, deferred signal | Device authority                            | #204, #207, #212       |
+| First-device CAS, row-count guard, lost response, loser behavior                | First device and epoch 1                    | #208                   |
+| Key state, epochs, side records, one wrap, MAC hard stop, epoch acceptance      | Key state, epochs, and side records         | #205, #208, #210       |
+| Canonical bindings, one encoder, fixture, grant, inline encoders rejected       | Canonical encodings                         | #204, #208, #209, #210 |
+| AES-GCM wrapping, AES-KW rejection, HKDF info, DEK handles, loss matrix         | Key wrapping and the DEK handle             | #208, #209             |
+| SAS reservation, pinning, code hash and binding, expiry, attempts, grant MAC    | Pairing and the SAS ceremony                | #206, #209             |
+| Retained epochs, prospective grant CAS, empty-log proof                         | Enrollment scope and proof of key           | #209                   |
+| Successor commitment, rotation predicate, revocation, last device, catch-up     | Rotation, epoch transitions, and revocation | #210                   |
+| Append order, duplicate, supersession, legacy prefix staging                    | Append, retry, supersession, and the outbox | #208, #210             |
 | Sealed prefix, read-only pre-init, legacy outbox, fresh-document rejection      | Plaintext cutover                           | #208                   |
 | `/api/v2` decision and ADR-0013 amendment                                       | API compatibility                           | #204, #208             |
 | Error, cap, and limit table                                                     | Errors, caps, and limits                    | #204 through #213      |
-| NIST budget, payload cap, request and response limits, padding                  | Nonce budget and payload limits             | #208, #210             |
-| Residual metadata, guess confirmation, threat-model outline                     | Residual metadata and threat model          | #204, #212             |
+| NIST budget, active shares, payload cap, request and response limits, padding   | Nonce budget and payload limits             | #208, #210             |
+| Residual metadata, guess confirmation, append stop, threat-model outline        | Residual metadata and threat model          | #204, #212             |
 | Deployment gates and deferred PRF                                               | Deployment gates                            | #207, #208, #213       |
 | Case inventory for `sync-v1.json` and `contract.mjs`                            | Artifact ownership and case inventory       | #208, #210             |
 
@@ -1169,16 +1570,22 @@ current D1 schema in `apps/api/migrations/`, the browser storage layout in
 Run inside `nix develop`:
 
 ```sh
+node --test tests/integration/e2ee-contract.test.mjs
 just test
 just test-d1
 just lint
 ```
 
-The focused canonical test is
-`node --test tests/integration/e2ee-contract.test.mjs`. It checks every fixture
-vector, every negative case, the undefined and null matrix, the SAS code rule,
-the HKDF info separation, the device id derivation, the sealed-prefix digest,
-the crypto-free module source, and the shared UUID rule.
+The focused canonical test checks every fixture vector, every negative case, the
+undefined and null matrix, the custom-array serializer, the SAS code hash and
+binding separation, the grant MAC, every fixture MAC and successor commitment,
+the real P-256 fixture points, the HKDF `info` bytes, the device id derivation,
+the sealed-prefix digest, the crypto-free module source, and the shared UUID
+rule.
+
+The same test is in the `web` and `api` Nix `checkPhase` lists, so
+`nix flake check` and the release build gate fixture drift. `just test` also
+runs it.
 
 Open items belong to later issues, not this contract:
 
