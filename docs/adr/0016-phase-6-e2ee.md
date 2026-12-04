@@ -274,8 +274,10 @@ only state-changing key operation. The last active device can be revoked only wi
 `acknowledge_unrecoverable` under recent auth, and never deletes key material. A
 revoked device keeps its historical reads, receives no new-epoch wrap, and is
 denied ordinary device mutations; its only allowed writes are credential
-maintenance (renew, recovery, recovery-key replacement). A grace credential
-authorizes only the exact pending renew confirm.
+maintenance (renew, recovery, recovery-key replacement). The current credential
+authorizes the pending renew confirm mutation; the matching unexpired grace
+predecessor authorizes only the exact committed read-back of that rotation and
+candidate.
 
 ### Cutover and versioning
 
