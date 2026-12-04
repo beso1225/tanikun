@@ -155,6 +155,9 @@ test("encrypts a change with ADR-0013 AAD, a 12-byte nonce, and ciphertext plus 
   const { page, errors } = await openPage(context);
 
   const capability = await call(page, "capability");
+  const chromiumVersion = capability.userAgent.match(/Chrome\/(\S+)/u)?.[1];
+  console.log(`chromium ${chromiumVersion}`);
+  assert.match(String(chromiumVersion), /^\d+\.\d+\.\d+\.\d+$/u);
   assert.equal(capability.secureContext, true);
   assert.match(capability.origin, /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.equal(capability.subtleEncrypt, "function");
