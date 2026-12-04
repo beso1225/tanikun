@@ -24,6 +24,7 @@ Start with the current phase documents.
 - [Phase 5 physical PRF results](PHASE_5_PRF_RESULTS.md)
 - [Phase 5 passkey sessions and account boundary](adr/0015-passkey-session-account-boundary.md)
 - [Phase 5 authentication abuse limits](AUTH_ABUSE_LIMITS.md)
+- [Phase 6 crypto spike](PHASE_6_CRYPTO_SPIKE.md)
 - [Accessibility baseline](ACCESSIBILITY.md)
 - [Mutation testing](MUTATION.md)
 - [Mutation baseline](mutation-baseline.json)

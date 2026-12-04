@@ -136,6 +136,14 @@ test-prf-probe:
     node --test --test-timeout=60000 tests/integration/prf-probe-core.test.mjs tests/integration/prf-probe-server.test.mjs
     node --test --test-timeout=120000 tests/integration/prf-probe-page.test.mjs
 
+# Verify the Phase 6 crypto spike as one bounded command: Chromium Web Crypto
+# with a persistent-profile restart, and workerd with a real local D1 binding.
+# Neither half needs the MoonBit build, so this recipe does not depend on
+# `build` and uses the spike-only Vitest entry.
+test-crypto-spike:
+    node --test --test-timeout=120000 tests/integration/crypto-spike-browser.test.mjs
+    XDG_CONFIG_HOME="$PWD/.cache/wrangler-config" WRANGLER_LOG_PATH=.wrangler/logs pnpm exec vitest run --config vitest.crypto.config.mts
+
 # Verify Automerge core, change exchange, and IndexedDB through MoonBit FFI.
 test-automerge: build
     moon test --target js -p beso1225/tanikun-automerge-spike
