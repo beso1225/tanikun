@@ -110,6 +110,13 @@ jobs:
       - name: Check the isolated PRF probe with synthetic credentials
         timeout-minutes: 5
         run: nix develop path:. -c just test-prf-probe
+      - name: Prove the Phase 6 crypto spike in Chromium and workerd
+        timeout-minutes: 10
+        run: |
+          nix develop path:. -c bash -eu <<'SCRIPT'
+            pnpm install --frozen-lockfile
+            just test-crypto-spike
+          SCRIPT
       - name: Exercise the Phase 4 dev-bearer sync harness with packaged web and Worker
         timeout-minutes: 20
         run: |
