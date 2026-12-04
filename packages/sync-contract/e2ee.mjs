@@ -894,6 +894,70 @@ export function validateKeyEnvelope(record) {
 // grant key; the new device verifies that MAC before it trusts any wrap,
 // confirmation, or membership in the grant. A relay that swaps a wrap and its
 // records together still fails the MAC.
+function sameBytes(left, right) {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+function membershipParts(record) {
+  const { mac, ...preimage } = record;
+  return { preimage: encodeMembershipRecord(preimage), mac };
+}
+
+function validateBaseMembershipSet(record, field) {
+  if (!Array.isArray(record.base_memberships)) {
+    fail(`${field}.base_memberships`);
+  }
+  if (
+    record.base_memberships.length < 1 ||
+    record.base_memberships.length >= E2EE_LIMITS.maxDevices
+  ) {
+    fail(`${field}.base_memberships`);
+  }
+  const base = [];
+  const ids = [];
+  for (const membership of record.base_memberships) {
+    exactObject(
+      membership,
+      [
+        "document_id",
+        "key_version",
+        "device_id",
+        "public_key",
+        "role",
+        "approver_device_id",
+        "pairing_id",
+        "mac",
+      ],
+      `${field}.base_membership`,
+    );
+    if (
+      membership.document_id !== record.document_id ||
+      membership.key_version !== record.base_key_version
+    ) {
+      fail(`${field}.base_membership`);
+    }
+    validateMembershipRecord(membership);
+    const publicKey = requirePublicKey(
+      membership.public_key,
+      `${field}.base_membership.public_key`,
+    );
+    if (ids.length > 0 && membership.device_id <= ids.at(-1)) {
+      fail(`${field}.base_membership.device_id`);
+    }
+    ids.push(membership.device_id);
+    base.push({
+      record: membership,
+      publicKey,
+      parts: membershipParts(membership),
+    });
+  }
+  return base;
+}
+
 export function encodeGrantManifest(record) {
   const field = "grant_manifest";
   exactObject(
@@ -901,6 +965,7 @@ export function encodeGrantManifest(record) {
     [
       "document_id",
       "pairing_id",
+      "round",
       "base_key_version",
       "base_rotation_id",
       "base_roster_hash",
@@ -913,11 +978,15 @@ export function encodeGrantManifest(record) {
       "wraps",
       "memberships",
       "confirmations",
+      "base_memberships",
+      "base_confirmations",
     ],
     field,
   );
   requireUuid(record.document_id, `${field}.document_id`);
   requireFixedBase64Url(record.pairing_id, 16, `${field}.pairing_id`);
+  requireCount(record.round, `${field}.round`, 3);
+  if (record.round < 1) fail(`${field}.round`);
   requireEpoch(record.base_key_version, `${field}.base_key_version`);
   if (record.base_key_version === 1) {
     if (record.base_rotation_id !== "") fail(`${field}.base_rotation_id`);
@@ -969,6 +1038,97 @@ export function encodeGrantManifest(record) {
   if (record.base_key_version > E2EE_LIMITS.maxRetainedEpochs) {
     fail(`${field}.base_key_version`);
   }
+
+  const base = validateBaseMembershipSet(record, field);
+  const baseIds = new Set(base.map((member) => member.record.device_id));
+  if (!baseIds.has(record.trusted_device_id)) {
+    fail(`${field}.trusted_device_id`);
+  }
+  const baseByDevice = new Map(
+    base.map((member) => [member.record.device_id, member]),
+  );
+  const trustedBase = baseByDevice.get(record.trusted_device_id);
+  if (
+    trustedBase.publicKey[1] !== trustedPublicKey[1] ||
+    trustedBase.publicKey[2] !== trustedPublicKey[2]
+  ) {
+    fail(`${field}.trusted_public_key`);
+  }
+
+  // Base confirmations are pinned with the base state. They are the mutable
+  // active-epoch rows that a later grant can reissue, so the approved new
+  // device never reads them live.
+  if (!Array.isArray(record.base_confirmations)) {
+    fail(`${field}.base_confirmations`);
+  }
+  if (record.base_confirmations.length !== base.length) {
+    fail(`${field}.base_confirmations`);
+  }
+  const baseConfirmations = [];
+  const baseConfirmationIds = [];
+  for (const confirmation of record.base_confirmations) {
+    exactObject(
+      confirmation,
+      [
+        "document_id",
+        "key_version",
+        "device_id",
+        "public_key",
+        "context",
+        "roster_hash",
+        "plaintext_cutoff_seq",
+        "plaintext_prefix_digest",
+        "mac",
+      ],
+      `${field}.base_confirmation`,
+    );
+    if (
+      confirmation.document_id !== record.document_id ||
+      confirmation.key_version !== record.base_key_version ||
+      confirmation.roster_hash !== record.base_roster_hash ||
+      confirmation.plaintext_cutoff_seq !==
+        record.base_confirmations[0].plaintext_cutoff_seq ||
+      confirmation.plaintext_prefix_digest !==
+        record.base_confirmations[0].plaintext_prefix_digest
+    ) {
+      fail(`${field}.base_confirmation`);
+    }
+    validateEpochConfirmation(confirmation);
+    const publicKey = requirePublicKey(
+      confirmation.public_key,
+      `${field}.base_confirmation.public_key`,
+    );
+    const member = baseByDevice.get(confirmation.device_id);
+    if (
+      !member ||
+      member.publicKey[1] !== publicKey[1] ||
+      member.publicKey[2] !== publicKey[2]
+    ) {
+      fail(`${field}.base_confirmation.public_key`);
+    }
+    if (
+      baseConfirmationIds.length > 0 &&
+      confirmation.device_id <= baseConfirmationIds.at(-1)
+    ) {
+      fail(`${field}.base_confirmation.device_id`);
+    }
+    baseConfirmationIds.push(confirmation.device_id);
+    baseConfirmations.push([
+      confirmation.document_id,
+      confirmation.key_version,
+      confirmation.device_id,
+      publicKey,
+      confirmation.context,
+      confirmation.roster_hash,
+      confirmation.plaintext_cutoff_seq,
+      confirmation.plaintext_prefix_digest,
+      confirmation.mac,
+    ]);
+  }
+  if (baseConfirmationIds.join() !== [...baseIds].join()) {
+    fail(`${field}.base_confirmations`);
+  }
+
   // Each entry carries the fields that differ per epoch. The sender, recipient,
   // enrollment context, pairing identifier, and transcript binding are fixed by
   // the header and rebuilt into the wrap AAD by every verifier.
@@ -1007,15 +1167,15 @@ export function encodeGrantManifest(record) {
     ]);
   }
 
+  // The proposed set is the pinned base set plus exactly one new enrolled
+  // member. Every base record must be byte-equal, including its old pairing id.
   if (!Array.isArray(record.memberships)) fail(`${field}.memberships`);
-  if (
-    record.memberships.length < 1 ||
-    record.memberships.length > E2EE_LIMITS.maxDevices
-  ) {
+  if (record.memberships.length !== base.length + 1) {
     fail(`${field}.memberships`);
   }
   const memberships = [];
   const membershipIds = [];
+  let added = 0;
   for (const membership of record.memberships) {
     exactObject(
       membership,
@@ -1042,20 +1202,6 @@ export function encodeGrantManifest(record) {
       membership.public_key,
       `${field}.membership.public_key`,
     );
-    // Base members are carried byte-for-byte, including an earlier non-empty
-    // pairing id on a previously enrolled member. Only the member being added
-    // must match the current ceremony.
-    if (membership.device_id === record.new_device_id) {
-      if (
-        membership.role !== "enrolled" ||
-        membership.approver_device_id !== record.trusted_device_id ||
-        membership.pairing_id !== record.pairing_id ||
-        membership.public_key.x !== record.new_public_key.x ||
-        membership.public_key.y !== record.new_public_key.y
-      ) {
-        fail(`${field}.membership`);
-      }
-    }
     if (
       membershipIds.length > 0 &&
       membership.device_id <= membershipIds.at(-1)
@@ -1063,6 +1209,28 @@ export function encodeGrantManifest(record) {
       fail(`${field}.membership.device_id`);
     }
     membershipIds.push(membership.device_id);
+    if (membership.device_id === record.new_device_id) {
+      if (
+        membership.role !== "enrolled" ||
+        membership.approver_device_id !== record.trusted_device_id ||
+        membership.pairing_id !== record.pairing_id ||
+        membershipPublicKey[1] !== newPublicKey[1] ||
+        membershipPublicKey[2] !== newPublicKey[2]
+      ) {
+        fail(`${field}.membership`);
+      }
+      added += 1;
+    } else {
+      const baseMember = baseByDevice.get(membership.device_id);
+      if (!baseMember) fail(`${field}.membership.device_id`);
+      const parts = membershipParts(membership);
+      if (
+        !sameBytes(parts.preimage, baseMember.parts.preimage) ||
+        parts.mac !== baseMember.parts.mac
+      ) {
+        fail(`${field}.membership`);
+      }
+    }
     memberships.push([
       membership.document_id,
       membership.key_version,
@@ -1074,21 +1242,9 @@ export function encodeGrantManifest(record) {
       membership.mac,
     ]);
   }
-  if (membershipIds.at(-1) === undefined) fail(`${field}.memberships`);
-  if (!membershipIds.includes(record.new_device_id)) {
-    fail(`${field}.membership.new_device_id`);
-  }
-  if (!membershipIds.includes(record.trusted_device_id)) {
-    fail(`${field}.membership.trusted_device_id`);
-  }
-  const trustedMembership = record.memberships.find(
-    (membership) => membership.device_id === record.trusted_device_id,
-  );
-  if (
-    trustedMembership.public_key.x !== record.trusted_public_key.x ||
-    trustedMembership.public_key.y !== record.trusted_public_key.y
-  ) {
-    fail(`${field}.trusted_public_key`);
+  if (added !== 1) fail(`${field}.membership.new_device_id`);
+  if (membershipIds.length > E2EE_LIMITS.maxDevices) {
+    fail(`${field}.memberships`);
   }
 
   if (!Array.isArray(record.confirmations)) fail(`${field}.confirmations`);
@@ -1173,6 +1329,7 @@ export function encodeGrantManifest(record) {
       E2EE_RECORD.GRANT_MANIFEST,
       record.document_id,
       record.pairing_id,
+      record.round,
       record.base_key_version,
       record.base_rotation_id,
       record.base_roster_hash,
@@ -1185,6 +1342,17 @@ export function encodeGrantManifest(record) {
       wraps,
       memberships,
       confirmations,
+      baseConfirmations,
+      base.map((member) => [
+        member.record.document_id,
+        member.record.key_version,
+        member.record.device_id,
+        member.publicKey,
+        member.record.role,
+        member.record.approver_device_id,
+        member.record.pairing_id,
+        member.record.mac,
+      ]),
     ],
     field,
   );

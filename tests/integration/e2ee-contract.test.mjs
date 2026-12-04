@@ -384,12 +384,85 @@ test("the grant manifest is ordered, authenticated, and substitution-resistant",
     e2ee.encodeBase64Url(hmac(syntheticKey("grant_third"), thirdBytes)),
     fixture.grant_third.mac,
   );
-  const baseMember = third.record.memberships.find(
-    (membership) => membership.device_id !== third.record.new_device_id,
+  assert.equal(third.record.round, 1);
+  assert.equal(third.record.base_memberships.length, 2);
+  assert.equal(third.record.base_confirmations.length, 2);
+  const baseA = third.record.base_memberships.find(
+    (membership) =>
+      membership.device_id ===
+      fixture.vectors.membership_self_epoch_1.wire.device_id,
   );
-  const original = fixture.vectors.membership_enrolled_epoch_1.wire;
-  assert.deepEqual(baseMember, original);
-  assert.notEqual(baseMember.pairing_id, third.record.pairing_id);
+  const baseB = third.record.base_memberships.find(
+    (membership) =>
+      membership.device_id ===
+      fixture.vectors.membership_enrolled_epoch_1.wire.device_id,
+  );
+  assert.deepEqual(baseA, fixture.vectors.membership_self_epoch_1.wire);
+  assert.deepEqual(baseB, fixture.vectors.membership_enrolled_epoch_1.wire);
+  assert.notEqual(baseB.pairing_id, third.record.pairing_id);
+  assert.deepEqual(
+    third.record.base_confirmations.find(
+      (confirmation) =>
+        confirmation.device_id ===
+        fixture.vectors.confirmation_epoch_1_reissued.wire.device_id,
+    ),
+    fixture.vectors.confirmation_epoch_1_reissued.wire,
+  );
+  assert.deepEqual(
+    third.record.base_confirmations.find(
+      (confirmation) =>
+        confirmation.device_id ===
+        fixture.vectors.confirmation_enrolled_epoch_1.wire.device_id,
+    ),
+    fixture.vectors.confirmation_enrolled_epoch_1.wire,
+  );
+
+  const rosterEnrolled = fixture.vectors.roster_epoch_1_enrolled.record;
+  const rosterThree = fixture.vectors.roster_epoch_1_three_devices.record;
+  assert.equal(
+    e2ee.encodeBase64Url(sha256(e2ee.encodeRoster(rosterEnrolled))),
+    third.record.base_roster_hash,
+  );
+  assert.equal(
+    e2ee.encodeBase64Url(sha256(e2ee.encodeRoster(rosterThree))),
+    third.record.proposed_roster_hash,
+  );
+  const membershipKey = syntheticKey("membership_epoch_1");
+  for (const membership of third.record.memberships) {
+    assert.equal(
+      membership.mac,
+      e2ee.encodeBase64Url(
+        hmac(
+          membershipKey,
+          e2ee.encodeMembershipRecord(without(membership, "mac")),
+        ),
+      ),
+      `third membership ${membership.device_id}`,
+    );
+  }
+  const confirmationKey = syntheticKey("confirmation_epoch_1");
+  for (const confirmation of third.record.confirmations) {
+    assert.equal(
+      confirmation.mac,
+      e2ee.encodeBase64Url(
+        hmac(
+          confirmationKey,
+          e2ee.encodeEpochConfirmation(without(confirmation, "mac")),
+        ),
+      ),
+      `third confirmation ${confirmation.device_id}`,
+    );
+  }
+  const newMembership = third.record.memberships.find(
+    (membership) => membership.device_id === third.record.new_device_id,
+  );
+  assert.equal(newMembership.role, "enrolled");
+  assert.equal(newMembership.pairing_id, third.record.pairing_id);
+  assert.equal(newMembership.device_id, fixture.identifiers.device_c.device_id);
+  assert.deepEqual(
+    newMembership.public_key,
+    fixture.identifiers.device_c.public_key,
+  );
   assert.equal(
     third.record.memberships.filter(
       (membership) => membership.role === "enrolled",
@@ -741,50 +814,62 @@ test("key envelope and key state reject inconsistent records", () => {
 test("the grant manifest caps the retained epoch set before walking it", () => {
   const base = fixture.vectors.grant_manifest_third_device.record;
   const wrap = base.wraps[0];
-  const wraps = (count) =>
-    Array.from({ length: count }, (_, index) => ({
+  const atEpoch = (count, corruptWrap = false) => ({
+    ...base,
+    round: 1,
+    base_key_version: count,
+    base_rotation_id: e2ee.encodeBase64Url(new Uint8Array(16)),
+    wraps: Array.from({ length: count }, (_, index) => ({
       ...wrap,
       key_version: index + 1,
-    }));
-  const memberships = base.memberships.map((membership) => ({
-    ...membership,
-    key_version: 4096,
-  }));
-  const confirmations = base.confirmations.map((confirmation) => ({
-    ...confirmation,
-    key_version: 4096,
-  }));
-  const atCap = {
-    ...base,
-    base_key_version: 4096,
-    base_rotation_id: e2ee.encodeBase64Url(new Uint8Array(16)),
-    wraps: wraps(4096),
-    memberships,
-    confirmations,
-  };
-  assert.ok(e2ee.encodeGrantManifest(atCap).length > 0);
-  assertMalformed(() =>
-    e2ee.encodeGrantManifest({
-      ...atCap,
-      base_key_version: 4097,
-      wraps: wraps(4097),
-    }),
-  );
+      ...(corruptWrap && index === 0 ? { wrapped_key: "bad" } : {}),
+    })),
+    base_memberships: base.base_memberships.map((membership) => ({
+      ...membership,
+      key_version: count,
+    })),
+    base_confirmations: base.base_confirmations.map((confirmation) => ({
+      ...confirmation,
+      key_version: count,
+    })),
+    memberships: base.memberships.map((membership) => ({
+      ...membership,
+      key_version: count,
+    })),
+    confirmations: base.confirmations.map((confirmation) => ({
+      ...confirmation,
+      key_version: count,
+    })),
+  });
+  assert.ok(e2ee.encodeGrantManifest(atEpoch(4096)).length > 0);
+  for (const record of [atEpoch(4097), atEpoch(4097, true)]) {
+    assert.throws(
+      () => e2ee.encodeGrantManifest(record),
+      (error) =>
+        error instanceof e2ee.E2eeError &&
+        error.code === "malformed_request" &&
+        error.field === "grant_manifest.base_key_version",
+      "the cap must win before any wrap entry is read",
+    );
+  }
 });
 
 test("all fixture public keys are valid P-256 points and derive their IDs", () => {
   for (const key of [
     fixture.identifiers.device_a.public_key,
     fixture.identifiers.device_b.public_key,
+    fixture.identifiers.device_c.public_key,
     fixture.identifiers.ephemeral_self,
     fixture.identifiers.ephemeral_enrollment,
     fixture.identifiers.ephemeral_rotation,
+    fixture.identifiers.ephemeral_third,
   ]) {
     assert.ok(importPublicKey(key).asymmetricKeyType === "ec");
   }
   for (const device of [
     fixture.identifiers.device_a,
     fixture.identifiers.device_b,
+    fixture.identifiers.device_c,
   ]) {
     assert.equal(
       e2ee.encodeBase64Url(

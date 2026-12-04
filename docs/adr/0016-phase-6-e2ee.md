@@ -54,24 +54,27 @@ another device's public identifier. It gains nothing: registration creates a
 successful unwrap and confirmation check, which needs the private key.
 
 Device-identified routes need a server-enforceable caller binding. Registration
-issues a `__Host-tanikun_device` credential, an opaque one-year cookie whose
-SHA-256 digest is stored on the device row. Every device-identified route
-requires the session and this credential, the same owner, an allowed device
-state, and a matching digest. The binding survives sign-in and fails closed on
-an account switch. Appends and pulls remain device-blind and do not require it.
-A same-account profile presenting another device's public identifier has no
-matching credential and cannot act as that device.
+issues a device credential: 32 random bytes stored per account and device in
+`tanikun-e2ee.credentials` and sent as `X-Tanikun-Device`. The server stores only
+its SHA-256 digest and a one-year expiry. Every device-identified route requires
+the session, this credential, the same owner, an allowed device state, an
+unexpired digest match, and the exact Origin. No cookie is used, so the binding
+is account-scoped, survives an Alice to Bob to Alice switch, and cannot be
+overwritten by another account's registration. Appends and pulls remain
+device-blind and do not require it. A same-account profile without the
+credential, the pending bootstrap secret, or the recovery key cannot act as that
+device.
 
-The first registration also stores a browser-generated recovery digest on the
-pending row. Plain re-registration never re-issues the credential; only the same
-browser, presenting the recovery secret while the row is still `pending` and
-never approved, may recover it once. An `active` or `revoked` row never
-re-issues, and a lost response after activation needs a new device key. Activation
-checks the stored digest and does not consume or rotate it, so the credential
-remains valid for every later device-identified route, including a revoked
-device's allowed reads. The Worker stores and compares only opaque bearer digests
-(the device credential, the pending-row registration recovery secret, and the
-Phase 5 session token); it performs no document cryptography.
+A current credential renews within 30 days of expiry. A non-extractable P-256
+ECDSA recovery key, registered at first registration, signs a one-time
+account-, device-, and session-bound challenge and reissues a credential for the
+same active or revoked row after expiry or credential loss, preserving its keys
+and membership. A session-only caller cannot renew or recover. The pending row
+keeps a separate browser-generated bootstrap recovery digest until activation;
+plain re-registration never re-issues through a session alone. Activation checks
+the digest and does not consume or rotate it. The Worker stores opaque bearer
+digests and verifies the recovery signature as authentication plumbing; it
+performs no document cryptography.
 
 The append surface has one accepted availability consequence. A signed-in
 revoked or pending profile, or the relay, can submit a structurally valid
@@ -162,6 +165,14 @@ fault closes the pairing immediately. The code is displayed on both devices and
 confirmed only on the trusted device, and the new device also records a local
 comparison gate before it uses the grant.
 
+Every pairing mutation and retry carries `expected_round`. A delayed prior-round
+request fails `pairing_round_stale` without changing state, spending an attempt,
+or spending a share. Local consent and a staged grant are keyed by
+`(pairing_id, round, sas_transcript_binding)`, and a round reset, cancel, or
+expiry clears the local gate, both local states, and the staged grant. A
+client-detected cryptographic failure cancels the pairing to `failed` with a
+reason and is not a human attempt.
+
 The trusted device transfers every retained epoch, ascending, one wrap per
 epoch, plus the proposed active-epoch membership set and one re-issued
 confirmation per roster member. It authenticates the complete ordered grant
@@ -170,15 +181,25 @@ new device verifies that MAC before it trusts any candidate DEK or confirmation;
 this is the trust anchor on an empty log. A relay that substitutes a wrap and its
 records together fails the MAC.
 
-The grant binds the base epoch, rotation identifier, base roster hash, proposed
-roster hash, both participants, the SAS binding, every wrap, the membership set,
-and the confirmation set. The server stores it as an immutable snapshot, serves
-every key-material page from that snapshot, and activation compare-and-sets the
-base rotation identifier and roster hash. A concurrent enrollment or stale grant
-fails `key_state_conflict`; the new device restarts with fresh nonces. The new
-device verifies all MACs, the roster, the epoch chain, the sealed prefix, its own
-confirmation, and the lowest-sequence retained change per epoch, then activates
-in one idempotent transaction.
+The grant binds the round, base epoch, rotation identifier, base roster hash,
+the complete mutable base records (`base_memberships` and `base_confirmations`
+captured at approval), the proposed roster hash, both participants, the SAS
+binding, every wrap, the proposed membership set, and the proposed confirmation
+set. Existing base membership bytes, including an earlier enrollee's original
+pairing id, are carried unchanged; only the new member matches the current
+ceremony. The manifest is capped at 4096 epochs before it is walked. Approval
+stores it as an immutable snapshot and debits one active-epoch share; activation
+inserts the live wraps and compare-and-sets the base. The approved new device
+never reads mutable base rows live. A concurrent rotation CAS on version or
+rotation id fails `rotation_conflict`, a changed roster or survivor set fails
+`roster_mismatch`, and an epoch-1 or stale activation base fails
+`key_state_conflict`; the new device restarts with fresh nonces. The snapshot
+is retained for the pairing expiry plus ten minutes for read-back and then
+deleted with its pairing row; its share stays spent. Historical closed epochs
+are separate paged records and are immutable, unlike the single mutable base
+pinned in the snapshot. The new device verifies all MACs, the roster, the epoch
+chain, the sealed prefix, its own confirmation, and the lowest-sequence retained
+change per epoch, then activates in one idempotent transaction.
 
 ### Rotation and revocation
 
@@ -199,9 +220,13 @@ confirmed initialization or grant with an empty rotation id, compare only the
 terminal transition at the checkpoint version, and verify lower historical
 transitions for chain continuity without advancing the checkpoint.
 
-A revocation commits the revocation and either a prepared rotation batch with
-the target excluded, using the same survivor predicate, or `write_paused` with
-`pending_cutover` in the same batch. A paused revocation does not change the
+A revocation request carries `revocation_id`, the target, the expected epoch,
+rotation id, and roster hash, the acknowledgement, and, for a cutover, the new
+rotation id plus the prepared rotation records and wraps with the target
+excluded. The batch commits the revocation and either that prepared rotation,
+using the same survivor predicate, or `write_paused` with `pending_cutover`.
+A cutover-by-revocation counts against the rotation rate limit and spacing; a
+paused-only revocation does not. A paused revocation does not change the
 roster or confirmations. While paused, new rows, approval, and activation fail
 `write_paused`; an exact-duplicate append still recovers, and rotation is the
 only state-changing key operation. The last active device can be revoked only with
@@ -218,8 +243,11 @@ accepted only at or below the cutoff with a matching digest. Before key state
 exists, a session log is read-only. A fresh encrypted document is rejected
 because `documents.owner_id` is UNIQUE and rewriting committed envelopes breaks
 ADR-0013's immutability. A legacy plaintext outbox entry is reconciled only
-after the full sealed prefix is staged and verified; a matching committed change
-is dropped after the local commit, and only an absent change is re-encoded.
+after the full sealed prefix is staged and verified. Every staged response
+commits its observed high-water before validation, merging, or the next request;
+a later bad page leaves that evidence while the merged cursor and outbox stay
+unchanged. A matching committed change is dropped after the local commit, and
+only an absent change is re-encoded.
 
 This is not an `/api/v2` change: the envelope and algorithm set are unchanged,
 the accepted set narrows for one closed mode, and the same first-party client
@@ -242,9 +270,10 @@ counter is created at zero once, with the first stored epoch key and its share
 claim; a newly enrolled device creates it rather than failing. A claimed counter
 that is missing or rewound fails with `nonce_counter_lost`; a restored snapshot
 can restore the high-water with the counter, so the control is bounded to
-uninterrupted honest storage. A known loss or a suspected random-IV collision
-stops the epoch and requires confirmed rotation or a fresh device identity, never
-a retried nonce.
+uninterrupted honest storage. A known counter loss or a suspected random-IV
+collision stops the epoch and requires a confirmed rotation, never a retried
+nonce. A fresh device identity replaces a lost device only after that rotation;
+it does not continue the suspect epoch.
 
 Phase 6 adds a separate IndexedDB database, `tanikun-e2ee` version 1, for device
 keys, own wraps, counters and claims, pinned pairing rounds, staged grants, and
@@ -256,7 +285,10 @@ device identifier, and rejects a mismatch.
 
 ### Claims and gates
 
-Session mode requires AES envelopes and initialized key state. `none` remains
+Session mode requires AES envelopes and initialized key state. Dev-bearer runs
+only ADR-0013's shared structural, gap, duplicate, conflict, sequence, and batch
+steps; it never runs session key-state, pause, epoch, nonce, share, or budget
+policy. `none` remains
 local dev-bearer only. Every device, key-state, pairing, rotation, and revocation
 route is closed unless its gate is on, and a closed gate is an indistinguishable
 `404`. Default, preview, and production reject plaintext sync and unapproved key
