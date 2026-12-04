@@ -285,11 +285,16 @@ export async function wrapDocumentKey({
       name: "AES-GCM",
       iv,
       additionalData,
+      tagLength: 128,
     });
     return new Uint8Array(wrapped);
   } finally {
+    // Release the only reference after handing it to the observer, so the
+    // observer can confirm it held a real extractable handle and that the
+    // variable is null afterwards. GC timing and zeroization stay unobservable.
+    const released = handle;
     handle = null;
-    onHandleCleared(handle);
+    onHandleCleared(released, handle);
   }
 }
 
@@ -306,7 +311,7 @@ export async function unwrapDocumentKeyBytes({
     "raw",
     wrapped,
     wrapKey,
-    { name: "AES-GCM", iv, additionalData },
+    { name: "AES-GCM", iv, additionalData, tagLength: 128 },
     { name: "AES-GCM", length: 256 },
     true,
     ["encrypt", "decrypt"],
@@ -324,7 +329,7 @@ export async function unwrapDocumentKeyHandle({
     "raw",
     wrapped,
     wrapKey,
-    { name: "AES-GCM", iv, additionalData },
+    { name: "AES-GCM", iv, additionalData, tagLength: 128 },
     { name: "AES-GCM", length: 256 },
     false,
     ["encrypt", "decrypt"],

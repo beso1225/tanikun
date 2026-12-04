@@ -36,6 +36,8 @@ const documentId = "11111111-1111-4111-8111-111111111111";
 const otherDocumentId = "22222222-2222-4222-8222-222222222222";
 const changeId = "a".repeat(64);
 const otherChangeId = "c".repeat(64);
+const ciphertextChangeId = "b".repeat(64);
+const tagChangeId = "d".repeat(64);
 
 async function captured(operation) {
   return operation().then(
@@ -91,6 +93,72 @@ async function unboundedEnvelope(size, { keyVersion = 1 } = {}) {
     ),
   );
   return buildEnvelope({ documentId, changeId, keyVersion, nonce, payload });
+}
+
+function envelopeAad(envelope) {
+  return changeAad(
+    envelope.document_id,
+    envelope.change_id,
+    envelope.key_version,
+  );
+}
+
+async function openEnvelope(key, envelope) {
+  return new Uint8Array(
+    await crypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv: base64Bytes(envelope.nonce),
+        additionalData: envelopeAad(envelope),
+        tagLength: 128,
+      },
+      key,
+      base64Bytes(envelope.payload),
+    ),
+  );
+}
+
+// A true same-DEK, same-epoch nonce reuse: two plaintexts encrypted with the
+// same key and the same 12-byte nonce, with different change AAD.
+async function envelopeWithNonce(
+  key,
+  nonce,
+  { change = changeId, keyVersion = 1, plaintext },
+) {
+  const payload = new Uint8Array(
+    await crypto.subtle.encrypt(
+      {
+        name: "AES-GCM",
+        iv: nonce,
+        additionalData: changeAad(documentId, change, keyVersion),
+        tagLength: 128,
+      },
+      key,
+      plaintext,
+    ),
+  );
+  return buildEnvelope({
+    documentId,
+    changeId: change,
+    keyVersion,
+    nonce,
+    payload,
+  });
+}
+
+function insertRawChange(payload, { seq, change }) {
+  return env.DB.prepare(
+    "INSERT INTO changes (document_id, seq, change_id, payload, envelope_version, crypto_alg, key_version, nonce, envelope, created_at) VALUES (?1, ?2, ?3, ?4, 1, 'AES-256-GCM', 1, ?5, ?6, 0)",
+  )
+    .bind(
+      documentId,
+      seq,
+      change,
+      payload,
+      crypto.getRandomValues(new Uint8Array(12)),
+      new Uint8Array([1]),
+    )
+    .run();
 }
 
 async function seeded(options = {}) {
@@ -250,22 +318,20 @@ it("holds the 262128/262144 decoded payload cap with real ciphertext", async () 
   );
   expect((await repository.pull("dev-alice", documentId)).cursor).toBe(1);
 
-  // The D1 CHECK is an independent byte-length guard, not tag verification.
-  const inserted = await captured(() =>
-    env.DB.prepare(
-      "INSERT INTO changes (document_id, seq, change_id, payload, envelope_version, crypto_alg, key_version, nonce, envelope, created_at) VALUES (?1, ?2, ?3, ?4, 1, 'AES-256-GCM', 1, ?5, ?6, 0)",
-    )
-      .bind(
-        documentId,
-        2,
-        otherChangeId,
-        base64Bytes(exceeds.payload),
-        crypto.getRandomValues(new Uint8Array(12)),
-        new Uint8Array([1]),
-      )
-      .run(),
+  // The D1 payload-length CHECK is an independent byte guard, not tag
+  // verification. The rejected row is otherwise valid, and the same row with a
+  // 262144-byte payload inserts, which isolates the length constraint.
+  const rejected = await captured(() =>
+    insertRawChange(base64Bytes(exceeds.payload), {
+      seq: 2,
+      change: otherChangeId,
+    }),
   );
-  expect(inserted).toBeInstanceOf(Error);
+  expect(rejected).toBeInstanceOf(Error);
+  expect(rejected.message).toContain(
+    "CHECK constraint failed: typeof(payload) = 'blob' AND length(payload) BETWEEN 1 AND 262144",
+  );
+  expect(rejected.message).toContain("SQLITE_CONSTRAINT_CHECK");
   expect(
     await env.DB.prepare(
       "SELECT COUNT(*) AS count FROM changes WHERE document_id = ?1",
@@ -273,6 +339,22 @@ it("holds the 262128/262144 decoded payload cap with real ciphertext", async () 
       .bind(documentId)
       .first(),
   ).toEqual({ count: 1 });
+
+  const accepted = await insertRawChange(base64Bytes(fits.payload), {
+    seq: 2,
+    change: otherChangeId,
+  });
+  expect(accepted.success).toBe(true);
+  expect(
+    await env.DB.prepare(
+      "SELECT COUNT(*) AS count FROM changes WHERE document_id = ?1",
+    )
+      .bind(documentId)
+      .first(),
+  ).toEqual({ count: 2 });
+  await env.DB.prepare("DELETE FROM changes WHERE document_id = ?1 AND seq = 2")
+    .bind(documentId)
+    .run();
 });
 
 it("rejects an unknown or future key version as an unsupported epoch", async () => {
@@ -298,85 +380,87 @@ it("rejects an unknown or future key version as an unsupported epoch", async () 
   });
 });
 
-it("detects a nonce reused by another change against stored D1 rows", async () => {
+it("detects a same-DEK, same-epoch nonce collision against stored D1 rows", async () => {
   const repository = await seeded();
-  const first = await realEnvelope();
-  await repository.append("dev-alice", documentId, [first]);
-
-  // A second, differently keyed change that reuses the stored nonce. The
-  // server has no nonce history and accepts it, which is why the client nonce
-  // counter and the per-epoch budget are the actual controls.
-  const reuse = await realEnvelope({
-    change: otherChangeId,
-    plaintext: encoder.encode("reused nonce plaintext"),
+  const documentKey = await createDocumentKey();
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const first = await envelopeWithNonce(documentKey, nonce, {
+    plaintext: encoder.encode("first plaintext"),
   });
+  const second = await envelopeWithNonce(documentKey, nonce, {
+    change: otherChangeId,
+    plaintext: encoder.encode("second plaintext"),
+  });
+
+  // The server keeps no nonce history, so both real ciphertexts are accepted.
+  // The client nonce counter and the cross-device per-epoch budget are the
+  // actual controls; this query is a detection mechanism only.
   expect(
-    await repository.append("dev-alice", documentId, [
-      { ...reuse, nonce: first.nonce },
-    ]),
+    await repository.append("dev-alice", documentId, [first, second]),
   ).toMatchObject({ cursor: 2 });
 
   const rows = await env.DB.prepare(
-    "SELECT change_id FROM changes WHERE document_id = ?1 AND nonce = ?2 ORDER BY seq",
+    "SELECT change_id FROM changes WHERE document_id = ?1 AND key_version = ?2 AND nonce = ?3 ORDER BY seq",
   )
-    .bind(documentId, base64Bytes(first.nonce))
+    .bind(documentId, 1, nonce)
     .all();
   expect(rows.results.map((row) => row.change_id)).toEqual([
     changeId,
     otherChangeId,
   ]);
-  expect(rows.results.filter((row) => row.change_id !== otherChangeId)).toEqual(
-    [{ change_id: changeId }],
-  );
+  // #204 should surface a stable `nonce_reuse` code if it ever adds this check.
+  // The spike adds no product query, index, or migration.
+  expect(rows.results).toHaveLength(2);
 });
 
-it("accepts a wrong key, a modified ciphertext, and a modified tag without decrypting", async () => {
+it("persists a wrong key, a ciphertext mutation, and a tag mutation without decrypting", async () => {
   const repository = await seeded();
-  const encryptedWithOtherKey = await realEnvelope({
-    key: await createDocumentKey(),
-  });
-  const tampered = structuredClone(
-    await realEnvelope({ change: otherChangeId }),
-  );
-  const bytes = base64Bytes(tampered.payload);
-  bytes[0] ^= 0xff;
-  tampered.payload = bytesToBase64(bytes);
-
-  // Structural validation and storage pass for bytes that a client cannot
-  // decrypt. No server-side decrypt or tag verification is added, so the
-  // Worker cannot detect a wrong key.
-  expect(contract.validateEnvelope(tampered, documentId).payload).toHaveLength(
-    bytes.length,
-  );
-  await expect(
-    repository.append("dev-alice", documentId, [
-      encryptedWithOtherKey,
-      tampered,
-    ]),
-  ).resolves.toMatchObject({ cursor: 2 });
-  const page = await repository.pull("dev-alice", documentId);
-  expect(page.changes.map((entry) => entry.payload)).toEqual([
-    encryptedWithOtherKey.payload,
-    bytesToBase64(bytes),
-  ]);
-
-  // The same bytes fail to decrypt with the document key, which is the
-  // client-side check the Worker cannot perform.
   const documentKey = await createDocumentKey();
-  expect(
-    await captured(() =>
-      crypto.subtle.decrypt(
-        {
-          name: "AES-GCM",
-          iv: base64Bytes(tampered.nonce),
-          additionalData: changeAad(documentId, otherChangeId, 1),
-          tagLength: 128,
-        },
-        documentKey,
-        bytes,
-      ),
-    ),
-  ).toBeInstanceOf(Error);
+  const control = await realEnvelope({ key: documentKey });
+  const alternateKey = await realEnvelope({
+    key: await createDocumentKey(),
+    change: otherChangeId,
+  });
+  const ciphertextMutation = structuredClone(
+    await realEnvelope({ key: documentKey, change: ciphertextChangeId }),
+  );
+  const ciphertextBytes = base64Bytes(ciphertextMutation.payload);
+  ciphertextBytes[0] ^= 0xff;
+  ciphertextMutation.payload = bytesToBase64(ciphertextBytes);
+  const tagMutation = structuredClone(
+    await realEnvelope({ key: documentKey, change: tagChangeId }),
+  );
+  const tagBytes = base64Bytes(tagMutation.payload);
+  tagBytes[tagBytes.length - 1] ^= 0xff;
+  tagMutation.payload = bytesToBase64(tagBytes);
+  const fixtures = [control, alternateKey, ciphertextMutation, tagMutation];
+
+  // Structural validation and storage accept all four fixtures unchanged.
+  for (const fixture of fixtures) {
+    validateSpikeEnvelope(fixture, documentId);
+  }
+  await expect(
+    repository.append("dev-alice", documentId, fixtures),
+  ).resolves.toMatchObject({ cursor: 4 });
+  const page = await repository.pull("dev-alice", documentId);
+  expect(page.changes).toEqual(
+    fixtures.map((fixture, index) => ({
+      ...fixture,
+      server_sequence: index + 1,
+    })),
+  );
+
+  // The intended DEK opens the control and fails every altered fixture. The
+  // Worker performs neither check, so it cannot detect a wrong key or a
+  // modified tag.
+  expect(decoder.decode(await openEnvelope(documentKey, control))).toBe(
+    "phase 6 spike plaintext",
+  );
+  for (const fixture of [alternateKey, ciphertextMutation, tagMutation]) {
+    expect(
+      await captured(() => openEnvelope(documentKey, fixture)),
+    ).toBeInstanceOf(Error);
+  }
 
   const exported = Object.keys(contract);
   expect(

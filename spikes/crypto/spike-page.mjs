@@ -75,7 +75,16 @@ async function aeadRoundTrip({ documentId, changeId, keyVersion, size }) {
     keyVersion,
     plaintext,
   });
+  const second = await encryptChange({
+    key,
+    documentId,
+    changeId,
+    keyVersion,
+    plaintext,
+  });
   const validated = validateSpikeEnvelope(result.envelope, documentId);
+  const nonce = base64Bytes(result.envelope.nonce);
+  const secondNonce = base64Bytes(second.envelope.nonce);
   const aad = changeAad(documentId, changeId, keyVersion);
   const decrypted = await decryptChange({
     key,
@@ -84,7 +93,10 @@ async function aeadRoundTrip({ documentId, changeId, keyVersion, size }) {
     additionalData: aad,
   });
   return {
-    nonceBytes: base64Bytes(result.envelope.nonce).length,
+    nonceBytes: nonce.length,
+    nonceCanonical: bytesToBase64(nonce) === result.envelope.nonce,
+    secondNonceDiffers: !equalBytes(nonce, secondNonce),
+    secondPayloadDiffers: result.envelope.payload !== second.envelope.payload,
     tagBytes: CRYPTO_SPIKE.tagBytes,
     ciphertextBytes: result.payload.length - CRYPTO_SPIKE.tagBytes,
     payloadBytes: result.payload.length,
@@ -295,6 +307,61 @@ function mutatedWrapAad(input, field) {
   }
 }
 
+async function wrapOnce({
+  recipient,
+  recipientPublicJwk,
+  documentKeyBytes,
+  documentId,
+  keyVersion,
+  pairingId,
+  sasTranscriptHash,
+}) {
+  const sender = await generateEphemeralKeyPair();
+  const senderPublicJwk = await publicJwk(sender.publicKey);
+  const salt = crypto.getRandomValues(
+    new Uint8Array(CRYPTO_SPIKE.wrapSaltBytes),
+  );
+  const wrapKey = await deriveWrapKey({
+    privateKey: sender.privateKey,
+    publicKey: recipient.publicKey,
+    salt,
+    info: wrapInfo(),
+  });
+  const additionalData = wrapAad({
+    documentId,
+    keyVersion,
+    senderPublicJwk,
+    recipientPublicJwk,
+    pairingId,
+    sasTranscriptHash,
+  });
+  const iv = crypto.getRandomValues(new Uint8Array(CRYPTO_SPIKE.wrapIvBytes));
+  let cleanup = null;
+  const wrapped = await wrapDocumentKey({
+    documentKeyBytes,
+    wrapKey,
+    iv,
+    additionalData,
+    onHandleCleared: (released, remaining) => {
+      cleanup = {
+        releasedIsCryptoKey: released instanceof CryptoKey,
+        releasedExtractable: released?.extractable === true,
+        remainingIsNull: remaining === null,
+      };
+    },
+  });
+  return {
+    senderPublicKey: sender.publicKey,
+    senderPublicJwk,
+    salt,
+    iv,
+    additionalData,
+    wrapped,
+    wrapKey,
+    cleanup,
+  };
+}
+
 async function wrapShape({
   documentId,
   keyVersion,
@@ -302,59 +369,34 @@ async function wrapShape({
   sasTranscriptHash,
 }) {
   const documentKeyBytes = crypto.getRandomValues(new Uint8Array(32));
-  const sender = await generateEphemeralKeyPair();
   const recipient = await generateDeviceKeyPair();
-  const senderPublicJwk = await publicJwk(sender.publicKey);
   const recipientPublicJwk = await publicJwk(recipient.publicKey);
-  const salt = crypto.getRandomValues(
-    new Uint8Array(CRYPTO_SPIKE.wrapSaltBytes),
-  );
-  const wrapAadInput = {
-    documentId,
-    keyVersion,
-    senderPublicJwk,
+  const context = { documentId, keyVersion, pairingId, sasTranscriptHash };
+  // Two independent wraps against the same recipient, each with a fresh
+  // ephemeral sender keypair, HKDF salt, and AES-GCM nonce.
+  const first = await wrapOnce({
+    recipient,
     recipientPublicJwk,
-    pairingId,
-    sasTranscriptHash,
-  };
-  const senderWrapKey = await deriveWrapKey({
-    privateKey: sender.privateKey,
-    publicKey: recipient.publicKey,
-    salt,
-    info: wrapInfo(),
+    documentKeyBytes,
+    ...context,
+  });
+  const second = await wrapOnce({
+    recipient,
+    recipientPublicJwk,
+    documentKeyBytes,
+    ...context,
   });
   const recipientWrapKey = await deriveWrapKey({
     privateKey: recipient.privateKey,
-    publicKey: sender.publicKey,
-    salt,
+    publicKey: first.senderPublicKey,
+    salt: first.salt,
     info: wrapInfo(),
   });
-  const wrapIv = crypto.getRandomValues(
-    new Uint8Array(CRYPTO_SPIKE.wrapIvBytes),
-  );
-  const secondIv = crypto.getRandomValues(
-    new Uint8Array(CRYPTO_SPIKE.wrapIvBytes),
-  );
-  const additionalData = wrapAad(wrapAadInput);
-  let wrapHandleCleared = false;
-  const wrapped = await wrapDocumentKey({
-    documentKeyBytes,
-    wrapKey: senderWrapKey,
-    iv: wrapIv,
-    additionalData,
-    onHandleCleared: (handle) => {
-      wrapHandleCleared = handle === null;
-    },
-  });
-  const wrappedAgain = await wrapDocumentKey({
-    documentKeyBytes,
-    wrapKey: senderWrapKey,
-    iv: secondIv,
-    additionalData,
-  });
+  const additionalData = first.additionalData;
+  const wrapIv = first.iv;
   const unwrappedBytes = await attempt(() =>
     unwrapDocumentKeyBytes({
-      wrapped,
+      wrapped: first.wrapped,
       wrapKey: recipientWrapKey,
       iv: wrapIv,
       additionalData,
@@ -362,7 +404,7 @@ async function wrapShape({
   );
   const unwrappedHandle = await attempt(() =>
     unwrapDocumentKeyHandle({
-      wrapped,
+      wrapped: first.wrapped,
       wrapKey: recipientWrapKey,
       iv: wrapIv,
       additionalData,
@@ -388,12 +430,21 @@ async function wrapShape({
   }
   const nonExtractableHandle = await importDocumentKey(documentKeyBytes);
   const nonExtractableWrap = await attempt(() =>
-    crypto.subtle.wrapKey("raw", nonExtractableHandle, senderWrapKey, {
+    crypto.subtle.wrapKey("raw", nonExtractableHandle, recipientWrapKey, {
       name: "AES-GCM",
       iv: wrapIv,
       additionalData,
+      tagLength: 128,
     }),
   );
+  const wrapAadInput = {
+    documentId,
+    keyVersion,
+    senderPublicJwk: first.senderPublicJwk,
+    recipientPublicJwk,
+    pairingId,
+    sasTranscriptHash,
+  };
   const aadFields = [
     "documentId",
     "keyVersion",
@@ -406,7 +457,7 @@ async function wrapShape({
   for (const field of aadFields) {
     const rejected = await attempt(() =>
       unwrapDocumentKeyBytes({
-        wrapped,
+        wrapped: first.wrapped,
         wrapKey: recipientWrapKey,
         iv: wrapIv,
         additionalData: mutatedWrapAad(wrapAadInput, field),
@@ -439,7 +490,7 @@ async function wrapShape({
     const bytes = new Uint8Array(
       await crypto.subtle.wrapKey("raw", extractableDocumentKey, kwHandle, {
         name: "AES-KW",
-        additionalData: additionalData,
+        additionalData,
       }),
     );
     return equalBytes(bytes, kwPlain);
@@ -458,52 +509,30 @@ async function wrapShape({
       name: "AES-KW",
     }),
   );
-  const gcmAadBound = await attempt(async () => {
-    const plain = new Uint8Array(
-      await crypto.subtle.wrapKey(
-        "raw",
-        extractableDocumentKey,
-        senderWrapKey,
-        {
-          name: "AES-GCM",
-          iv: wrapIv,
-          additionalData,
-        },
-      ),
-    );
-    const changed = new Uint8Array(
-      await crypto.subtle.wrapKey(
-        "raw",
-        extractableDocumentKey,
-        senderWrapKey,
-        {
-          name: "AES-GCM",
-          iv: wrapIv,
-          additionalData: mutatedWrapAad(wrapAadInput, "documentId"),
-        },
-      ),
-    );
-    return !equalBytes(plain, changed);
-  });
 
   return {
     aead: CRYPTO_SPIKE.aead,
-    wrapIvBytes: wrapIv.length,
-    wrapSaltBytes: salt.length,
-    wrappedBytes: wrapped.length,
-    wrappedUniquePerNonce: !equalBytes(wrapped, wrappedAgain),
-    noncesDiffer: !equalBytes(wrapIv, secondIv),
+    wrapIvBytes: first.iv.length,
+    wrapSaltBytes: first.salt.length,
+    wrappedBytes: first.wrapped.length,
+    senderPublicKeysDiffer:
+      first.senderPublicJwk.x !== second.senderPublicJwk.x ||
+      first.senderPublicJwk.y !== second.senderPublicJwk.y,
+    saltsDiffer: !equalBytes(first.salt, second.salt),
+    noncesDiffer: !equalBytes(first.iv, second.iv),
+    wrappedUnique: !equalBytes(first.wrapped, second.wrapped),
     documentKeyBytes: documentKeyBytes.length,
-    wrapHandleCleared,
-    senderPublicJwk,
+    wrapHandleCleanup: first.cleanup,
+    secondWrapHandleCleanup: second.cleanup,
+    senderPublicJwk: first.senderPublicJwk,
     recipientPublicJwk,
     wrapAadBase64: bytesToBase64(additionalData),
     wrapAadText: new TextDecoder().decode(additionalData),
     senderWrapKey: {
-      algorithm: senderWrapKey.algorithm.name,
-      length: senderWrapKey.algorithm.length,
-      extractable: senderWrapKey.extractable,
-      usages: senderWrapKey.usages,
+      algorithm: first.wrapKey.algorithm.name,
+      length: first.wrapKey.algorithm.length,
+      extractable: first.wrapKey.extractable,
+      usages: first.wrapKey.usages,
     },
     unwrappedMatches:
       unwrappedBytes.ok && equalBytes(unwrappedBytes.value, documentKeyBytes),
@@ -530,7 +559,6 @@ async function wrapShape({
       nonExtractableRejected: !kwNonExtractable.ok,
       nonExtractableError: kwNonExtractable.ok ? null : kwNonExtractable.error,
     },
-    gcmWrapAadBound: gcmAadBound.ok === true && gcmAadBound.value === true,
   };
 }
 
@@ -623,14 +651,18 @@ async function wrapWithDeviceKey({
   const wrapIv = crypto.getRandomValues(
     new Uint8Array(CRYPTO_SPIKE.wrapIvBytes),
   );
-  let wrapHandleCleared = false;
+  let cleanup = null;
   const wrapped = await wrapDocumentKey({
     documentKeyBytes,
     wrapKey,
     iv: wrapIv,
     additionalData,
-    onHandleCleared: (handle) => {
-      wrapHandleCleared = handle === null;
+    onHandleCleared: (released, remaining) => {
+      cleanup = {
+        releasedIsCryptoKey: released instanceof CryptoKey,
+        releasedExtractable: released?.extractable === true,
+        remainingIsNull: remaining === null,
+      };
     },
   });
   return {
@@ -639,7 +671,7 @@ async function wrapWithDeviceKey({
     saltBase64: bytesToBase64(salt),
     wrapIvBase64: bytesToBase64(wrapIv),
     wrapAadBase64: bytesToBase64(additionalData),
-    wrapHandleCleared,
+    wrapHandleCleanup: cleanup,
     wrapKeyExtractable: wrapKey.extractable,
     recipientPublicJwk: stored.publicJwk,
   };

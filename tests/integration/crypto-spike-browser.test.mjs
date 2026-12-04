@@ -11,13 +11,12 @@
 
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { pathToFileURL } from "node:url";
-
-import { startStaticServer } from "./planner-harness.mjs";
 
 const playwrightCore = process.env.PLAYWRIGHT_CORE;
 assert.ok(
@@ -29,6 +28,81 @@ const { chromium } = await import(
 );
 
 const repositoryRoot = resolve(import.meta.dirname, "../..");
+// Serve only the spike fixture files and the shared contract module. The page
+// imports `../../packages/sync-contract/contract.mjs`, so that one repository
+// file is mapped explicitly instead of exposing the whole checkout.
+const SPIKE_FILES = new Map([
+  [
+    "/spikes/crypto/index.html",
+    {
+      file: join(repositoryRoot, "spikes/crypto/index.html"),
+      type: "text/html; charset=utf-8",
+    },
+  ],
+  [
+    "/spikes/crypto/spike-page.mjs",
+    {
+      file: join(repositoryRoot, "spikes/crypto/spike-page.mjs"),
+      type: "text/javascript; charset=utf-8",
+    },
+  ],
+  [
+    "/spikes/crypto/crypto-spike.mjs",
+    {
+      file: join(repositoryRoot, "spikes/crypto/crypto-spike.mjs"),
+      type: "text/javascript; charset=utf-8",
+    },
+  ],
+  [
+    "/spikes/crypto/device-key-store.mjs",
+    {
+      file: join(repositoryRoot, "spikes/crypto/device-key-store.mjs"),
+      type: "text/javascript; charset=utf-8",
+    },
+  ],
+  [
+    "/packages/sync-contract/contract.mjs",
+    {
+      file: join(repositoryRoot, "packages/sync-contract/contract.mjs"),
+      type: "text/javascript; charset=utf-8",
+    },
+  ],
+]);
+
+function startSpikeServer() {
+  const server = createServer(async (request, response) => {
+    let pathname;
+    try {
+      pathname = new URL(request.url, "http://127.0.0.1").pathname;
+    } catch {
+      response.writeHead(400).end();
+      return;
+    }
+    const entry = SPIKE_FILES.get(pathname);
+    if (!entry) {
+      response.writeHead(404).end();
+      return;
+    }
+    try {
+      const body = await readFile(entry.file);
+      response.writeHead(200, {
+        "Content-Type": entry.type,
+        "Cache-Control": "no-store",
+      });
+      response.end(body);
+    } catch {
+      response.writeHead(404).end();
+    }
+  });
+  return new Promise((resolvePromise, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      resolvePromise({ server, origin: `http://127.0.0.1:${port}` });
+    });
+  });
+}
+
 const documentId = "11111111-1111-4111-8111-111111111111";
 const changeId = "a".repeat(64);
 const pairingId = "pairing-spike-1";
@@ -44,7 +118,7 @@ let server;
 let origin;
 
 before(async () => {
-  ({ server, origin } = await startStaticServer(repositoryRoot));
+  ({ server, origin } = await startSpikeServer());
 });
 
 after(() => new Promise((resolveClose) => server.close(resolveClose)));
@@ -117,9 +191,14 @@ test("encrypts a change with ADR-0013 AAD, a 12-byte nonce, and ciphertext plus 
     envelope_version: 1,
     key_version: 1,
   });
-  assert.equal(atob(envelope.nonce).length, 12);
+  const nonce = atob(envelope.nonce);
+  assert.equal(nonce.length, 12);
+  assert.equal(btoa(nonce), envelope.nonce);
   assert.equal(atob(envelope.payload).length, 144);
-  assert.notEqual(envelope.nonce, envelope.payload.slice(0, 16));
+  assert.equal(result.nonceBytes, 12);
+  assert.equal(result.nonceCanonical, true);
+  assert.equal(result.secondNonceDiffers, true);
+  assert.equal(result.secondPayloadDiffers, true);
 
   const canonical = JSON.parse(result.canonicalEnvelopeText);
   assert.deepEqual(canonical, [
@@ -216,9 +295,20 @@ test("wraps the 32-byte document key with ECDH P-256, HKDF-SHA-256, and AES-256-
   assert.equal(evidence.wrapIvBytes, 12);
   assert.equal(evidence.wrapSaltBytes, 32);
   assert.equal(evidence.wrappedBytes, 48);
-  assert.equal(evidence.wrappedUniquePerNonce, true);
+  assert.equal(evidence.senderPublicKeysDiffer, true);
+  assert.equal(evidence.saltsDiffer, true);
   assert.equal(evidence.noncesDiffer, true);
-  assert.equal(evidence.wrapHandleCleared, true);
+  assert.equal(evidence.wrappedUnique, true);
+  assert.deepEqual(evidence.wrapHandleCleanup, {
+    releasedIsCryptoKey: true,
+    releasedExtractable: true,
+    remainingIsNull: true,
+  });
+  assert.deepEqual(evidence.secondWrapHandleCleanup, {
+    releasedIsCryptoKey: true,
+    releasedExtractable: true,
+    remainingIsNull: true,
+  });
   assert.deepEqual(evidence.senderWrapKey, {
     algorithm: "AES-GCM",
     length: 256,
@@ -274,9 +364,8 @@ test("rejects AES-KW because it cannot carry additional authenticated data", asy
       code: null,
     },
   });
-  // The AES-GCM wrap output does change when its AAD changes, which is the
-  // property AES-KW cannot provide.
-  assert.equal(evidence.gcmWrapAadBound, true);
+  // The per-field unwrap rejections above prove that AES-GCM binds the wrap
+  // AAD, which is the property AES-KW cannot provide.
   assert.deepEqual(errors, []);
 });
 
@@ -290,7 +379,11 @@ test("requires a transiently extractable wrap handle for the non-extractable doc
     name: "InvalidAccessError",
     code: null,
   });
-  assert.equal(evidence.wrapHandleCleared, true);
+  assert.deepEqual(evidence.wrapHandleCleanup, {
+    releasedIsCryptoKey: true,
+    releasedExtractable: true,
+    remainingIsNull: true,
+  });
   assert.deepEqual(errors, []);
 });
 
@@ -331,7 +424,11 @@ test("reloads a persisted non-extractable device key and uses it for deriveKey",
     documentKeyBase64,
     ...support,
   });
-  assert.equal(wrapped.wrapHandleCleared, true);
+  assert.deepEqual(wrapped.wrapHandleCleanup, {
+    releasedIsCryptoKey: true,
+    releasedExtractable: true,
+    remainingIsNull: true,
+  });
   assert.equal(wrapped.wrapKeyExtractable, false);
   const unwrapped = await call(page, "unwrapWithDeviceKey", {
     profileId: profile,
