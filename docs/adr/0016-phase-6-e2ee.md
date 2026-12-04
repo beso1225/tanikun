@@ -77,7 +77,15 @@ same active or revoked row after expiry or credential loss, preserving its keys
 and membership. A failed or replayed challenge returns the same recovery failure
 and a lost verify or confirm response restarts or retries safely. The
 recovery-key operation with a current credential and recent auth replaces a lost
-recovery public key before expiry. A session-only caller cannot renew or
+recovery public key before expiry. Recovery options, verify, and confirm require
+recent auth as well. A monotonic `credential_revision` and
+`recovery_key_revision` bind every challenge and pending candidate to the
+owner, device, session, and revisions, with explicit lifetimes; confirmation
+compare-and-sets the candidate and revisions, invalidates superseded ones, and
+returns an exact committed retry without reapplying. The client persists a
+candidate and operation id in the E2EE IndexedDB store before confirm, fenced by
+a per-device Web Lock, so a crash after commit is recovered by an authenticated
+read even beyond the predecessor's grace. A session-only caller cannot renew or
 recover. The pending row keeps a separate browser-generated bootstrap recovery
 digest until registration completes or the row is permanently abandoned; plain
 re-registration never re-issues through a session alone. Activation checks the
@@ -199,9 +207,10 @@ records together fails the MAC.
 The grant binds the round, base epoch, rotation identifier, base roster hash,
 the complete mutable base records (`base_memberships` and `base_confirmations`
 captured at approval), the immutable transition entering the base epoch
-(`base_transition`, empty at epoch 1), the proposed roster hash, both
-participants, the SAS binding, every wrap, the proposed membership set, and the
-proposed confirmation set. Its canonical field order is header, wraps, proposed
+(`base_transition`: `[]` at epoch 1, otherwise the exact nine-element
+`[document_id,from_key_version,to_key_version,rotation_id,roster_hash_from,roster_hash_to,successor_key_commitment,mac_from,mac_to]`
+tuple), the proposed roster hash, both participants, the SAS binding, every
+wrap, the proposed membership set, and the proposed confirmation set. Its canonical field order is header, wraps, proposed
 memberships, proposed confirmations, base memberships, base confirmations, base
 transition; the encoder, fixture, and contract use that one order. One sealed
 prefix spans both confirmation sets, and the proposed cutoff and digest must
@@ -217,9 +226,13 @@ rotation id fails `rotation_conflict`, a changed roster or survivor set fails
 is retained for the pairing expiry plus ten minutes for read-back and then
 deleted with its pairing row; its share stays spent. Historical closed epochs
 are separate paged records and are immutable, unlike the single mutable base
-pinned in the snapshot. The new device verifies all MACs, the roster, the epoch
-chain, the sealed prefix, its own confirmation, and the lowest-sequence retained
-change per epoch, then activates in one idempotent transaction.
+pinned in the snapshot. The new device gates on local SAS consent, verifies the grant MAC and pinned
+header, reconstructs each recipient wrap AAD and unwraps into provisional
+handles, then verifies every proposed and base membership and confirmation MAC,
+both roster hashes, the base transition (an empty marker at epoch 1, two MACs
+and the successor commitment for a rotated base), the sealed prefix, its own
+confirmation, and the lowest-sequence retained change per epoch. Only then does
+it promote the handles and activate in one idempotent transaction.
 
 ### Rotation and revocation
 
@@ -252,7 +265,9 @@ roster or confirmations. While paused, new rows, approval, and activation fail
 only state-changing key operation. The last active device can be revoked only with
 `acknowledge_unrecoverable` under recent auth, and never deletes key material. A
 revoked device keeps its historical reads, receives no new-epoch wrap, and is
-denied device-identified actions.
+denied ordinary device mutations; its only allowed writes are credential
+maintenance (renew, recovery, recovery-key replacement). A grace credential
+authorizes only the exact pending renew confirm.
 
 ### Cutover and versioning
 

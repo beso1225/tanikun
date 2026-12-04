@@ -1018,8 +1018,18 @@ test("a rotated base pins the transition entering it", () => {
   };
   const bytes = e2ee.encodeGrantManifest(epochTwo);
   const decoded = JSON.parse(decoder.decode(bytes));
-  assert.equal(decoded[19][2], 2);
-  assert.equal(decoded[19][1], 1);
+  const transitionWire = fixture.vectors.epoch_transition_1_2.wire;
+  assert.deepEqual(decoded[19], [
+    transitionWire.document_id,
+    transitionWire.from_key_version,
+    transitionWire.to_key_version,
+    transitionWire.rotation_id,
+    transitionWire.roster_hash_from,
+    transitionWire.roster_hash_to,
+    transitionWire.successor_key_commitment,
+    transitionWire.mac_from,
+    transitionWire.mac_to,
+  ]);
   assertMalformed(() =>
     e2ee.encodeGrantManifest({ ...epochTwo, base_transition: [] }),
   );

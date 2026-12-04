@@ -43,11 +43,12 @@ artifact.
   ownership. It does not decrypt, verify a tag, compute a document or record
   digest, derive a key, or verify a MAC. Every document MAC, record digest, and
   key-possession claim is verified client-side.
-- The Worker stores and compares only the SHA-256 digest of an opaque bearer
-  secret: the Phase 5 session token, the device credential, and the pending-row
-  registration recovery secret. That is the same pattern Phase 5 already uses,
-  and the digests never involve a document key, payload, membership,
-  confirmation, or transition. It also verifies a device-recovery ECDSA P-256
+- The Worker stores and compares only SHA-256 digests of opaque bearer secrets:
+  the Phase 5 session token, the device credential (current, ten-minute grace,
+  and pending renewal candidate), the pending recovery candidate, and the
+  pending-row registration recovery secret. That is the same pattern Phase 5
+  already uses, and the digests never involve a document key, payload,
+  membership, confirmation, or transition. It also verifies a device-recovery ECDSA P-256
   signature as authentication plumbing, like a WebAuthn assertion; that path
   never sees a document key or E2EE record.
 - ADR-0013's envelope version 1, its AAD array, its sequence allocation, and its
@@ -167,46 +168,79 @@ the account, not the browser profile.
   the credential to be unexpired. Missing, mismatched, expired, or foreign
   credentials return `403 device_session_invalid`. The header is same-origin
   only, never logged, never CORS-exposed, and never sent on append or pull.
+- The device row carries two monotonic revisions, `credential_revision` and
+  `recovery_key_revision`, plus current, grace (ten-minute), and pending
+  candidate digests. Every credential-changing operation increments
+  `credential_revision`; recovery-key replacement increments
+  `recovery_key_revision`. Every challenge and pending candidate binds
+  `(owner, device_id, session_digest, purpose, credential_revision,
+  recovery_key_revision)` and an explicit lifetime: a challenge lives 300
+  seconds and a staged candidate 600 seconds.
 - Renewal is two-phase and lost-response safe. `POST
   /api/v1/sync/documents/{id}/devices/{device}/renew/options` requires the
-  session, the current `X-Tanikun-Device`, CSRF, and the exact Origin, and is
-  accepted only in the 30 days before `credential_expires_at` (that is, when
-  `credential_expires_at - 30 days <= now < credential_expires_at`). It stores
-  only a candidate digest and a `rotation_id`, leaves the current credential
-  valid, and returns `{rotation_id, credential, expires_at}`. A second options
-  call replaces the pending candidate, so an older candidate never activates.
+  session, the current unexpired `X-Tanikun-Device`, CSRF, and the exact Origin,
+  and is accepted only in the 30 days before `credential_expires_at`. It binds
+  the current revisions, stores only a candidate digest, `rotation_id`, and a
+  600-second expiry, leaves the current credential valid, and returns
+  `{rotation_id, credential, expires_at}`. A second options call replaces the
+  pending renewal candidate and invalidates the older rotation id. Before it
+  sends confirm, the client writes the candidate bytes and `rotation_id` to
+  `tanikun-e2ee.credentials` under the account and device identity in one
+  IndexedDB transaction, fenced by a per-device Web Lock.
   `POST .../renew/confirm` requires the session, CSRF, the current-or-grace
-  credential header, and `{rotation_id, credential}`; it activates the
-  candidate, keeps the previous credential valid for a 10-minute grace, resets
-  the expiry, and is idempotent for the exact rotation id and candidate. A
-  stale rotation id returns `409 credential_rotation_stale`. A lost options
-  response leaves the old credential working; a lost confirm response is
-  answered by the grace and the exact retry. Renewal after expiry is refused;
-  recovery is the path.
+  credential header, and `{rotation_id, credential}`; it compare-and-sets the
+  candidate digest and both revisions, activates the candidate, increments
+  `credential_revision`, invalidates every older challenge and candidate
+  (including recovery), keeps the previous credential valid for a ten-minute
+  grace, and resets the expiry. An exact committed retry of the same rotation id
+  and candidate returns `200` without reapplying; a stale, expired, or
+  superseded candidate returns `409 credential_rotation_stale`. On restart, the
+  client reads the pending slot, tries an authenticated read with the installed
+  candidate (so a committed candidate proves success even after the predecessor's
+  grace), otherwise retries confirm while the predecessor is current or in
+  grace, otherwise drops the slot and uses recovery. The predecessor is never
+  extended beyond its grace. A canceled, stale, or expired candidate slot is
+  deleted.
 - Active-device recovery is a two-phase, one-time authentication protocol.
   `POST .../devices/{device}/recovery/options` is exempt from the device
-  credential check but still requires the session, CSRF, exact Origin, and a
-  device owned by the session. It issues a 32-byte challenge and challenge id,
-  valid for 300 seconds, with purpose `device_recovery`, bound to the account,
-  device, and session; one challenge is live per device and a new options call
-  replaces it. `POST .../recovery/verify` is also exempt; it takes
-  `{challenge_id, signature}`, consumes the challenge in one conditional update,
-  verifies the signature with the immutable recovery public key, and returns a
-  pending `{recovery_id, credential, expires_at}`. It does not activate the
-  credential. `POST .../recovery/confirm` is exempt; it takes
-  `{recovery_id, credential}`, activates the candidate, resets the expiry, and
-  is idempotent for the exact recovery id and candidate. A failed, expired,
-  replayed, or unknown challenge returns `401 device_recovery_failed`; a
-  missing or expired account session remains `401 unauthorized`, so recovery
-  failure is never confused with an unauthenticated caller. A lost verify
-  response restarts options; a lost confirm response is retried exactly.
+  credential check but requires the session, CSRF, exact Origin, recent auth,
+  and a device owned by the session. It binds the account, device, session,
+  purpose, and both revisions; issues a 32-byte challenge and challenge id,
+  valid for 300 seconds; and keeps one live challenge per device, replacing the
+  previous one. `POST .../recovery/verify` is also exempt and requires the same
+  admittance. It takes `{challenge_id, signature}`, consumes the challenge in
+  one conditional update only while the owner, device, session, purpose, and
+  both revisions still match, verifies the signature with the immutable
+  recovery public key, and stages a pending `{recovery_id, credential,
+  expires_at}` bound to those revisions for 600 seconds. It does not activate
+  the credential. `POST .../recovery/confirm` is exempt and requires the same
+  admittance; it takes `{recovery_id, credential}`, compare-and-sets the
+  pending candidate digest and both revisions, activates the candidate,
+  increments `credential_revision`, invalidates older challenges and candidates,
+  and resets the expiry. An exact committed retry returns `200`; a delayed or
+  superseded confirm returns `409 credential_rotation_stale`. A newer credential
+  or recovery-key revision invalidates every older recovery challenge and
+  candidate. A failed, expired, replayed, or revision-mismatched challenge
+  returns `401 device_recovery_failed`; a missing or expired account session
+  remains `401 unauthorized`. A lost verify response restarts options; a lost
+  confirm response is retried exactly.
 - Recovery-key replacement: `POST .../devices/{device}/recovery-key` requires
-  the session, the current-or-grace credential, CSRF, recent auth, and
-  `{operation_id, recovery_public_key}`. It replaces the immutable stored
-  recovery public key and is idempotent for the exact operation id and key, so
-  a sole device that still holds a valid credential can rotate a lost recovery
-  key before expiry. After expiry with neither a credential nor a recovery key,
-  the device is stranded and needs re-enrollment from another active device.
+  the session, a current unexpired credential (not the grace copy), CSRF, recent
+  auth, and `{operation_id, recovery_public_key}`. It replaces the stored
+  recovery public key, increments `recovery_key_revision`, and invalidates every
+  pending recovery challenge and candidate, so a delayed recovery confirm after
+  replacement fails `credential_rotation_stale`. An exact retry by
+  `operation_id` and the same key returns `200`. This lets a sole device that
+  still holds a current credential rotate a lost recovery key before expiry.
+  After expiry with neither a credential nor a recovery key, the device is
+  stranded and needs re-enrollment from another active device.
+- Renewal and recovery are serialized by `credential_revision`: whichever
+  confirm commits first increments it and invalidates the other operation's
+  candidate. A renewal and recovery race therefore yields one committed result
+  and one `credential_rotation_stale`; only an exact committed retry of the
+  winner returns `200`. The grace credential authorizes only the exact pending
+  renew confirm: it never authorizes a read, a recovery, or a recovery-key
+  replacement.
 - The recovery preimage is canonical:
   `["tanikun-e2ee-v1","device-recovery",account_handle,device_id,challenge]`,
   encoded by `encodeDeviceRecoveryPreimage`. The account handle and device id
@@ -536,9 +570,20 @@ Phase 6 adds a separate database and leaves the planner layout untouched:
   private key, and epoch handles), `wraps` (the device's own key envelopes by
   epoch), `counters` (the persisted nonce counter and claim per epoch),
   `pairings` (pinned ceremony state per round), `grants` (staged approved-grant
-  bytes and MAC per pairing and round), `credentials` (the account-scoped device
-  credential and expiry), and `recovery` (the bootstrap recovery secret and
-  cleanup marker).
+  bytes and MAC per pairing and round), `credentials` (the current and grace
+  device credential, expiry, and the pending renewal `rotation_id`, candidate,
+  and expiry), `recoveries` (the pending recovery id, candidate, and expiry),
+  `recovery_keys` (the pending recovery-key `operation_id` and new public key),
+  and `recovery` (the bootstrap recovery secret and cleanup marker).
+- Before any confirm request, the client writes the candidate bytes and its
+  operation id in one IndexedDB transaction, fenced by a per-account and
+  per-device Web Lock. On reload it reads the pending slot first: a committed
+  candidate proves success through an authenticated read even after the
+  predecessor's grace; a predecessor still current or in grace may retry the
+  exact confirm; otherwise the client deletes the slot and uses recovery. A
+  canceled, stale, or expired pending candidate is deleted. The installed
+  candidate never extends the predecessor's authority. #207 owns this browser
+  behavior and its tests.
 - Keys are scoped by account handle, normalized API origin, profile, document,
   and epoch.
 - `tanikun-planner` stays at version 1 with its `documents` store and the
@@ -676,6 +721,7 @@ base64url coordinates.
 | Record               | Canonical array                                                                                                                                                                                                                                                                                 | Used as                                 |
 | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
 | Device id            | `[protocol,"device-id",pk]`                                                                                                                                                                                                                                                                     | SHA-256 input                           |
+| Device recovery      | `[protocol,"device-recovery",account_handle,device_id,challenge]`                                                                                                                                                                                                                               | ECDSA-SHA-256 signature input           |
 | SAS commitment       | `[protocol,"sas-commitment",document_id,pairing_id,role,device_id,pk,nonce]`                                                                                                                                                                                                                    | SHA-256 input                           |
 | SAS reveal           | `[protocol,"sas-reveal",document_id,pairing_id,role,device_id,nonce]`                                                                                                                                                                                                                           | HMAC input under the SAS key            |
 | SAS transcript       | `[protocol,"sas-transcript",document_id,pairing_id,new_device_id,pk_new,trusted_device_id,pk_trusted,new_nonce,trusted_nonce]`                                                                                                                                                                  | HMAC input for the code hash            |
@@ -717,11 +763,14 @@ proposed `confirmations` set must be exactly the proposed roster under
 `proposed_roster_hash` with `context: "enrollment"`. The encoder enforces those
 set and byte-equality rules, so a different base read cannot be substituted
 later. `base_transition` is the immutable transition entering
-`base_key_version`: an empty array when the base is epoch 1, and the full
-transition wire record with `from_key_version = base_key_version - 1`,
-`to_key_version = base_key_version`, and the header rotation id otherwise. Its
-two MACs and successor-key commitment are verified under the from and to epoch
-keys. `round` is 1 through 3 and binds the manifest to the pairing round.
+`base_key_version`. It is the empty array `[]` when the base is epoch 1. For a
+rotated base it is exactly the nine-element array
+`[document_id,from_key_version,to_key_version,rotation_id,roster_hash_from,roster_hash_to,successor_key_commitment,mac_from,mac_to]`
+with `from_key_version = base_key_version - 1`,
+`to_key_version = base_key_version`, and the header rotation id. Those inner
+elements are the transition wire fields; the nested tuple carries no protocol or
+purpose label and no nested array. Its two MACs and successor-key commitment are
+verified under the from and to epoch keys. `round` is 1 through 3 and binds the manifest to the pairing round.
 
 Roster members are sorted by `device_id` in ascending ASCII order, with no
 duplicate. The sealed-prefix `change_id` list is in ascending sequence order and
@@ -776,6 +825,7 @@ separation. No salt reuse can mix two purposes.
 - for MAC-bearing records, the full wire record including the MAC;
 - the synthetic keys that make every fixture MAC and commitment reproducible;
 - the SAS code hash, transcript binding, six-digit code, and `XXX XXX` display;
+- the device-recovery preimage vector and its raw ECDSA signature byte format;
 - both grant manifests and their MACs;
 - the derived device identifier and roster and prefix digests;
 - epoch-1, enrolled, paused, and rotated key state, an empty sealed prefix, and
@@ -842,9 +892,6 @@ the detecting browser through the cancel operation with reason `sas_mismatch`
 (or `grant_unverified`); the server moves the row to the terminal `failed` state
 and records the reason. It is not a human attempt and spends no additional
 share; a reservation already made at approval stays spent and is not reclaimed.
-A reject
-request is idempotent per `(pairing, round, attempt)`: a retried reject returns
-the recorded attempt count and never spends two attempts.
 
 Every pairing mutation and retry, including commit, reveal, reject, approve, and
 cancel, carries `expected_round`. The initial reservation creates round 1 and
@@ -971,10 +1018,11 @@ and rejects a cross-set cutoff or digest mismatch. Every manifest confirmation
 uses `context: "enrollment"` and the same sealed prefix as the base set. The
 Worker cannot verify the MAC and does not try.
 
-The recipient independently verifies every base membership and base
-confirmation MAC under the base epoch keys and checks that the base cutoff and
-digest equal the proposed set's values before it unwraps. Approval, not
-activation, stores the manifest as an immutable grant snapshot.
+After the provisional unwrap, the recipient independently verifies every base
+membership and base confirmation MAC under the base epoch keys and checks that
+the base cutoff and digest equal the proposed set's values. It does not verify
+those MACs against candidate bytes before it has a provisional key. Approval,
+not activation, stores the manifest as an immutable grant snapshot.
 The snapshot carries a server `grant_id`, the base values, the manifest bytes
 and MAC, the proposed roster, and the expiry. An exact approved-grant retry
 returns the stored snapshot without another nonce-share debit; a different
@@ -999,23 +1047,34 @@ this order:
 2. that the header matches the pinned ceremony and the manifest's own base
    fields: document, pairing, new and trusted device ids and keys, SAS binding,
    `base_key_version`, `base_rotation_id`, and `base_roster_hash`;
-3. that the base roster hash recomputes from `base_memberships`, that every
-   base membership MAC verifies under the base epoch membership key, that the
-   proposed set equals those byte-equal base memberships plus exactly the new
-   device's `enrolled` membership, and that the base confirmations match the
-   base members under `base_roster_hash` with every base confirmation MAC
-   verified under the base epoch confirmation key;
-4. that every proposed confirmation's cutoff and digest equal the authenticated
-   base confirmation values;
-5. that the `base_transition` is the immutable transition entering
-   `base_key_version`, with `to_key_version = base_key_version`, the header
-   rotation id, both MACs, and the successor-key commitment verified;
-6. each wrap's AAD against its own identifier and key, the document, epoch,
-   pairing, and binding;
-7. the historical memberships, confirmations, and transitions under the
-   transferred epoch keys;
-8. the epoch chain, the terminal rotation identifier, the cutoff and prefix
-   digest, its own confirmation, and one retained change per epoch.
+3. for every wrap, that its recipient AAD matches the caller's identifier and
+   public key, the document, epoch, pairing identifier, and SAS binding, and
+   that the DEK is unwrapped into a **provisional handle**; no provisional handle
+   may encrypt, activate, or append yet;
+4. with those provisional epoch keys, every proposed membership MAC and every
+   proposed confirmation MAC, the recomputed proposed roster hash, and that the
+   proposed membership set equals the byte-equal base memberships plus exactly
+   the new device's `enrolled` membership;
+5. every base membership MAC and base confirmation MAC under the base epoch
+   keys, the recomputed base roster hash, the base confirmation set, and that
+   every proposed confirmation's cutoff and digest equal the authenticated base
+   values;
+6. the epoch chain: for `base_key_version = 1`, the empty `base_transition`
+   marker and the epoch-1 confirmation, with no transition MACs to check; for a
+   rotated base, the `base_transition` entering `base_key_version` with
+   `to_key_version = base_key_version`, the header rotation id, both MACs, and
+   the successor-key commitment;
+7. the historical closed-epoch memberships, confirmations, and transitions from
+   the grant-bound pages under the provisional keys, and the terminal rotation
+   identifier;
+8. the sealed prefix from the authenticated base and proposed values;
+9. its own confirmation, which is the empty-log proof, and one retained change
+   per transferred epoch.
+
+Only after every step succeeds may the device promote the provisional handles,
+activate, or append. A failure at any step drops the provisional handles and
+fails `grant_unverified`, `membership_unverified`, `transition_unverified`, or
+`decrypt_failed`.
 
 The manifest pins the complete mutable base: the base key state fields, the base
 active-epoch memberships, and the base confirmations are carried in the
@@ -1256,9 +1315,12 @@ The batch commits the revocation and the cutover together:
   `revocation_id` on an already revoked device returns the committed result.
 
 A revoked device is denied appends of _decryptable_ changes, new-epoch wraps,
-pairing creation and approval, rotation, and device management. It can still
-pull retained ciphertext, its own historical wraps, its confirmations, and the
-authenticated key state. It can read historical ciphertext for the epochs it
+pairing creation and approval, rotation, and device management. Its only allowed
+mutations are credential maintenance: renewing its current credential,
+recovering with its recovery key, and replacing its recovery key under the same
+proofs. A grace credential authorizes only the exact pending renew confirm. It
+can still pull retained ciphertext, its own historical wraps, its
+confirmations, and the authenticated key state. It can read historical ciphertext for the epochs it
 held; it cannot read future epochs after a verified cutover. The append-poisoning
 residual in [Device authority](#device-authority-and-the-device-blind-envelope)
 still applies: a revoked profile with a signed-in account can inject an
@@ -1597,48 +1659,48 @@ budget policy. `429` adds `Retry-After`,
 as a top-level member; `cutoff_conflict` adds the current `cutoff` integer. No
 error echoes a key, nonce, AAD value, pairing code, token, or planner value.
 
-| Code                        | Layer       | HTTP | Condition                                                                                                                            | Client action                                                                         | Test owner             |
-| --------------------------- | ----------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- | ---------------------- |
-| `plaintext_not_allowed`     | Worker      | 409  | Session-mode new `none` append, or a pull page with a post-cutoff `none` row.                                                        | Encrypt the change; never upload plaintext.                                           | #208, #212             |
-| `plaintext_prefix_mismatch` | Client only | n/a  | Staged sealed-prefix digest differs from the MAC-verified digest, including a later page.                                            | Stop; keep cursor, planner, and outbox; report history mismatch.                      | #208, #212             |
-| `key_not_initialized`       | Worker      | 409  | Any new session append before epoch-1 key state exists.                                                                              | Initialize key state, then retry.                                                     | #208                   |
-| `key_not_confirmed`         | Client only | n/a  | Local epoch confirmation has not been verified.                                                                                      | Verify the confirmation before appending.                                             | #208                   |
-| `key_state_conflict`        | Worker      | 409  | Another device won epoch 1, an activation base is stale, or a different manifest is already approved for the pairing.                | Read current state; recover an exact operation or enroll; restart a stale activation. | #208, #209, #210       |
-| `state_rollback`            | Client only | n/a  | A replayed older key state, roster, or terminal transition is rejected.                                                              | Stop; keep local data; do not append or accept the page.                              | #210                   |
-| `cutoff_conflict`           | Worker      | 409  | No key state exists but `documents.last_seq` differs from `expected_cutoff`.                                                         | Re-pull the stable high-water and retry initialization.                               | #208                   |
-| `epoch_superseded`          | Worker      | 409  | New change under a closed epoch.                                                                                                     | Pull and authenticate; re-encode under the active epoch.                              | #210                   |
-| `epoch_unknown`             | Worker      | 409  | `key_version` has no epoch row or exceeds the active epoch.                                                                          | Pull key state; never invent an epoch.                                                | #208, #210             |
-| `epoch_budget_exhausted`    | Worker      | 409  | A 65th active wrap, or the accepted-append cap, is reached.                                                                          | Rotate immediately; stop appends.                                                     | #210                   |
-| `epoch_share_exhausted`     | Client only | n/a  | The device's persisted active-epoch share is exhausted.                                                                              | Rotate immediately; never exceed the share.                                           | #210                   |
-| `epoch_limit_exceeded`      | Worker      | 409  | The retained-epoch cap would be exceeded at rotation.                                                                                | Stop; Phase 7 compaction is required.                                                 | #210                   |
-| `write_paused`              | Worker      | 409  | A new append, approval, or activation while a revocation awaits cutover.                                                             | Wait for rotation; keep pending changes.                                              | #210                   |
-| `rotation_conflict`         | Worker      | 409  | Rotation CAS on version/rotation id is lost, or the same `rotation_id` carries different records.                                    | Re-read state; an exact committed retry is idempotent; otherwise re-prepare.          | #210                   |
-| `roster_mismatch`           | Worker      | 409  | A rotation or revocation sees a different roster hash, survivor set, membership set, or wrap recipient set.                          | Re-fetch and re-prepare with the current roster.                                      | #209, #210             |
-| `membership_unverified`     | Client only | n/a  | A membership MAC, roster, device id, or membership chain fails, or the receiver is absent.                                           | Abort; keep cursor; never use the server roster.                                      | #209, #210             |
-| `transition_unverified`     | Client only | n/a  | A transition MAC, successor commitment, chain, or checkpoint fails.                                                                  | Abort; keep cursor; do not append.                                                    | #210                   |
-| `retained_epoch_missing`    | Client only | n/a  | The trusted device cannot recover an epoch key for the retained set.                                                                 | Enroll from a fully provisioned device or re-enroll.                                  | #209                   |
-| `grant_unverified`          | Client only | n/a  | The grant MAC, header, or manifest set fails verification.                                                                           | Stop; destroy the grant; restart the ceremony.                                        | #209                   |
-| `pairing_expired`           | Worker      | 409  | Server time passed the 10-minute expiry.                                                                                             | Start a new ceremony.                                                                 | #206, #209             |
-| `pairing_replayed`          | Worker      | 409  | The pairing is consumed, canceled, or already live, or a second live pairing exists.                                                 | Start a new ceremony; never reuse a pairing id.                                       | #206, #209             |
-| `attempts_exceeded`         | Worker      | 409  | Three human-reported failed comparisons destroyed the pairing.                                                                       | Start a new ceremony.                                                                 | #206, #209             |
-| `sas_mismatch`              | Client only | n/a  | A commitment or reveal MAC, or a pinned peer tuple, does not match.                                                                  | Burn the pairing; never auto-retry.                                                   | #209                   |
-| `device_pending`            | Worker      | 409  | A pending device requests an active-device action or key material before approval.                                                   | Complete the approved ceremony.                                                       | #207, #209             |
-| `device_revoked`            | Worker      | 403  | A revoked device requests a device-identified action.                                                                                | Stop; register a new device if needed.                                                | #207, #210             |
-| `device_session_invalid`    | Worker      | 403  | The device credential is missing, mismatched, expired, bound elsewhere, or a plain re-registration targets an active or revoked row. | Renew, use the recovery proof, or register a new device.                              | #207, #212             |
-| `device_recovery_failed`    | Worker      | 401  | The active-device recovery challenge or ECDSA signature does not verify.                                                             | Restart recovery; if the recovery key is lost, re-enroll from another device.         | #207, #212             |
-| `credential_rotation_stale` | Worker      | 409  | A renew confirm or recovery confirm names a rotation or recovery id that is not the live pending candidate.                          | Restart the two-phase operation; never install an older candidate.                    | #207                   |
-| `pairing_round_stale`       | Worker      | 409  | A pairing mutation, approval, or retry carries an `expected_round` that is not current.                                              | Discard the delayed action; read the current round and re-pin.                        | #206, #209             |
-| `device_key_conflict`       | Worker      | 409  | The same device identifier arrives with a different public key.                                                                      | Generate a new device key and register a new pending device.                          | #207                   |
-| `device_limit_exceeded`     | Worker      | 409  | The account already has 10 non-revoked devices.                                                                                      | Revoke one first.                                                                     | #207                   |
-| `last_device_revocation`    | Worker      | 409  | Revoking the last active device without `acknowledge_unrecoverable`.                                                                 | Send the explicit acknowledgement or keep the device.                                 | #210                   |
-| `nonce_reuse`               | Worker      | 409  | A distinct change reuses `(document, epoch, nonce)`.                                                                                 | Stop the epoch; keep the change; rotate; never retry the nonce.                       | #205, #210             |
-| `nonce_counter_lost`        | Client only | n/a  | A claimed active-epoch counter is missing or restored backwards.                                                                     | Stop; require a confirmed rotation; a fresh identity does not continue the epoch.     | #208                   |
-| `payload_too_large`         | Client only | n/a  | Plaintext exceeds `262128` bytes.                                                                                                    | Keep local; surface explicit recovery; never upload.                                  | #208                   |
-| `request_too_large`         | Worker      | 413  | An ADR-0013 payload, batch, or body limit is exceeded by a submitted request.                                                        | Split the batch; a single large change needs explicit recovery.                       | #208                   |
-| `rate_limited`              | Worker      | 429  | A pairing, registration, rotation, or initialization window is exceeded.                                                             | Wait for `Retry-After`, then retry.                                                   | #206, #207, #208, #210 |
-| `decrypt_failed`            | Client only | n/a  | Wrong key, bad tag, mismatched AAD, modified ciphertext, or a poisoned active-epoch row.                                             | Fail permanently; surface the unrecoverable stop; keep local data.                    | #208, #212             |
-| `payload_truncated`         | Client only | n/a  | AES payload is shorter than 17 bytes.                                                                                                | Fail closed; keep local data.                                                         | #208                   |
-| `crypto_unavailable`        | Client only | n/a  | Missing `crypto.subtle` or an insecure context.                                                                                      | Stop; explain the secure-context requirement.                                         | #208                   |
+| Code                        | Layer       | HTTP | Condition                                                                                                                                                                     | Client action                                                                         | Test owner             |
+| --------------------------- | ----------- | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ---------------------- |
+| `plaintext_not_allowed`     | Worker      | 409  | Session-mode new `none` append, or a pull page with a post-cutoff `none` row.                                                                                                 | Encrypt the change; never upload plaintext.                                           | #208, #212             |
+| `plaintext_prefix_mismatch` | Client only | n/a  | Staged sealed-prefix digest differs from the MAC-verified digest, including a later page.                                                                                     | Stop; keep cursor, planner, and outbox; report history mismatch.                      | #208, #212             |
+| `key_not_initialized`       | Worker      | 409  | Any new session append before epoch-1 key state exists.                                                                                                                       | Initialize key state, then retry.                                                     | #208                   |
+| `key_not_confirmed`         | Client only | n/a  | Local epoch confirmation has not been verified.                                                                                                                               | Verify the confirmation before appending.                                             | #208                   |
+| `key_state_conflict`        | Worker      | 409  | Another device won epoch 1, an activation base is stale, or a different manifest is already approved for the pairing.                                                         | Read current state; recover an exact operation or enroll; restart a stale activation. | #208, #209, #210       |
+| `state_rollback`            | Client only | n/a  | A replayed older key state, roster, or terminal transition is rejected.                                                                                                       | Stop; keep local data; do not append or accept the page.                              | #210                   |
+| `cutoff_conflict`           | Worker      | 409  | No key state exists but `documents.last_seq` differs from `expected_cutoff`.                                                                                                  | Re-pull the stable high-water and retry initialization.                               | #208                   |
+| `epoch_superseded`          | Worker      | 409  | New change under a closed epoch.                                                                                                                                              | Pull and authenticate; re-encode under the active epoch.                              | #210                   |
+| `epoch_unknown`             | Worker      | 409  | `key_version` has no epoch row or exceeds the active epoch.                                                                                                                   | Pull key state; never invent an epoch.                                                | #208, #210             |
+| `epoch_budget_exhausted`    | Worker      | 409  | A 65th active wrap, or the accepted-append cap, is reached.                                                                                                                   | Rotate immediately; stop appends.                                                     | #210                   |
+| `epoch_share_exhausted`     | Client only | n/a  | The device's persisted active-epoch share is exhausted.                                                                                                                       | Rotate immediately; never exceed the share.                                           | #210                   |
+| `epoch_limit_exceeded`      | Worker      | 409  | The retained-epoch cap would be exceeded at rotation.                                                                                                                         | Stop; Phase 7 compaction is required.                                                 | #210                   |
+| `write_paused`              | Worker      | 409  | A new append, approval, or activation while a revocation awaits cutover.                                                                                                      | Wait for rotation; keep pending changes.                                              | #210                   |
+| `rotation_conflict`         | Worker      | 409  | Rotation CAS on version or rotation id is lost, or the same `rotation_id` carries different records.                                                                          | Re-read state; exact committed retry is idempotent; otherwise re-prepare.             | #210                   |
+| `roster_mismatch`           | Worker      | 409  | A rotation or revocation sees a different roster hash, survivor set, membership set, or wrap recipient set, including a concurrent activation on that rotation.               | Re-fetch and re-prepare with the current roster.                                      | #209, #210             |
+| `membership_unverified`     | Client only | n/a  | A membership MAC, roster, device id, or membership chain fails, or the receiver is absent.                                                                                    | Abort; keep cursor; never use the server roster.                                      | #209, #210             |
+| `transition_unverified`     | Client only | n/a  | A transition MAC, successor commitment, chain, or checkpoint fails.                                                                                                           | Abort; keep cursor; do not append.                                                    | #210                   |
+| `retained_epoch_missing`    | Client only | n/a  | The trusted device cannot recover an epoch key for the retained set.                                                                                                          | Enroll from a fully provisioned device or re-enroll.                                  | #209                   |
+| `grant_unverified`          | Client only | n/a  | The grant MAC, header, or manifest set fails verification, or a provisional wrap record fails.                                                                                | Stop; drop provisional handles; restart the ceremony.                                 | #209                   |
+| `pairing_expired`           | Worker      | 409  | Server time passed the 10-minute pairing expiry.                                                                                                                              | Start a new ceremony.                                                                 | #206, #209             |
+| `pairing_replayed`          | Worker      | 409  | The pairing is consumed, canceled, or already live, or a second live pairing exists.                                                                                          | Start a new ceremony; never reuse a pairing id.                                       | #206, #209             |
+| `pairing_round_stale`       | Worker      | 409  | A pairing mutation carries an `expected_round` that is not current. An exact reject retry by `reject_id` returns the committed reset.                                         | Discard the delayed action; read the current round and re-pin.                        | #206, #209             |
+| `attempts_exceeded`         | Worker      | 409  | Three human-reported failed comparisons destroyed the pairing. An exact retry of the third reject by `reject_id` returns the recorded terminal result.                        | Start a new ceremony.                                                                 | #206, #209             |
+| `sas_mismatch`              | Client only | n/a  | A commitment or reveal MAC, or a pinned peer tuple, does not match.                                                                                                           | Burn the pairing; never auto-retry.                                                   | #209                   |
+| `device_pending`            | Worker      | 409  | A pending device requests an active-device action or key material before approval.                                                                                            | Complete the approved ceremony.                                                       | #207, #209             |
+| `device_revoked`            | Worker      | 403  | A revoked device requests an ordinary device mutation other than credential maintenance.                                                                                      | Stop; only renew, recovery, or recovery-key replacement remain.                       | #207, #210             |
+| `device_session_invalid`    | Worker      | 403  | The device credential is missing, mismatched, expired, bound elsewhere, or a plain re-registration targets an active or revoked row.                                          | Renew, use the recovery proof, or register a new device.                              | #207, #212             |
+| `device_recovery_failed`    | Worker      | 401  | A recovery challenge is failed, expired, replayed, or revision-mismatched, or its ECDSA signature does not verify.                                                            | Restart recovery; if the recovery key is lost, re-enroll from another device.         | #207, #212             |
+| `credential_rotation_stale` | Worker      | 409  | A renew or recovery confirm is not the live candidate, its revision advanced, or its candidate expired. An exact committed retry returns `200` without reapplying.            | Restart the two-phase operation; never install an older candidate.                    | #207                   |
+| `device_key_conflict`       | Worker      | 409  | The same device identifier arrives with a different public key.                                                                                                               | Generate a new device key and register a new pending device.                          | #207                   |
+| `device_limit_exceeded`     | Worker      | 409  | The account already has 10 non-revoked devices.                                                                                                                               | Revoke one first.                                                                     | #207                   |
+| `last_device_revocation`    | Worker      | 409  | Revoking the last active device without `acknowledge_unrecoverable`.                                                                                                          | Send the explicit acknowledgement or keep the device.                                 | #210                   |
+| `nonce_reuse`               | Worker      | 409  | A distinct change reuses `(document, epoch, nonce)`.                                                                                                                          | Stop the epoch; keep the change; rotate; never retry the nonce.                       | #205, #210             |
+| `nonce_counter_lost`        | Client only | n/a  | A claimed active-epoch counter is missing or restored backwards.                                                                                                              | Stop; require a confirmed rotation; a fresh identity does not continue the epoch.     | #208                   |
+| `payload_too_large`         | Client only | n/a  | Plaintext exceeds `262128` bytes.                                                                                                                                             | Keep local; surface explicit recovery; never upload.                                  | #208                   |
+| `request_too_large`         | Worker      | 413  | An ADR-0013 payload, batch, or body limit is exceeded by a submitted request.                                                                                                 | Split the batch; a single large change needs explicit recovery.                       | #208                   |
+| `rate_limited`              | Worker      | 429  | A pairing, registration, rotation, initialization, renewal-options, renewal-confirm, recovery-options, recovery-verify, recovery-confirm, or recovery-key window is exceeded. | Wait for `Retry-After`, then retry.                                                   | #206, #207, #208, #210 |
+| `decrypt_failed`            | Client only | n/a  | Wrong key, bad tag, mismatched AAD, modified ciphertext, or a poisoned active-epoch row.                                                                                      | Fail permanently; surface the unrecoverable stop; keep local data.                    | #208, #212             |
+| `payload_truncated`         | Client only | n/a  | AES payload is shorter than 17 bytes.                                                                                                                                         | Fail closed; keep local data.                                                         | #208                   |
+| `crypto_unavailable`        | Client only | n/a  | Missing `crypto.subtle` or an insecure context.                                                                                                                               | Stop; explain the secure-context requirement.                                         | #208                   |
 
 Conflict recovery is per case, not one generic path:
 
@@ -1663,8 +1725,7 @@ The mapping is one table on every route:
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
 | Lost CAS on `active_key_version` or `rotation_id`, or same `rotation_id` with different records                                                                | `rotation_conflict`             |
 | A rotation or revocation sees a different roster hash, survivor set, membership set, or wrap recipient set, including a concurrent activation on that rotation | `roster_mismatch`               |
-| An activation base is stale                                                                                                                                    | `key_state_conflict`            |
-| Epoch-1 initialization lost, activation base stale, or a different manifest already approved for the pairing                                                   | `key_state_conflict`            |
+| Epoch-1 initialization lost, an activation base is stale, or a different manifest is already approved for the pairing                                          | `key_state_conflict`            |
 | A revocation that embeds a prepared rotation                                                                                                                   | The rotation/roster codes above |
 | Replayed older key state, roster, or terminal transition on the client                                                                                         | `state_rollback`                |
 
@@ -1746,8 +1807,9 @@ changes routes keep ADR-0013 and ADR-0015 behavior. No new field is added to
 their envelopes or responses.
 
 Route exceptions are explicit. A revoked device may read its key state, its
-epoch pages, its own wraps, and its authenticated records; every mutation is
-denied. A pending device may reserve a pairing and read its own pairing state;
+epoch pages, its own wraps, and its authenticated records, and may use only the
+credential-maintenance routes (renew, recovery, recovery-key). Every other
+mutation is denied. A pending device may reserve a pairing and read its own pairing state;
 it may not read key state or key material before approval. An approved new
 device reads the base key state, the base active-epoch memberships and
 confirmations, the terminal transition entering the base, and its wraps from the
@@ -1953,23 +2015,29 @@ listed under #207 below.
 
 ### Device-credential and recovery cases owned by #207
 
-| Fixture section or case              | Assertion                                                                                       |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------- |
-| `registration_idempotent_no_reissue` | Same device and key re-registration is idempotent and never re-issues through a session alone.  |
-| `session_only_reissue_refused`       | A same-account browser without the credential, bootstrap secret, or recovery key is refused.    |
-| `renew_two_phase_install`            | Renew options returns a candidate while the old credential works; confirm installs it.          |
-| `renew_options_lost`                 | A lost options response leaves the current credential valid and a retry issues a new candidate. |
-| `renew_confirm_lost`                 | A lost confirm response retries exactly inside the 10-minute grace.                             |
-| `renew_concurrent_fence`             | A second options call replaces the pending candidate; only the latest rotation id confirms.     |
-| `renew_after_expiry_refused`         | Renew after `credential_expires_at` is refused; recovery is the only path.                      |
-| `recovery_challenge_single_use`      | A recovery challenge is consumed by one verify; a replay or expired challenge returns 401.      |
-| `recovery_signature_verified`        | A real P-256 ECDSA-SHA-256 raw signature over the canonical preimage verifies.                  |
-| `recovery_cross_account_refused`     | A recovery attempt for another account's device is indistinguishable 404/401.                   |
-| `recovery_confirm_lost`              | A lost recovery confirm response retries exactly and activates once.                            |
-| `recovery_key_replacement`           | A current credential with recent auth replaces a lost recovery public key.                      |
-| `sole_device_expiry_recovery`        | A sole active device recovers after credential expiry with its recovery key.                    |
-| `account_switch_credential`          | Alice, then Bob, then Alice keeps Alice's account-scoped credential and authority.              |
-| `ecdsa_recovery_persistence`         | The non-extractable recovery key persists, signs, and verifies in the packaged browser.         |
+| Fixture section or case                  | Assertion                                                                                       |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `registration_idempotent_no_reissue`     | Same device and key re-registration is idempotent and never re-issues through a session alone.  |
+| `session_only_reissue_refused`           | A same-account browser without the credential, bootstrap secret, or recovery key is refused.    |
+| `renew_two_phase_install`                | Renew options returns a candidate while the old credential works; confirm installs it.          |
+| `renew_options_lost`                     | A lost options response leaves the current credential valid and a retry issues a new candidate. |
+| `renew_confirm_lost`                     | A lost confirm response retries exactly inside the 10-minute grace.                             |
+| `renew_concurrent_fence`                 | A second options call replaces the pending candidate; only the latest rotation id confirms.     |
+| `renew_after_expiry_refused`             | Renew after `credential_expires_at` is refused; recovery is the only path.                      |
+| `recovery_challenge_single_use`          | A recovery challenge is consumed by one verify; a replay or expired challenge returns 401.      |
+| `recovery_signature_verified`            | A real P-256 ECDSA-SHA-256 raw signature over the canonical preimage verifies.                  |
+| `recovery_cross_account_refused`         | A recovery attempt for another account's device is indistinguishable 404/401.                   |
+| `recovery_confirm_lost`                  | A lost recovery confirm response retries exactly and activates once.                            |
+| `recovery_key_replacement`               | A current credential with recent auth replaces a lost recovery public key.                      |
+| `sole_device_expiry_recovery`            | A sole active device recovers after credential expiry with its recovery key.                    |
+| `account_switch_credential`              | Alice, then Bob, then Alice keeps Alice's account-scoped credential and authority.              |
+| `ecdsa_recovery_persistence`             | The non-extractable recovery key persists, signs, and verifies in the packaged browser.         |
+| `renew_crash_after_commit_beyond_grace`  | A committed candidate proves success by authenticated read after restart beyond the old grace.  |
+| `renew_vs_recovery_race`                 | The first confirm wins; the other candidate fails stale and an exact winner retry returns 200.  |
+| `delayed_recovery_after_key_replacement` | Replacing the recovery key invalidates a staged recovery candidate.                             |
+| `same_challenge_concurrent`              | Two verifies for one challenge have one winner; the loser returns `device_recovery_failed`.     |
+| `candidate_expiry`                       | An expired renewal or recovery candidate fails `credential_rotation_stale`.                     |
+| `exact_confirm_retry_after_revision`     | An exact committed confirm retry returns 200 after the revision advanced.                       |
 
 `docs/contracts/sync-v1.json` edits owned by #207: none. The device routes are
 JSON HTTP contracts, and the browser proof is a Chromium test. #213 reuses the
