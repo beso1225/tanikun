@@ -1045,6 +1045,29 @@ test("a rotated base pins the transition entering it", () => {
   );
 });
 
+test("grant manifests preserve the committed base confirmation context", () => {
+  const selfBase = fixture.vectors.grant_manifest.record;
+  assert.ok(e2ee.encodeGrantManifest(selfBase).length > 0);
+
+  const rotationBase = structuredClone(
+    fixture.vectors.grant_manifest_third_device.record,
+  );
+  rotationBase.base_confirmations = rotationBase.base_confirmations.map(
+    (confirmation) => ({ ...confirmation, context: "rotation" }),
+  );
+  assert.ok(e2ee.encodeGrantManifest(rotationBase).length > 0);
+
+  assertMalformed(() =>
+    e2ee.encodeGrantManifest({
+      ...rotationBase,
+      confirmations: rotationBase.confirmations.map((confirmation) => ({
+        ...confirmation,
+        context: "rotation",
+      })),
+    }),
+  );
+});
+
 test("device recovery preimage and raw ECDSA signature encoding are pinned", () => {
   const vector = fixture.vectors.device_recovery;
   const bytes = e2ee.encodeDeviceRecoveryPreimage(vector.record);

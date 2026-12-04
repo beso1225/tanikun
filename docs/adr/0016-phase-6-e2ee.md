@@ -68,16 +68,21 @@ device.
 A current credential renews in the 30 days before `credential_expires_at` through
 a two-phase options and confirm exchange. Options returns a candidate while the
 current credential stays valid; confirm installs it and keeps the old value in a
-ten-minute grace, so a lost response is retried exactly or the old value still
-works. A second options call replaces the pending candidate and only the latest
+ten-minute grace. The current credential authenticates the pending confirm; the
+matching grace predecessor authenticates only the exact committed read-back of
+that rotation and candidate, so a lost response is replayed exactly without
+extending any other authority. A second options call replaces the pending candidate and only the latest
 rotation id can confirm. A non-extractable P-256 ECDSA recovery key, registered
 at first registration, signs a one-time account-, device-, and session-bound
 challenge; a two-phase verify and confirm exchange reissues a credential for the
 same active or revoked row after expiry or credential loss, preserving its keys
 and membership. A failed or replayed challenge returns the same recovery failure
-and a lost verify or confirm response restarts or retries safely. The
+and a lost verify or confirm response restarts or retries safely; the recovery
+restart branch has no predecessor header and retries a live persisted candidate
+under its bound session and recent auth, or restarts proof if either is stale. The
 recovery-key operation with a current credential and recent auth replaces a lost
-recovery public key before expiry. Recovery options, verify, and confirm require
+recovery public key before expiry and, because candidates bind both revisions,
+invalidates a pending renewal candidate as well as every recovery candidate. Recovery options, verify, and confirm require
 recent auth as well. A monotonic `credential_revision` and
 `recovery_key_revision` bind every challenge and pending candidate to the
 owner, device, session, and revisions, with explicit lifetimes; confirmation
@@ -214,7 +219,10 @@ wrap, the proposed membership set, and the proposed confirmation set. Its canoni
 memberships, proposed confirmations, base memberships, base confirmations, base
 transition; the encoder, fixture, and contract use that one order. One sealed
 prefix spans both confirmation sets, and the proposed cutoff and digest must
-equal the authenticated base values. Existing base membership bytes, including an earlier enrollee's original
+equal the authenticated base values. Every proposed confirmation uses
+`context: "enrollment"`; a committed base confirmation keeps its original
+authenticated context (`self`, `rotation`, or `enrollment`) and is carried
+byte-equal. Existing base membership bytes, including an earlier enrollee's original
 pairing id, are carried unchanged; only the new member matches the current
 ceremony. The manifest is capped at 4096 epochs before it is walked. Approval
 stores it as an immutable snapshot and debits one active-epoch share; activation

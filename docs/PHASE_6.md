@@ -187,20 +187,24 @@ the account, not the browser profile.
   sends confirm, the client writes the candidate bytes and `rotation_id` to
   `tanikun-e2ee.credentials` under the account and device identity in one
   IndexedDB transaction, fenced by a per-device Web Lock.
-  `POST .../renew/confirm` requires the session, CSRF, the current-or-grace
-  credential header, and `{rotation_id, credential}`; it compare-and-sets the
-  candidate digest and both revisions, activates the candidate, increments
+  `POST .../renew/confirm` requires the session, CSRF, the current credential
+  for the pending mutation, and `{rotation_id, credential}`. The matching
+  unexpired grace predecessor authenticates only the exact **committed**
+  read-back of that rotation and candidate; it never reapplies the mutation and
+  never authenticates another operation. Confirm compare-and-sets the candidate
+  digest and both revisions, activates the candidate, increments
   `credential_revision`, invalidates every older challenge and candidate
   (including recovery), keeps the previous credential valid for a ten-minute
   grace, and resets the expiry. An exact committed retry of the same rotation id
-  and candidate returns `200` without reapplying; a stale, expired, or
-  superseded candidate returns `409 credential_rotation_stale`. On restart, the
-  client reads the pending slot, tries an authenticated read with the installed
-  candidate (so a committed candidate proves success even after the predecessor's
-  grace), otherwise retries confirm while the predecessor is current or in
-  grace, otherwise drops the slot and uses recovery. The predecessor is never
-  extended beyond its grace. A canceled, stale, or expired candidate slot is
-  deleted.
+  and candidate returns `200` without reapplying, whether it is presented with
+  the installed candidate or the matching grace predecessor; a stale, expired,
+  or different candidate returns `409 credential_rotation_stale`. On restart the
+  renewal branch reads the pending slot, tries an authenticated read with the
+  installed candidate (so a committed candidate proves success even after the
+  predecessor's grace), otherwise uses the matching grace predecessor for the
+  exact committed read-back, or completes a still-current pending mutation,
+  otherwise drops the slot and uses recovery. The predecessor is never extended
+  beyond its grace. A canceled, stale, or expired candidate slot is deleted.
 - Active-device recovery is a two-phase, one-time authentication protocol.
   `POST .../devices/{device}/recovery/options` is exempt from the device
   credential check but requires the session, CSRF, exact Origin, recent auth,
@@ -223,13 +227,19 @@ the account, not the browser profile.
   candidate. A failed, expired, replayed, or revision-mismatched challenge
   returns `401 device_recovery_failed`; a missing or expired account session
   remains `401 unauthorized`. A lost verify response restarts options; a lost
-  confirm response is retried exactly.
+  confirm response is retried exactly. The recovery restart branch has no
+  predecessor header: if a live persisted recovery candidate exists and its
+  bound session is still valid with recent auth, it retries recovery confirm;
+  if that session or candidate is stale or expired, it restarts
+  recovery/options and verify.
 - Recovery-key replacement: `POST .../devices/{device}/recovery-key` requires
   the session, a current unexpired credential (not the grace copy), CSRF, recent
   auth, and `{operation_id, recovery_public_key}`. It replaces the stored
   recovery public key, increments `recovery_key_revision`, and invalidates every
-  pending recovery challenge and candidate, so a delayed recovery confirm after
-  replacement fails `credential_rotation_stale`. An exact retry by
+  pending recovery challenge and candidate. Because every candidate binds both
+  revisions, it also invalidates a pending renewal candidate; the renewal must
+  restart. A delayed recovery confirm after replacement fails
+  `credential_rotation_stale`. An exact retry by
   `operation_id` and the same key returns `200`. This lets a sole device that
   still holds a current credential rotate a lost recovery key before expiry.
   After expiry with neither a credential nor a recovery key, the device is
@@ -238,9 +248,10 @@ the account, not the browser profile.
   confirm commits first increments it and invalidates the other operation's
   candidate. A renewal and recovery race therefore yields one committed result
   and one `credential_rotation_stale`; only an exact committed retry of the
-  winner returns `200`. The grace credential authorizes only the exact pending
-  renew confirm: it never authorizes a read, a recovery, or a recovery-key
-  replacement.
+  winner returns `200`. The current credential authorizes the pending renew
+  confirm. The grace predecessor authorizes only the exact committed read-back
+  of that rotation and candidate; it never authorizes a read, a recovery, a
+  recovery-key replacement, or a different candidate.
 - The recovery preimage is canonical:
   `["tanikun-e2ee-v1","device-recovery",account_handle,device_id,challenge]`,
   encoded by `encodeDeviceRecoveryPreimage`. The account handle and device id
@@ -284,8 +295,9 @@ the account, not the browser profile.
   device.
 - The credential digest is retained for the row's lifetime, including after
   revocation, so the specifically allowed read routes continue to work. State
-  checks deny every mutation. Only a future explicit reset or Phase 7 deletion
-  removes it.
+  checks deny every mutation outside the credential-maintenance routes; only
+  renew, recovery, and recovery-key replacement remain. Only a future explicit
+  reset or Phase 7 deletion removes the digest.
 - The credential survives sign-in because it is bound to the account and device
   rows, not to one session. Sign-in as another account fails the owner check.
   Sign-out leaves no session, so the credential authorizes nothing.
@@ -577,10 +589,14 @@ Phase 6 adds a separate database and leaves the planner layout untouched:
   and `recovery` (the bootstrap recovery secret and cleanup marker).
 - Before any confirm request, the client writes the candidate bytes and its
   operation id in one IndexedDB transaction, fenced by a per-account and
-  per-device Web Lock. On reload it reads the pending slot first: a committed
-  candidate proves success through an authenticated read even after the
-  predecessor's grace; a predecessor still current or in grace may retry the
-  exact confirm; otherwise the client deletes the slot and uses recovery. A
+  per-device Web Lock. On reload the renewal branch reads the pending slot
+  first: a committed candidate proves success through an authenticated read even
+  after the predecessor's grace; the matching grace predecessor may perform the
+  exact committed read-back of that rotation and candidate; a still-current
+  predecessor may complete the pending mutation; otherwise the client deletes
+  the slot and uses recovery. The recovery branch has no predecessor header: it
+  retries a live persisted recovery candidate under its bound session and
+  recent auth, or restarts recovery/options and verify when either is stale. A
   canceled, stale, or expired pending candidate is deleted. The installed
   candidate never extends the predecessor's authority. #207 owns this browser
   behavior and its tests.
@@ -1014,9 +1030,12 @@ that the proposed membership set equals the stored base-epoch memberships plus
 exactly the new device's `enrolled` membership, with every existing membership
 byte unchanged. At approval it also compares the manifest's pinned base
 memberships and base confirmations byte for byte with the committed base rows,
-and rejects a cross-set cutoff or digest mismatch. Every manifest confirmation
-uses `context: "enrollment"` and the same sealed prefix as the base set. The
-Worker cannot verify the MAC and does not try.
+and rejects a cross-set cutoff or digest mismatch. Every **proposed** confirmation
+uses `context: "enrollment"` and the same sealed prefix as the base set. A
+committed **base** confirmation preserves its original authenticated context
+(`self`, `rotation`, or `enrollment`) and is carried byte-equal; the approval
+check never requires enrollment context for it. The Worker cannot verify the
+MAC and does not try.
 
 After the provisional unwrap, the recipient independently verifies every base
 membership and base confirmation MAC under the base epoch keys and checks that
@@ -1173,11 +1192,11 @@ occupy the unique `(document, epoch, device)` slot the fresh grant needs.
 The proof of key is the ordered verification in
 [Pre-activation acceptance](#pre-activation-acceptance-and-grant-bound-reads).
 It uses only the frozen grant snapshot and the immutable closed historical
-epoch pages; it never reads a live base row. In addition to that list, the new
-device verifies its own confirmation, which is the empty-log proof: it succeeds
-even when no ciphertext exists. It also decrypts the lowest-sequence retained
-change of each transferred epoch that has one and checks that the bytes hash to
-its `change_id`.
+epoch pages; it never reads a live base row. Its step 9 is the empty-log proof
+and the retained-change sample, so there is no second normative list: the own
+confirmation succeeds even when no ciphertext exists, and one lowest-sequence
+retained change per transferred epoch is decrypted and hashed to its
+`change_id`.
 
 Failure at any step fails `grant_unverified`, `membership_unverified`,
 `transition_unverified`, or `decrypt_failed`, and the device never activates. A
@@ -1318,7 +1337,9 @@ A revoked device is denied appends of _decryptable_ changes, new-epoch wraps,
 pairing creation and approval, rotation, and device management. Its only allowed
 mutations are credential maintenance: renewing its current credential,
 recovering with its recovery key, and replacing its recovery key under the same
-proofs. A grace credential authorizes only the exact pending renew confirm. It
+proofs. The current credential authorizes the pending renew confirm; the
+matching grace predecessor authorizes only the exact committed read-back of
+that rotation and candidate. It
 can still pull retained ciphertext, its own historical wraps, its
 confirmations, and the authenticated key state. It can read historical ciphertext for the epochs it
 held; it cannot read future epochs after a verified cutover. The append-poisoning
@@ -2015,29 +2036,32 @@ listed under #207 below.
 
 ### Device-credential and recovery cases owned by #207
 
-| Fixture section or case                  | Assertion                                                                                       |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `registration_idempotent_no_reissue`     | Same device and key re-registration is idempotent and never re-issues through a session alone.  |
-| `session_only_reissue_refused`           | A same-account browser without the credential, bootstrap secret, or recovery key is refused.    |
-| `renew_two_phase_install`                | Renew options returns a candidate while the old credential works; confirm installs it.          |
-| `renew_options_lost`                     | A lost options response leaves the current credential valid and a retry issues a new candidate. |
-| `renew_confirm_lost`                     | A lost confirm response retries exactly inside the 10-minute grace.                             |
-| `renew_concurrent_fence`                 | A second options call replaces the pending candidate; only the latest rotation id confirms.     |
-| `renew_after_expiry_refused`             | Renew after `credential_expires_at` is refused; recovery is the only path.                      |
-| `recovery_challenge_single_use`          | A recovery challenge is consumed by one verify; a replay or expired challenge returns 401.      |
-| `recovery_signature_verified`            | A real P-256 ECDSA-SHA-256 raw signature over the canonical preimage verifies.                  |
-| `recovery_cross_account_refused`         | A recovery attempt for another account's device is indistinguishable 404/401.                   |
-| `recovery_confirm_lost`                  | A lost recovery confirm response retries exactly and activates once.                            |
-| `recovery_key_replacement`               | A current credential with recent auth replaces a lost recovery public key.                      |
-| `sole_device_expiry_recovery`            | A sole active device recovers after credential expiry with its recovery key.                    |
-| `account_switch_credential`              | Alice, then Bob, then Alice keeps Alice's account-scoped credential and authority.              |
-| `ecdsa_recovery_persistence`             | The non-extractable recovery key persists, signs, and verifies in the packaged browser.         |
-| `renew_crash_after_commit_beyond_grace`  | A committed candidate proves success by authenticated read after restart beyond the old grace.  |
-| `renew_vs_recovery_race`                 | The first confirm wins; the other candidate fails stale and an exact winner retry returns 200.  |
-| `delayed_recovery_after_key_replacement` | Replacing the recovery key invalidates a staged recovery candidate.                             |
-| `same_challenge_concurrent`              | Two verifies for one challenge have one winner; the loser returns `device_recovery_failed`.     |
-| `candidate_expiry`                       | An expired renewal or recovery candidate fails `credential_rotation_stale`.                     |
-| `exact_confirm_retry_after_revision`     | An exact committed confirm retry returns 200 after the revision advanced.                       |
+| Fixture section or case                  | Assertion                                                                                        |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `registration_idempotent_no_reissue`     | Same device and key re-registration is idempotent and never re-issues through a session alone.   |
+| `session_only_reissue_refused`           | A same-account browser without the credential, bootstrap secret, or recovery key is refused.     |
+| `renew_two_phase_install`                | Renew options returns a candidate while the old credential works; confirm installs it.           |
+| `renew_options_lost`                     | A lost options response leaves the current credential valid and a retry issues a new candidate.  |
+| `renew_confirm_lost`                     | A lost confirm response retries exactly inside the 10-minute grace.                              |
+| `renew_concurrent_fence`                 | A second options call replaces the pending candidate; only the latest rotation id confirms.      |
+| `renew_after_expiry_refused`             | Renew after `credential_expires_at` is refused; recovery is the only path.                       |
+| `recovery_challenge_single_use`          | A recovery challenge is consumed by one verify; a replay or expired challenge returns 401.       |
+| `recovery_signature_verified`            | A real P-256 ECDSA-SHA-256 raw signature over the canonical preimage verifies.                   |
+| `recovery_cross_account_refused`         | A recovery attempt for another account's device is indistinguishable 404/401.                    |
+| `recovery_confirm_lost`                  | A lost recovery confirm response retries exactly and activates once.                             |
+| `recovery_key_replacement`               | A current credential with recent auth replaces a lost recovery public key.                       |
+| `sole_device_expiry_recovery`            | A sole active device recovers after credential expiry with its recovery key.                     |
+| `account_switch_credential`              | Alice, then Bob, then Alice keeps Alice's account-scoped credential and authority.               |
+| `ecdsa_recovery_persistence`             | The non-extractable recovery key persists, signs, and verifies in the packaged browser.          |
+| `renew_crash_after_commit_beyond_grace`  | A committed candidate proves success by authenticated read after restart beyond the old grace.   |
+| `renew_vs_recovery_race`                 | The first confirm wins; the other candidate fails stale and an exact winner retry returns 200.   |
+| `delayed_recovery_after_key_replacement` | Replacing the recovery key invalidates a staged recovery candidate.                              |
+| `same_challenge_concurrent`              | Two verifies for one challenge have one winner; the loser returns `device_recovery_failed`.      |
+| `candidate_expiry`                       | An expired renewal or recovery candidate fails `credential_rotation_stale`.                      |
+| `exact_confirm_retry_after_revision`     | An exact committed confirm retry returns 200 after the revision advanced.                        |
+| `renew_exact_committed_readback_grace`   | The matching grace predecessor gets a 200 committed read-back; a different candidate is refused. |
+| `revoked_device_credential_maintenance`  | A revoked device may renew, recover, and replace its recovery key; other mutations stay denied.  |
+| `rotation_key_invalidates_renewal`       | Replacing the recovery key invalidates a pending renewal candidate and forces a restart.         |
 
 `docs/contracts/sync-v1.json` edits owned by #207: none. The device routes are
 JSON HTTP contracts, and the browser proof is a Chromium test. #213 reuses the
@@ -2069,6 +2093,8 @@ packaged ECDSA persistence/sign/verify proof.
 | `approval_retry_one_share`        | An exact approved-grant retry returns the snapshot and spends no second share.                             |
 | `activation_read_back`            | A lost activation response retried after activation returns `200` with the committed state.                |
 | `third_device_sequential`         | A third device grant preserves the second device's `enrolled` record byte for byte.                        |
+| `grant_self_confirmed_base`       | A first-enrollment grant admits a base confirmation in its original `self` context.                        |
+| `grant_rotation_confirmed_base`   | A post-rotation grant admits a base confirmation in its original `rotation` context.                       |
 
 `packages/sync-contract/contract.mjs` edits owned by #209: none. Pairing,
 approval, activation, and grant verification are server and client state.
@@ -2086,7 +2112,7 @@ approval, activation, and grant verification are server and client state.
 | `rotation_conflict`            | The losing rotation returns `409 rotation_conflict` plus the winner's state.                                                                        |
 | `rotation_retry_same_id`       | A byte-equal retried `rotation_id` returns `200`; different records return `409 rotation_conflict`.                                                 |
 | `roster_mismatch`              | A rotation or revocation sees a stale roster hash, survivor set, or wrap set, including a concurrent activation, and returns `409 roster_mismatch`. |
-| `revoked_device_denial`        | Device-identified actions return `403 device_revoked`; retained reads still succeed.                                                                |
+| `revoked_device_denial`        | Ordinary device mutations return `403 device_revoked`; credential maintenance and retained reads still succeed.                                     |
 | `key_state_replay`             | An older key state or same-epoch roster is rejected by the client checkpoint.                                                                       |
 | `epoch_budget_exhausted`       | The 65th active share and the append cap return `409 epoch_budget_exhausted`.                                                                       |
 | `closed_epoch_share_exempt`    | A closed-epoch wrap does not increment the active share count.                                                                                      |
