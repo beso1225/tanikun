@@ -62,6 +62,17 @@ an account switch. Appends and pulls remain device-blind and do not require it.
 A same-account profile presenting another device's public identifier has no
 matching credential and cannot act as that device.
 
+The first registration also stores a browser-generated recovery digest on the
+pending row. Plain re-registration never re-issues the credential; only the same
+browser, presenting the recovery secret while the row is still `pending` and
+never approved, may recover it once. An `active` or `revoked` row never
+re-issues, and a lost response after activation needs a new device key. Activation
+checks the stored digest and does not consume or rotate it, so the credential
+remains valid for every later device-identified route, including a revoked
+device's allowed reads. The Worker stores and compares only opaque bearer digests
+(the device credential, the pending-row registration recovery secret, and the
+Phase 5 session token); it performs no document cryptography.
+
 The append surface has one accepted availability consequence. A signed-in
 revoked or pending profile, or the relay, can submit a structurally valid
 active-epoch envelope with garbage plaintext. The Worker cannot attribute it
@@ -103,12 +114,15 @@ inserts the key state only on an uninitialized, owned document whose `last_seq`
 equals the sealed cutoff, then checks the insert's row count with
 `changes() <> 1` so a zero-row insert always aborts, inserts the epoch, self
 wrap, membership, confirmation, and first share, and activates the first
-device. A lost success response is recovered by retrying the byte-equal request:
-if the committed self wrap belongs to this device and matches, the server returns
-the current state instead of a conflict. Another device's win returns
-`key_state_conflict`; a stale cutoff returns `cutoff_conflict`. Rotation uses the
-same conditional pattern from the expected epoch, rotation identifier, and
-roster hash; a concurrent loser receives `rotation_conflict`.
+device. A lost success response is recovered by an authorized read-back branch
+before the pending-only gate: the stored epoch-1 self wrap and membership for
+this device must be byte-equal, and the confirmation is deliberately not
+compared because a later enrollment may reissue it. The device may already be
+active. Another device's win returns `key_state_conflict`; a stale cutoff
+returns `cutoff_conflict`. Rotation uses the same conditional pattern from the
+expected epoch, rotation identifier, and roster hash; a rotation retry must also
+be byte-equal, and a concurrent or regenerated loser receives
+`rotation_conflict` or `roster_mismatch` for a stale survivor set.
 
 ### Wrapping and the SAS
 
@@ -143,8 +157,10 @@ that commitment, commits its own, and both reveal. Each side refuses to reveal
 before it has pinned the peer tuple and commitment, never runs two ceremonies in
 parallel, and never auto-retries. A commitment or reveal MAC mismatch burns the
 pairing with `sas_mismatch`; only a human-reported mismatch consumes one of the
-three attempts. The code is displayed on both devices and confirmed only on the
-trusted device.
+three human rounds, each with fresh nonces and a fresh code; a cryptographic
+fault closes the pairing immediately. The code is displayed on both devices and
+confirmed only on the trusted device, and the new device also records a local
+comparison gate before it uses the grant.
 
 The trusted device transfers every retained epoch, ascending, one wrap per
 epoch, plus the proposed active-epoch membership set and one re-issued
@@ -170,20 +186,25 @@ A rotation compare-and-sets `(active_key_version, rotation_id, roster_hash)`,
 requires the survivor set to be a subset of the from-epoch roster with every
 omitted device revoked and every survivor active at commit time, and rechecks
 the active count and last-device acknowledgement. It wraps the new epoch only to
-locally verified memberships, never to the server's roster. The transition is
-MAC'd under both epoch membership keys and carries a
-`successor_key_commitment` computed under the old membership key over the exact
-new DEK. Old holders unwrap the new DEK and recompute it; a substituted
-successor key fails `transition_unverified`. Clients persist a monotonic
-`(active_key_version, rotation_id)` checkpoint with the last verified roster,
-require same-epoch roster changes to be supersets, and verify historical
+locally verified memberships, never to the server's roster, and the submitted
+wrap recipient set must equal the survivor set with the caller as sender; an
+omitted survivor fails `roster_mismatch`. The transition is MAC'd under both
+epoch membership keys and carries a `successor_key_commitment` computed under
+the old membership key over the exact new DEK with
+`key_version = to_key_version`. Old holders unwrap the new DEK and recompute it;
+a substituted successor key fails `transition_unverified`. Clients persist a
+monotonic `(active_key_version, rotation_id)` checkpoint with the last verified
+roster, require same-epoch roster changes to be supersets, anchor epoch 1 in its
+confirmed initialization or grant with an empty rotation id, compare only the
+terminal transition at the checkpoint version, and verify lower historical
 transitions for chain continuity without advancing the checkpoint.
 
-A revocation commits the revocation and either a complete cutover or
-`write_paused` with `pending_cutover` in the same batch. A paused revocation
-does not change the roster or confirmations. While paused, appends, approval,
-and activation fail `write_paused`; a rotation is the only state-changing key
-operation. The last active device can be revoked only with
+A revocation commits the revocation and either a prepared rotation batch with
+the target excluded, using the same survivor predicate, or `write_paused` with
+`pending_cutover` in the same batch. A paused revocation does not change the
+roster or confirmations. While paused, new rows, approval, and activation fail
+`write_paused`; an exact-duplicate append still recovers, and rotation is the
+only state-changing key operation. The last active device can be revoked only with
 `acknowledge_unrecoverable` under recent auth, and never deletes key material. A
 revoked device keeps its historical reads, receives no new-epoch wrap, and is
 denied device-identified actions.
@@ -216,13 +237,18 @@ never reclaimed after cancellation, expiry, revocation, or cleanup. At most 64
 active shares exist, so the active aggregate is `2^30` and the server-side
 accepted-append cap is the same value. Closed epochs are read-only, no honest
 device encrypts under them, and their historical wraps consume no share. This
-removes a lifetime 64-device ceiling without exceeding the NIST bound. A
-missing or rewound client counter fails with `nonce_counter_lost`; a suspected
-random-IV collision stops the epoch and requires rotation rather than retrying a
-nonce.
+removes a lifetime 64-device ceiling without exceeding the NIST bound. The
+counter is created at zero once, with the first stored epoch key and its share
+claim; a newly enrolled device creates it rather than failing. A claimed counter
+that is missing or rewound fails with `nonce_counter_lost`; a restored snapshot
+can restore the high-water with the counter, so the control is bounded to
+uninterrupted honest storage. A known loss or a suspected random-IV collision
+stops the epoch and requires confirmed rotation or a fresh device identity, never
+a retried nonce.
 
 Phase 6 adds a separate IndexedDB database, `tanikun-e2ee` version 1, for device
-keys, own wraps, counters, and pinned pairings. The planner database
+keys, own wraps, counters and claims, pinned pairing rounds, staged grants, and
+the registration recovery secret. The planner database
 `tanikun-planner` stays at version 1 with its existing store and key layout. The
 public key wire shape is exactly `{crv,x,y}`, projected from and to the platform
 JWK; the browser imports with curve-point validation, recomputes every received

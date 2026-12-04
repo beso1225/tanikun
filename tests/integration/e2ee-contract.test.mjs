@@ -40,18 +40,22 @@ const encoders = {
   sas_reveal_trusted: e2ee.encodeSasReveal,
   sas_transcript: e2ee.encodeSasTranscript,
   sas_transcript_binding: e2ee.encodeSasTranscriptBinding,
+  sas_transcript_binding_third_device: e2ee.encodeSasTranscriptBinding,
   wrap_aad_self: e2ee.encodeWrapAad,
   wrap_aad_enrollment: e2ee.encodeWrapAad,
   wrap_aad_rotation: e2ee.encodeWrapAad,
   membership_self_epoch_1: e2ee.encodeMembershipRecord,
   membership_enrolled_epoch_1: e2ee.encodeMembershipRecord,
+  membership_enrolled_third_device: e2ee.encodeMembershipRecord,
   membership_rotation_self_epoch_2: e2ee.encodeMembershipRecord,
   membership_rotation_enrolled_epoch_2: e2ee.encodeMembershipRecord,
   roster_epoch_1: e2ee.encodeRoster,
   roster_epoch_1_enrolled: e2ee.encodeRoster,
+  roster_epoch_1_three_devices: e2ee.encodeRoster,
   roster_epoch_2: e2ee.encodeRoster,
   confirmation_epoch_1_self: e2ee.encodeEpochConfirmation,
   confirmation_epoch_1_reissued: e2ee.encodeEpochConfirmation,
+  confirmation_epoch_1_enrolled_third_device: e2ee.encodeEpochConfirmation,
   confirmation_enrolled_epoch_1: e2ee.encodeEpochConfirmation,
   confirmation_epoch_2_a: e2ee.encodeEpochConfirmation,
   confirmation_epoch_2_b: e2ee.encodeEpochConfirmation,
@@ -60,6 +64,7 @@ const encoders = {
   plaintext_prefix: e2ee.encodePlaintextPrefix,
   plaintext_prefix_empty: e2ee.encodePlaintextPrefix,
   grant_manifest: e2ee.encodeGrantManifest,
+  grant_manifest_third_device: e2ee.encodeGrantManifest,
 };
 
 const envelopeVectors = [
@@ -90,10 +95,12 @@ const recordEncoders = [
 const recordValidators = {
   membership_self_epoch_1: e2ee.validateMembershipRecord,
   membership_enrolled_epoch_1: e2ee.validateMembershipRecord,
+  membership_enrolled_third_device: e2ee.validateMembershipRecord,
   membership_rotation_self_epoch_2: e2ee.validateMembershipRecord,
   membership_rotation_enrolled_epoch_2: e2ee.validateMembershipRecord,
   confirmation_epoch_1_self: e2ee.validateEpochConfirmation,
   confirmation_epoch_1_reissued: e2ee.validateEpochConfirmation,
+  confirmation_epoch_1_enrolled_third_device: e2ee.validateEpochConfirmation,
   confirmation_enrolled_epoch_1: e2ee.validateEpochConfirmation,
   confirmation_epoch_2_a: e2ee.validateEpochConfirmation,
   confirmation_epoch_2_b: e2ee.validateEpochConfirmation,
@@ -225,6 +232,7 @@ test("roster, prefix, key envelope, and key state validate", () => {
   for (const name of [
     "roster_epoch_1",
     "roster_epoch_1_enrolled",
+    "roster_epoch_1_three_devices",
     "roster_epoch_2",
   ]) {
     const vector = fixture.vectors[name];
@@ -359,6 +367,35 @@ test("the grant manifest is ordered, authenticated, and substitution-resistant",
   assert.equal(e2ee.encodeBase64Url(bytes), fixture.grant.manifest_base64url);
   assert.equal(hex(sha256(bytes)), fixture.grant.manifest_sha256);
   assert.equal(e2ee.encodeBase64Url(hmac(key, bytes)), fixture.grant.mac);
+
+  assert.equal(
+    e2ee.validateGrantManifest(fixture.vectors.grant_manifest.record),
+    fixture.vectors.grant_manifest.record,
+  );
+
+  const third = fixture.vectors.grant_manifest_third_device;
+  assert.equal(e2ee.validateGrantManifest(third.record), third.record);
+  const thirdBytes = e2ee.encodeGrantManifest(third.record);
+  assert.equal(
+    e2ee.encodeBase64Url(thirdBytes),
+    fixture.grant_third.manifest_base64url,
+  );
+  assert.equal(
+    e2ee.encodeBase64Url(hmac(syntheticKey("grant_third"), thirdBytes)),
+    fixture.grant_third.mac,
+  );
+  const baseMember = third.record.memberships.find(
+    (membership) => membership.device_id !== third.record.new_device_id,
+  );
+  const original = fixture.vectors.membership_enrolled_epoch_1.wire;
+  assert.deepEqual(baseMember, original);
+  assert.notEqual(baseMember.pairing_id, third.record.pairing_id);
+  assert.equal(
+    third.record.memberships.filter(
+      (membership) => membership.role === "enrolled",
+    ).length,
+    2,
+  );
 
   const record = fixture.vectors.grant_manifest.record;
   assert.equal(
@@ -697,6 +734,40 @@ test("key envelope and key state reject inconsistent records", () => {
     e2ee.validateKeyState({
       ...fixture.vectors.key_state_epoch_2.record,
       active_key_version: 1,
+    }),
+  );
+});
+
+test("the grant manifest caps the retained epoch set before walking it", () => {
+  const base = fixture.vectors.grant_manifest_third_device.record;
+  const wrap = base.wraps[0];
+  const wraps = (count) =>
+    Array.from({ length: count }, (_, index) => ({
+      ...wrap,
+      key_version: index + 1,
+    }));
+  const memberships = base.memberships.map((membership) => ({
+    ...membership,
+    key_version: 4096,
+  }));
+  const confirmations = base.confirmations.map((confirmation) => ({
+    ...confirmation,
+    key_version: 4096,
+  }));
+  const atCap = {
+    ...base,
+    base_key_version: 4096,
+    base_rotation_id: e2ee.encodeBase64Url(new Uint8Array(16)),
+    wraps: wraps(4096),
+    memberships,
+    confirmations,
+  };
+  assert.ok(e2ee.encodeGrantManifest(atCap).length > 0);
+  assertMalformed(() =>
+    e2ee.encodeGrantManifest({
+      ...atCap,
+      base_key_version: 4097,
+      wraps: wraps(4097),
     }),
   );
 });

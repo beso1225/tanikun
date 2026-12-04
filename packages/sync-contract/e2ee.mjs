@@ -964,6 +964,11 @@ export function encodeGrantManifest(record) {
     `${field}.sas_transcript_binding`,
   );
 
+  // The manifest is the complete retained-epoch set, so its epoch count is
+  // bounded before any array walk. A 4097th epoch is never a valid grant.
+  if (record.base_key_version > E2EE_LIMITS.maxRetainedEpochs) {
+    fail(`${field}.base_key_version`);
+  }
   // Each entry carries the fields that differ per epoch. The sender, recipient,
   // enrollment context, pairing identifier, and transcript binding are fixed by
   // the header and rebuilt into the wrap AAD by every verifier.
@@ -1037,18 +1042,19 @@ export function encodeGrantManifest(record) {
       membership.public_key,
       `${field}.membership.public_key`,
     );
-    if (membership.device_id !== record.new_device_id) {
-      if (membership.role === "enrolled" && membership.pairing_id !== "") {
-        fail(`${field}.membership.pairing_id`);
+    // Base members are carried byte-for-byte, including an earlier non-empty
+    // pairing id on a previously enrolled member. Only the member being added
+    // must match the current ceremony.
+    if (membership.device_id === record.new_device_id) {
+      if (
+        membership.role !== "enrolled" ||
+        membership.approver_device_id !== record.trusted_device_id ||
+        membership.pairing_id !== record.pairing_id ||
+        membership.public_key.x !== record.new_public_key.x ||
+        membership.public_key.y !== record.new_public_key.y
+      ) {
+        fail(`${field}.membership`);
       }
-    } else if (
-      membership.role !== "enrolled" ||
-      membership.approver_device_id !== record.trusted_device_id ||
-      membership.pairing_id !== record.pairing_id ||
-      membership.public_key.x !== record.new_public_key.x ||
-      membership.public_key.y !== record.new_public_key.y
-    ) {
-      fail(`${field}.membership`);
     }
     if (
       membershipIds.length > 0 &&
