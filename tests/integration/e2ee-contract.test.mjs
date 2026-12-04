@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { createHash, createHmac, createPublicKey } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  createPublicKey,
+  generateKeyPairSync,
+  sign,
+  verify,
+} from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -26,6 +33,12 @@ const without = (record, ...fields) =>
   );
 const syntheticKey = (name) =>
   e2ee.decodeBase64Url(fixture.synthetic_keys[name], 32);
+const byDevice = (left, right) =>
+  left.device_id < right.device_id
+    ? -1
+    : left.device_id > right.device_id
+      ? 1
+      : 0;
 const importPublicKey = (key) =>
   createPublicKey({
     key: { kty: "EC", crv: "P-256", x: key.x, y: key.y },
@@ -34,6 +47,7 @@ const importPublicKey = (key) =>
 
 const encoders = {
   device_id: e2ee.encodeDeviceIdPreimage,
+  device_recovery: e2ee.encodeDeviceRecoveryPreimage,
   sas_commitment_new: e2ee.encodeSasCommitment,
   sas_commitment_trusted: e2ee.encodeSasCommitment,
   sas_reveal_new: e2ee.encodeSasReveal,
@@ -367,6 +381,18 @@ test("the grant manifest is ordered, authenticated, and substitution-resistant",
   assert.equal(e2ee.encodeBase64Url(bytes), fixture.grant.manifest_base64url);
   assert.equal(hex(sha256(bytes)), fixture.grant.manifest_sha256);
   assert.equal(e2ee.encodeBase64Url(hmac(key, bytes)), fixture.grant.mac);
+  const decoded = JSON.parse(decoder.decode(bytes));
+  assert.equal(
+    decoded[17][0][2],
+    fixture.vectors.grant_manifest.record.base_memberships[0].device_id,
+  );
+  assert.ok(decoded[17].every((tuple) => tuple.length === 8));
+  assert.equal(
+    decoded[18][0][2],
+    fixture.vectors.grant_manifest.record.base_confirmations[0].device_id,
+  );
+  assert.ok(decoded[18].every((tuple) => tuple.length === 9));
+  assert.deepEqual(decoded[19], []);
 
   assert.equal(
     e2ee.validateGrantManifest(fixture.vectors.grant_manifest.record),
@@ -384,6 +410,20 @@ test("the grant manifest is ordered, authenticated, and substitution-resistant",
     e2ee.encodeBase64Url(hmac(syntheticKey("grant_third"), thirdBytes)),
     fixture.grant_third.mac,
   );
+  const thirdDecoded = JSON.parse(decoder.decode(thirdBytes));
+  assert.deepEqual(
+    thirdDecoded[17].map((tuple) => tuple[2]),
+    third.record.base_memberships.map((membership) => membership.device_id),
+  );
+  assert.deepEqual(
+    thirdDecoded[18].map((tuple) => tuple[2]),
+    third.record.base_confirmations.map(
+      (confirmation) => confirmation.device_id,
+    ),
+  );
+  assert.ok(thirdDecoded[17].every((tuple) => tuple.length === 8));
+  assert.ok(thirdDecoded[18].every((tuple) => tuple.length === 9));
+  assert.deepEqual(thirdDecoded[19], []);
   assert.equal(third.record.round, 1);
   assert.equal(third.record.base_memberships.length, 2);
   assert.equal(third.record.base_confirmations.length, 2);
@@ -814,33 +854,52 @@ test("key envelope and key state reject inconsistent records", () => {
 test("the grant manifest caps the retained epoch set before walking it", () => {
   const base = fixture.vectors.grant_manifest_third_device.record;
   const wrap = base.wraps[0];
-  const atEpoch = (count, corruptWrap = false) => ({
-    ...base,
-    round: 1,
-    base_key_version: count,
-    base_rotation_id: e2ee.encodeBase64Url(new Uint8Array(16)),
-    wraps: Array.from({ length: count }, (_, index) => ({
-      ...wrap,
-      key_version: index + 1,
-      ...(corruptWrap && index === 0 ? { wrapped_key: "bad" } : {}),
-    })),
-    base_memberships: base.base_memberships.map((membership) => ({
-      ...membership,
-      key_version: count,
-    })),
-    base_confirmations: base.base_confirmations.map((confirmation) => ({
-      ...confirmation,
-      key_version: count,
-    })),
-    memberships: base.memberships.map((membership) => ({
-      ...membership,
-      key_version: count,
-    })),
-    confirmations: base.confirmations.map((confirmation) => ({
-      ...confirmation,
-      key_version: count,
-    })),
-  });
+  const atEpoch = (count, corruptWrap = false) => {
+    const rotationId = e2ee.encodeBase64Url(new Uint8Array(16));
+    return {
+      ...base,
+      round: 1,
+      base_key_version: count,
+      base_rotation_id: rotationId,
+      wraps: Array.from({ length: count }, (_, index) => ({
+        ...wrap,
+        key_version: index + 1,
+        ...(corruptWrap && index === 0 ? { wrapped_key: "bad" } : {}),
+      })),
+      base_memberships: base.base_memberships.map((membership) => ({
+        ...membership,
+        key_version: count,
+      })),
+      base_confirmations: base.base_confirmations.map((confirmation) => ({
+        ...confirmation,
+        key_version: count,
+      })),
+      memberships: base.memberships.map((membership) => ({
+        ...membership,
+        key_version: count,
+      })),
+      confirmations: base.confirmations.map((confirmation) => ({
+        ...confirmation,
+        key_version: count,
+      })),
+      base_transition:
+        count === 1
+          ? []
+          : {
+              document_id: base.document_id,
+              from_key_version: count - 1,
+              to_key_version: count,
+              rotation_id: rotationId,
+              roster_hash_from: base.base_roster_hash,
+              roster_hash_to: base.proposed_roster_hash,
+              successor_key_commitment:
+                fixture.vectors.epoch_transition_1_2.record
+                  .successor_key_commitment,
+              mac_from: fixture.vectors.epoch_transition_1_2.wire.mac_from,
+              mac_to: fixture.vectors.epoch_transition_1_2.wire.mac_to,
+            },
+    };
+  };
   assert.ok(e2ee.encodeGrantManifest(atEpoch(4096)).length > 0);
   for (const record of [atEpoch(4097), atEpoch(4097, true)]) {
     assert.throws(
@@ -851,6 +910,170 @@ test("the grant manifest caps the retained epoch set before walking it", () => {
         error.field === "grant_manifest.base_key_version",
       "the cap must win before any wrap entry is read",
     );
+  }
+});
+
+test("grant manifests reject cross-set sealed-prefix mismatches", () => {
+  const grant = fixture.vectors.grant_manifest.record;
+  assertMalformed(() =>
+    e2ee.encodeGrantManifest({
+      ...grant,
+      confirmations: grant.confirmations.map((confirmation) => ({
+        ...confirmation,
+        plaintext_cutoff_seq: confirmation.plaintext_cutoff_seq + 1,
+      })),
+    }),
+  );
+  assertMalformed(() =>
+    e2ee.encodeGrantManifest({
+      ...grant,
+      confirmations: grant.confirmations.map((confirmation) => ({
+        ...confirmation,
+        plaintext_prefix_digest: e2ee.encodeBase64Url(new Uint8Array(32)),
+      })),
+    }),
+  );
+});
+
+test("a rotated base pins the transition entering it", () => {
+  const third = fixture.vectors.grant_manifest_third_device.record;
+  const membershipKey = syntheticKey("membership_epoch_2");
+  const confirmationKey = syntheticKey("confirmation_epoch_2");
+  const idA = fixture.identifiers.device_a.device_id;
+  const idB = fixture.identifiers.device_b.device_id;
+  const idC = fixture.identifiers.device_c.device_id;
+  const baseA = fixture.vectors.membership_rotation_self_epoch_2.wire;
+  const baseB = fixture.vectors.membership_rotation_enrolled_epoch_2.wire;
+  const cMembership = {
+    document_id: third.document_id,
+    key_version: 2,
+    device_id: idC,
+    public_key: fixture.identifiers.device_c.public_key,
+    role: "enrolled",
+    approver_device_id: idA,
+    pairing_id: fixture.identifiers.pairing_id_two,
+  };
+  cMembership.mac = e2ee.encodeBase64Url(
+    hmac(
+      membershipKey,
+      e2ee.encodeMembershipRecord(without(cMembership, "mac")),
+    ),
+  );
+  const proposedMembers = [baseA, baseB, cMembership].toSorted(byDevice);
+  const proposedRoster = {
+    document_id: third.document_id,
+    key_version: 2,
+    members: proposedMembers.map((membership) => ({
+      device_id: membership.device_id,
+      public_key: membership.public_key,
+      mac: membership.mac,
+    })),
+  };
+  const proposedHash = e2ee.encodeBase64Url(
+    sha256(e2ee.encodeRoster(proposedRoster)),
+  );
+  const baseAConf = fixture.vectors.confirmation_epoch_2_a.wire;
+  const baseBConf = fixture.vectors.confirmation_epoch_2_b.wire;
+  const cutoff = baseAConf.plaintext_cutoff_seq;
+  const digest = baseAConf.plaintext_prefix_digest;
+  const confirmation = (deviceIdValue, publicKey) => {
+    const record = {
+      document_id: third.document_id,
+      key_version: 2,
+      device_id: deviceIdValue,
+      public_key: publicKey,
+      context: "enrollment",
+      roster_hash: proposedHash,
+      plaintext_cutoff_seq: cutoff,
+      plaintext_prefix_digest: digest,
+    };
+    record.mac = e2ee.encodeBase64Url(
+      hmac(
+        confirmationKey,
+        e2ee.encodeEpochConfirmation(without(record, "mac")),
+      ),
+    );
+    return record;
+  };
+  const proposedConfirmations = [
+    confirmation(idA, fixture.identifiers.device_a.public_key),
+    confirmation(idB, fixture.identifiers.device_b.public_key),
+    confirmation(idC, fixture.identifiers.device_c.public_key),
+  ].toSorted(byDevice);
+  const epochTwo = {
+    ...third,
+    round: 1,
+    base_key_version: 2,
+    base_rotation_id: fixture.identifiers.rotation_id,
+    base_roster_hash: fixture.vectors.roster_epoch_2.roster_hash,
+    proposed_roster_hash: proposedHash,
+    new_device_id: idC,
+    new_public_key: fixture.identifiers.device_c.public_key,
+    wraps: [third.wraps[0], { ...third.wraps[0], key_version: 2 }],
+    memberships: proposedMembers,
+    confirmations: proposedConfirmations,
+    base_memberships: [baseA, baseB].toSorted(byDevice),
+    base_confirmations: [baseAConf, baseBConf].toSorted(byDevice),
+    base_transition: fixture.vectors.epoch_transition_1_2.wire,
+  };
+  const bytes = e2ee.encodeGrantManifest(epochTwo);
+  const decoded = JSON.parse(decoder.decode(bytes));
+  assert.equal(decoded[19][2], 2);
+  assert.equal(decoded[19][1], 1);
+  assertMalformed(() =>
+    e2ee.encodeGrantManifest({ ...epochTwo, base_transition: [] }),
+  );
+  assertMalformed(() =>
+    e2ee.encodeGrantManifest({
+      ...epochTwo,
+      base_transition: {
+        ...fixture.vectors.epoch_transition_1_2.wire,
+        from_key_version: 2,
+        to_key_version: 3,
+      },
+    }),
+  );
+});
+
+test("device recovery preimage and raw ECDSA signature encoding are pinned", () => {
+  const vector = fixture.vectors.device_recovery;
+  const bytes = e2ee.encodeDeviceRecoveryPreimage(vector.record);
+  assert.equal(e2ee.encodeBase64Url(bytes), vector.canonical_base64url);
+  assert.equal(decoder.decode(bytes), vector.canonical);
+
+  const { privateKey, publicKey } = generateKeyPairSync("ec", {
+    namedCurve: "prime256v1",
+  });
+  const signature = new Uint8Array(
+    sign("sha256", bytes, { key: privateKey, dsaEncoding: "ieee-p1363" }),
+  );
+  assert.equal(signature.length, 64);
+  assert.ok(
+    verify(
+      "sha256",
+      bytes,
+      { key: publicKey, dsaEncoding: "ieee-p1363" },
+      signature,
+    ),
+  );
+  e2ee.validateEcdsaSignature(e2ee.encodeBase64Url(signature));
+  e2ee.validateDeviceRecoveryKey(fixture.identifiers.device_a.public_key);
+  e2ee.validateDeviceCredential(fixture.identifiers.device_a.device_id);
+  e2ee.validateDeviceChallenge(fixture.sas.transcript_binding);
+  e2ee.validateChallengeId(fixture.identifiers.pairing_id);
+  for (const run of [
+    () => e2ee.validateDeviceCredential("AAAA"),
+    () => e2ee.validateDeviceChallenge("AAAA"),
+    () => e2ee.validateChallengeId("AAAA"),
+    () => e2ee.validateEcdsaSignature("AAAA"),
+    () => e2ee.validateDeviceRecoveryKey({ crv: "P-384", x: "A", y: "B" }),
+    () =>
+      e2ee.encodeDeviceRecoveryPreimage({
+        ...vector.record,
+        challenge: "AAAA",
+      }),
+  ]) {
+    assertMalformed(run);
   }
 });
 

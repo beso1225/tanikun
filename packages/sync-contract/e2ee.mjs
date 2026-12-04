@@ -35,6 +35,7 @@ export const E2EE_RECORD = Object.freeze({
   ROSTER: "roster",
   PLAINTEXT_PREFIX: "plaintext-prefix",
   DEVICE_ID: "device-id",
+  DEVICE_RECOVERY: "device-recovery",
 });
 
 export const E2EE_KEY_INFO = Object.freeze({
@@ -241,6 +242,44 @@ export function encodeDeviceIdPreimage(record) {
 
 export function validateDeviceId(value, field = "device_id") {
   requireFixedBase64Url(value, 32, field);
+}
+
+export function validateDeviceCredential(value) {
+  requireFixedBase64Url(value, 32, "device_credential");
+}
+
+export function validateDeviceChallenge(value) {
+  requireFixedBase64Url(value, 32, "device_challenge");
+}
+
+export function validateChallengeId(value) {
+  requireFixedBase64Url(value, 16, "challenge_id");
+}
+
+export function validateEcdsaSignature(value) {
+  requireFixedBase64Url(value, 64, "ecdsa_signature");
+}
+
+export function validateDeviceRecoveryKey(value) {
+  requirePublicKey(value, "device_recovery_key");
+}
+
+export function encodeDeviceRecoveryPreimage(record) {
+  const field = "device_recovery";
+  exactObject(record, ["account_handle", "device_id", "challenge"], field);
+  requireFixedBase64Url(record.account_handle, 32, `${field}.account_handle`);
+  requireFixedBase64Url(record.device_id, 32, `${field}.device_id`);
+  requireFixedBase64Url(record.challenge, 32, `${field}.challenge`);
+  return canonicalBytes(
+    [
+      E2EE_PROTOCOL,
+      E2EE_RECORD.DEVICE_RECOVERY,
+      record.account_handle,
+      record.device_id,
+      record.challenge,
+    ],
+    field,
+  );
 }
 
 export function encodeSasCommitment(record) {
@@ -980,6 +1019,7 @@ export function encodeGrantManifest(record) {
       "confirmations",
       "base_memberships",
       "base_confirmations",
+      "base_transition",
     ],
     field,
   );
@@ -1127,6 +1167,55 @@ export function encodeGrantManifest(record) {
   }
   if (baseConfirmationIds.join() !== [...baseIds].join()) {
     fail(`${field}.base_confirmations`);
+  }
+  const baseCutoff = record.base_confirmations[0].plaintext_cutoff_seq;
+  const baseDigest = record.base_confirmations[0].plaintext_prefix_digest;
+
+  let baseTransition;
+  if (record.base_key_version === 1) {
+    if (
+      !Array.isArray(record.base_transition) ||
+      record.base_transition.length !== 0
+    ) {
+      fail(`${field}.base_transition`);
+    }
+    baseTransition = [];
+  } else {
+    exactObject(
+      record.base_transition,
+      [
+        "document_id",
+        "from_key_version",
+        "to_key_version",
+        "rotation_id",
+        "roster_hash_from",
+        "roster_hash_to",
+        "successor_key_commitment",
+        "mac_from",
+        "mac_to",
+      ],
+      `${field}.base_transition`,
+    );
+    if (
+      record.base_transition.document_id !== record.document_id ||
+      record.base_transition.from_key_version !== record.base_key_version - 1 ||
+      record.base_transition.to_key_version !== record.base_key_version ||
+      record.base_transition.rotation_id !== record.base_rotation_id
+    ) {
+      fail(`${field}.base_transition`);
+    }
+    validateEpochTransition(record.base_transition);
+    baseTransition = [
+      record.base_transition.document_id,
+      record.base_transition.from_key_version,
+      record.base_transition.to_key_version,
+      record.base_transition.rotation_id,
+      record.base_transition.roster_hash_from,
+      record.base_transition.roster_hash_to,
+      record.base_transition.successor_key_commitment,
+      record.base_transition.mac_from,
+      record.base_transition.mac_to,
+    ];
   }
 
   // Each entry carries the fields that differ per epoch. The sender, recipient,
@@ -1280,10 +1369,8 @@ export function encodeGrantManifest(record) {
       confirmation.key_version !== record.base_key_version ||
       confirmation.roster_hash !== record.proposed_roster_hash ||
       confirmation.context !== "enrollment" ||
-      confirmation.plaintext_cutoff_seq !==
-        record.confirmations[0].plaintext_cutoff_seq ||
-      confirmation.plaintext_prefix_digest !==
-        record.confirmations[0].plaintext_prefix_digest
+      confirmation.plaintext_cutoff_seq !== baseCutoff ||
+      confirmation.plaintext_prefix_digest !== baseDigest
     ) {
       fail(`${field}.confirmation`);
     }
@@ -1342,7 +1429,6 @@ export function encodeGrantManifest(record) {
       wraps,
       memberships,
       confirmations,
-      baseConfirmations,
       base.map((member) => [
         member.record.document_id,
         member.record.key_version,
@@ -1353,6 +1439,8 @@ export function encodeGrantManifest(record) {
         member.record.pairing_id,
         member.record.mac,
       ]),
+      baseConfirmations,
+      baseTransition,
     ],
     field,
   );

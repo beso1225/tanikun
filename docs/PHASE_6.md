@@ -167,21 +167,61 @@ the account, not the browser profile.
   the credential to be unexpired. Missing, mismatched, expired, or foreign
   credentials return `403 device_session_invalid`. The header is same-origin
   only, never logged, never CORS-exposed, and never sent on append or pull.
-- Renewal: within 30 days of expiry, the client calls the renew operation with
-  its current credential, session, CSRF token, and exact Origin. The server
-  issues a fresh credential, replaces the digest, and resets the expiry; the old
-  value stops working. A session-only caller cannot renew.
-- Active-device recovery: at first registration the browser generates a
-  non-extractable P-256 ECDSA recovery keypair, stores the private key in
-  `tanikun-e2ee.keys`, and registers the public key on the device row. The
-  recovery options operation issues a one-time 300-second challenge bound to
-  the account, device, and session. The recovery operation verifies an
-  ECDSA-SHA-256 signature over
-  `["tanikun-e2ee-v1","device-recovery",account_handle,device_id,challenge]`
-  and issues a fresh credential for the same active or revoked row, preserving
-  its key, membership, and state. A session-only caller cannot sign. The Worker
-  verifies this authentication signature as plumbing; it performs no document
-  cryptography.
+- Renewal is two-phase and lost-response safe. `POST
+  /api/v1/sync/documents/{id}/devices/{device}/renew/options` requires the
+  session, the current `X-Tanikun-Device`, CSRF, and the exact Origin, and is
+  accepted only in the 30 days before `credential_expires_at` (that is, when
+  `credential_expires_at - 30 days <= now < credential_expires_at`). It stores
+  only a candidate digest and a `rotation_id`, leaves the current credential
+  valid, and returns `{rotation_id, credential, expires_at}`. A second options
+  call replaces the pending candidate, so an older candidate never activates.
+  `POST .../renew/confirm` requires the session, CSRF, the current-or-grace
+  credential header, and `{rotation_id, credential}`; it activates the
+  candidate, keeps the previous credential valid for a 10-minute grace, resets
+  the expiry, and is idempotent for the exact rotation id and candidate. A
+  stale rotation id returns `409 credential_rotation_stale`. A lost options
+  response leaves the old credential working; a lost confirm response is
+  answered by the grace and the exact retry. Renewal after expiry is refused;
+  recovery is the path.
+- Active-device recovery is a two-phase, one-time authentication protocol.
+  `POST .../devices/{device}/recovery/options` is exempt from the device
+  credential check but still requires the session, CSRF, exact Origin, and a
+  device owned by the session. It issues a 32-byte challenge and challenge id,
+  valid for 300 seconds, with purpose `device_recovery`, bound to the account,
+  device, and session; one challenge is live per device and a new options call
+  replaces it. `POST .../recovery/verify` is also exempt; it takes
+  `{challenge_id, signature}`, consumes the challenge in one conditional update,
+  verifies the signature with the immutable recovery public key, and returns a
+  pending `{recovery_id, credential, expires_at}`. It does not activate the
+  credential. `POST .../recovery/confirm` is exempt; it takes
+  `{recovery_id, credential}`, activates the candidate, resets the expiry, and
+  is idempotent for the exact recovery id and candidate. A failed, expired,
+  replayed, or unknown challenge returns `401 device_recovery_failed`; a
+  missing or expired account session remains `401 unauthorized`, so recovery
+  failure is never confused with an unauthenticated caller. A lost verify
+  response restarts options; a lost confirm response is retried exactly.
+- Recovery-key replacement: `POST .../devices/{device}/recovery-key` requires
+  the session, the current-or-grace credential, CSRF, recent auth, and
+  `{operation_id, recovery_public_key}`. It replaces the immutable stored
+  recovery public key and is idempotent for the exact operation id and key, so
+  a sole device that still holds a valid credential can rotate a lost recovery
+  key before expiry. After expiry with neither a credential nor a recovery key,
+  the device is stranded and needs re-enrollment from another active device.
+- The recovery preimage is canonical:
+  `["tanikun-e2ee-v1","device-recovery",account_handle,device_id,challenge]`,
+  encoded by `encodeDeviceRecoveryPreimage`. The account handle and device id
+  are 43-character base64url, the challenge is 32 bytes, and the signature is
+  the raw P-256 ECDSA-SHA-256 `r||s` pair, 64 bytes encoded as 86 base64url
+  characters with no DER wrapper. The recovery public key uses the same
+  three-field `{crv,x,y}` shape as every other public key. `e2ee.mjs` owns the
+  preimage encoder and the credential, challenge, challenge-id, signature, and
+  recovery-key validators; the Worker only verifies the signature.
+- Renewal and recovery are rate limited: 10 renew options per hour per account,
+  20 renew confirms per hour per account, 5 recovery options per 10 minutes per
+  device and 20 per hour per account, 10 recovery verifies per 10 minutes per
+  device, 20 recovery confirms per hour per account, and 5 recovery-key
+  replacements per hour per account. The `rate_limited` envelope and
+  `Retry-After` apply.
 - Activation checks the stored device digest and does not consume or rotate it.
   The credential stays valid for every later device-identified route, including
   the allowed reads of a revoked device. Activation consumes the pairing and the
@@ -190,8 +230,9 @@ the account, not the browser profile.
   pending-state gate.
 - The first registration also stores a browser-generated recovery digest on the
   pending row. The browser writes that bootstrap recovery secret to
-  `tanikun-e2ee` before the request. The digest is cleared at activation and is
-  never usable afterwards. Re-registration never creates a second row for the
+  `tanikun-e2ee` before the request. The digest is retained until registration
+  completes (the credential is installed) or the pending row is permanently
+  abandoned, and it is never cleared by a pairing round reset. Re-registration never creates a second row for the
   same device and key and never re-issues or replaces a credential for a
   session-only caller. With the current credential, or with the bootstrap
   recovery secret while the row is still `pending` and never approved, it is
@@ -203,7 +244,8 @@ the account, not the browser profile.
   its recovery key recovers in place, including a sole device. A device that
   lost only its credential renews with the current one or recovers with the
   recovery key. A device that lost only its recovery key renews while its
-  credential is current. Losing the device private key, the recovery key, and
+  credential is current, or replaces the recovery key through the
+  recovery-key operation before expiry. Losing the device private key, the recovery key, and
   every wrap is device loss and requires re-enrollment from another active
   device.
 - The credential digest is retained for the row's lifetime, including after
@@ -346,9 +388,11 @@ Rules:
   the snapshot and its pairing row are deleted; its active-epoch share stays
   spent. An activation read-back window ends at the same point. Key envelopes,
   memberships, confirmations, transitions, and change rows are never deleted.
-  Garbage collection is Phase 7. The client deletes its staged grant, pairing
-  pins, and bootstrap recovery secret on cancel, expiry, activation, or round
-  reset.
+  Garbage collection is Phase 7. The client deletes its staged grant and pairing
+  pins on cancel, expiry, activation, or round reset. The one-time bootstrap
+  recovery secret is different: it is deleted only when registration completes
+  (the credential is installed) or the pending device row is permanently
+  abandoned, never on a pairing round reset.
 
 ### Epoch acceptance rule
 
@@ -457,7 +501,7 @@ guarantee.
   static public keys. The encoder rejects a transcript whose participants
   coincide.
 - Registration is session-authenticated, same-origin, CSRF-protected, and
-  issues the device credential. It fingerprints the non-extractable recovery
+  issues the device credential. It registers the non-extractable recovery
   public key on the new device row and stores the bootstrap recovery digest. It
   creates a `pending` row. Re-registering the same device and key with the current
   credential, or with the recovery secret while the row is still `pending`, is
@@ -478,9 +522,10 @@ guarantee.
 - A pending device may read its own registration and its own pairing state. It
   has no epoch key before approval, so it cannot produce a decryptable change;
   the device-blind append still accepts a garbage row from a signed-in pending
-  profile, as recorded in the residual above. It reads the base key state,
-  historical epoch pages, and its own grant only after approval, through the
-  grant-bound read-only view.
+  profile, as recorded in the residual above. After approval it reads the
+  frozen grant snapshot (the base key state, base records, proposed records, and
+  its wraps) and the immutable closed historical epoch pages; it never reads a
+  live base row.
 
 ### IndexedDB layout
 
@@ -628,21 +673,21 @@ its length and canonical encoding. Server timestamps are not in any preimage.
 `protocol` is `"tanikun-e2ee-v1"`. `pk` is `["P-256", x, y]` with unpadded
 base64url coordinates.
 
-| Record               | Canonical array                                                                                                                                                                                                                                                                 | Used as                                 |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
-| Device id            | `[protocol,"device-id",pk]`                                                                                                                                                                                                                                                     | SHA-256 input                           |
-| SAS commitment       | `[protocol,"sas-commitment",document_id,pairing_id,role,device_id,pk,nonce]`                                                                                                                                                                                                    | SHA-256 input                           |
-| SAS reveal           | `[protocol,"sas-reveal",document_id,pairing_id,role,device_id,nonce]`                                                                                                                                                                                                           | HMAC input under the SAS key            |
-| SAS transcript       | `[protocol,"sas-transcript",document_id,pairing_id,new_device_id,pk_new,trusted_device_id,pk_trusted,new_nonce,trusted_nonce]`                                                                                                                                                  | HMAC input for the code hash            |
-| SAS binding          | `[protocol,"sas-transcript-binding",document_id,pairing_id,new_device_id,pk_new,trusted_device_id,pk_trusted,new_nonce,trusted_nonce]`                                                                                                                                          | HMAC input for the public binding       |
-| Wrap AAD             | `[protocol,"key-wrap",suite,document_id,key_version,context,sender_device_id,pk_sender,recipient_device_id,pk_recipient,pk_ephemeral,pairing_id,sas_transcript_binding]`                                                                                                        | AES-GCM additional data                 |
-| Membership           | `[protocol,"membership",document_id,key_version,device_id,pk,role,approver_device_id,pairing_id]`                                                                                                                                                                               | HMAC input under the membership key     |
-| Confirmation         | `[protocol,"epoch-confirmation",document_id,key_version,device_id,pk,context,roster_hash,plaintext_cutoff_seq,plaintext_prefix_digest]`                                                                                                                                         | HMAC input under the confirmation key   |
-| Transition           | `[protocol,"epoch-transition",document_id,from_key_version,to_key_version,rotation_id,roster_hash_from,roster_hash_to,successor_key_commitment]`                                                                                                                                | HMAC input under both membership keys   |
-| Successor commitment | `[protocol,"successor-key",document_id,key_version,dek]`                                                                                                                                                                                                                        | HMAC input under the old membership key |
-| Roster               | `[protocol,"roster",document_id,key_version,[[device_id,pk,membership_mac],...]]`                                                                                                                                                                                               | SHA-256 input                           |
-| Sealed prefix        | `[protocol,"plaintext-prefix",document_id,plaintext_cutoff_seq,[change_id,...]]`                                                                                                                                                                                                | SHA-256 input                           |
-| Grant manifest       | `[protocol,"grant-manifest",document_id,pairing_id,round,base_key_version,base_rotation_id,base_roster_hash,proposed_roster_hash,new_device_id,pk_new,trusted_device_id,pk_trusted,sas_transcript_binding,wraps,memberships,confirmations,base_memberships,base_confirmations]` | HMAC input under the grant key          |
+| Record               | Canonical array                                                                                                                                                                                                                                                                                 | Used as                                 |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| Device id            | `[protocol,"device-id",pk]`                                                                                                                                                                                                                                                                     | SHA-256 input                           |
+| SAS commitment       | `[protocol,"sas-commitment",document_id,pairing_id,role,device_id,pk,nonce]`                                                                                                                                                                                                                    | SHA-256 input                           |
+| SAS reveal           | `[protocol,"sas-reveal",document_id,pairing_id,role,device_id,nonce]`                                                                                                                                                                                                                           | HMAC input under the SAS key            |
+| SAS transcript       | `[protocol,"sas-transcript",document_id,pairing_id,new_device_id,pk_new,trusted_device_id,pk_trusted,new_nonce,trusted_nonce]`                                                                                                                                                                  | HMAC input for the code hash            |
+| SAS binding          | `[protocol,"sas-transcript-binding",document_id,pairing_id,new_device_id,pk_new,trusted_device_id,pk_trusted,new_nonce,trusted_nonce]`                                                                                                                                                          | HMAC input for the public binding       |
+| Wrap AAD             | `[protocol,"key-wrap",suite,document_id,key_version,context,sender_device_id,pk_sender,recipient_device_id,pk_recipient,pk_ephemeral,pairing_id,sas_transcript_binding]`                                                                                                                        | AES-GCM additional data                 |
+| Membership           | `[protocol,"membership",document_id,key_version,device_id,pk,role,approver_device_id,pairing_id]`                                                                                                                                                                                               | HMAC input under the membership key     |
+| Confirmation         | `[protocol,"epoch-confirmation",document_id,key_version,device_id,pk,context,roster_hash,plaintext_cutoff_seq,plaintext_prefix_digest]`                                                                                                                                                         | HMAC input under the confirmation key   |
+| Transition           | `[protocol,"epoch-transition",document_id,from_key_version,to_key_version,rotation_id,roster_hash_from,roster_hash_to,successor_key_commitment]`                                                                                                                                                | HMAC input under both membership keys   |
+| Successor commitment | `[protocol,"successor-key",document_id,key_version,dek]`                                                                                                                                                                                                                                        | HMAC input under the old membership key |
+| Roster               | `[protocol,"roster",document_id,key_version,[[device_id,pk,membership_mac],...]]`                                                                                                                                                                                                               | SHA-256 input                           |
+| Sealed prefix        | `[protocol,"plaintext-prefix",document_id,plaintext_cutoff_seq,[change_id,...]]`                                                                                                                                                                                                                | SHA-256 input                           |
+| Grant manifest       | `[protocol,"grant-manifest",document_id,pairing_id,round,base_key_version,base_rotation_id,base_roster_hash,proposed_roster_hash,new_device_id,pk_new,trusted_device_id,pk_trusted,sas_transcript_binding,wraps,memberships,confirmations,base_memberships,base_confirmations,base_transition]` | HMAC input under the grant key          |
 
 `wraps` entries are `[key_version, pk_ephemeral, hkdf_salt, nonce, wrapped_key]`
 in ascending `key_version`. The header supplies the document, sender, recipient,
@@ -654,16 +699,29 @@ entries are `[document_id,key_version,device_id,pk,context,roster_hash,
 plaintext_cutoff_seq,plaintext_prefix_digest,mac]` in ascending `device_id`. The
 membership and confirmation device sets must be equal.
 
+The canonical array order is fixed and is the single order the encoder, the
+fixture, and every implementation use: header fields, `wraps`, proposed
+`memberships`, proposed `confirmations`, `base_memberships`,
+`base_confirmations`, then `base_transition`. In particular
+`base_memberships` precedes `base_confirmations`.
+
 The manifest pins the mutable base at approval. `base_memberships` is the base
 epoch's membership set, byte for byte, in ascending `device_id`.
 `base_confirmations` is the matching base confirmation set, one per base member,
-under `base_roster_hash`. The proposed `memberships` set must contain every base
+under `base_roster_hash`. Every proposed confirmation's cutoff and digest must
+equal the authenticated base confirmation values, because one sealed prefix
+spans both sets. The proposed `memberships` set must contain every base
 record byte-equal, including an earlier enrollee's original non-empty pairing
 id, plus exactly the new device's `enrolled` record for this pairing. The
 proposed `confirmations` set must be exactly the proposed roster under
 `proposed_roster_hash` with `context: "enrollment"`. The encoder enforces those
 set and byte-equality rules, so a different base read cannot be substituted
-later. `round` is 1 through 3 and binds the manifest to the pairing round.
+later. `base_transition` is the immutable transition entering
+`base_key_version`: an empty array when the base is epoch 1, and the full
+transition wire record with `from_key_version = base_key_version - 1`,
+`to_key_version = base_key_version`, and the header rotation id otherwise. Its
+two MACs and successor-key commitment are verified under the from and to epoch
+keys. `round` is 1 through 3 and binds the manifest to the pairing round.
 
 Roster members are sorted by `device_id` in ascending ASCII order, with no
 duplicate. The sealed-prefix `change_id` list is in ascending sequence order and
@@ -782,16 +840,29 @@ to `expired` or `canceled`. The third human reject moves it to
 `failed_attempts`. A commitment, reveal, or pinned-tuple mismatch is reported by
 the detecting browser through the cancel operation with reason `sas_mismatch`
 (or `grant_unverified`); the server moves the row to the terminal `failed` state
-and records the reason. It is not a human attempt and spends no share. A reject
+and records the reason. It is not a human attempt and spends no additional
+share; a reservation already made at approval stays spent and is not reclaimed.
+A reject
 request is idempotent per `(pairing, round, attempt)`: a retried reject returns
 the recorded attempt count and never spends two attempts.
 
 Every pairing mutation and retry, including commit, reveal, reject, approve, and
-cancel, carries `expected_round`. The server compares it to the live row before
-any state change. Cancel also carries `reason`, one of `user_cancel`,
+cancel, carries `expected_round`. The initial reservation creates round 1 and
+therefore sends no expected round. The server compares `expected_round` to the
+live row before any state change. Cancel also carries `reason`, one of `user_cancel`,
 `sas_mismatch`, or `grant_unverified`; the last two move the row to `failed` and
-record the reason without charging an attempt. A delayed or replayed request from an earlier round fails
-`pairing_round_stale` with no state change, no attempt, and no share. Local
+record the reason without charging an attempt or an additional share. A
+reservation already made at approval stays spent and is not reclaimed. A delayed or replayed request from an earlier round fails
+`pairing_round_stale` with no state change, no attempt, and no share. The reject
+request also carries `reject_id`. The server stores each committed reset with
+`(pairing_id, from_round, to_round, reject_id)`. An exact reject retry with the
+same `reject_id` and the old `expected_round` returns the recorded reset with
+`200` before the stale-round fence; any other old-round mutation is
+`pairing_round_stale`. The server order is admission, exact reject read-back,
+stale-round fence, then the mutation. The non-rejecting participant reads the
+pairing status (`state`, `round`, `attempts`, and `last_reset` with from round,
+to round, and reject id) and only after observing the reset clears its pins,
+gate, and staged grant and starts the new round. Local
 consent is stored as `(pairing_id, round, sas_transcript_binding)` and a grant
 from another round cannot use it. Only a successful server round-reset response
 authorizes the browsers to clear their pins and start the new round; a local
@@ -826,9 +897,9 @@ unlock a later round's grant.
    never unwrapped.
 6. The trusted device verifies every retained epoch and uploads the grant
    manifest and MAC. After its local confirmation, the new device verifies the
-   grant MAC, reads the grant-bound base state and historical epoch pages,
-   unwraps the wraps, verifies the chain, roster, terminal rotation id, sealed
-   prefix, and sample changes, and then activates.
+   grant MAC, reads the frozen grant snapshot and the closed historical epoch
+   pages, unwraps the wraps, verifies the chain, roster, terminal transition,
+   sealed prefix, and sample changes, and then activates.
 
 The SAS key is static-static ECDH between the two device keys. The relay can
 reconstruct the canonical transcript _input_ bytes, the binding input bytes, and
@@ -894,10 +965,16 @@ The server validates the manifest structure with `e2ee.mjs`, the participant
 and device identities, the one-wrap-per-epoch rule and retained-epoch cap, and
 that the proposed membership set equals the stored base-epoch memberships plus
 exactly the new device's `enrolled` membership, with every existing membership
-byte unchanged. Every manifest confirmation uses `context: "enrollment"`. It
-cannot verify the MAC and does not try.
+byte unchanged. At approval it also compares the manifest's pinned base
+memberships and base confirmations byte for byte with the committed base rows,
+and rejects a cross-set cutoff or digest mismatch. Every manifest confirmation
+uses `context: "enrollment"` and the same sealed prefix as the base set. The
+Worker cannot verify the MAC and does not try.
 
-Approval, not activation, stores the manifest as an immutable grant snapshot.
+The recipient independently verifies every base membership and base
+confirmation MAC under the base epoch keys and checks that the base cutoff and
+digest equal the proposed set's values before it unwraps. Approval, not
+activation, stores the manifest as an immutable grant snapshot.
 The snapshot carries a server `grant_id`, the base values, the manifest bytes
 and MAC, the proposed roster, and the expiry. An exact approved-grant retry
 returns the stored snapshot without another nonce-share debit; a different
@@ -922,15 +999,22 @@ this order:
 2. that the header matches the pinned ceremony and the manifest's own base
    fields: document, pairing, new and trusted device ids and keys, SAS binding,
    `base_key_version`, `base_rotation_id`, and `base_roster_hash`;
-3. that the base roster hash recomputes from `base_memberships`, that the
+3. that the base roster hash recomputes from `base_memberships`, that every
+   base membership MAC verifies under the base epoch membership key, that the
    proposed set equals those byte-equal base memberships plus exactly the new
    device's `enrolled` membership, and that the base confirmations match the
-   base members under `base_roster_hash`;
-4. each wrap's AAD against its own identifier and key, the document, epoch,
+   base members under `base_roster_hash` with every base confirmation MAC
+   verified under the base epoch confirmation key;
+4. that every proposed confirmation's cutoff and digest equal the authenticated
+   base confirmation values;
+5. that the `base_transition` is the immutable transition entering
+   `base_key_version`, with `to_key_version = base_key_version`, the header
+   rotation id, both MACs, and the successor-key commitment verified;
+6. each wrap's AAD against its own identifier and key, the document, epoch,
    pairing, and binding;
-5. the historical memberships, confirmations, and transitions under the
+7. the historical memberships, confirmations, and transitions under the
    transferred epoch keys;
-6. the epoch chain, the terminal rotation identifier, the cutoff and prefix
+8. the epoch chain, the terminal rotation identifier, the cutoff and prefix
    digest, its own confirmation, and one retained change per epoch.
 
 The manifest pins the complete mutable base: the base key state fields, the base
@@ -941,9 +1025,9 @@ live active-epoch records cannot change what it verifies. Historical closed
 epochs are immutable and are served by grant-bound epoch pages; the view returns
 the caller's own wraps only and never another device's wraps. A pending device
 has no access before approval. If the live base differs at activation, the
-activation compare-and-set fails with `roster_mismatch` or
-`key_state_conflict` under the mapping in [Errors, caps, and limits](#errors-caps-and-limits),
-and the staged grant is discarded.
+activation compare-and-set fails with `key_state_conflict` under the mapping in
+[Errors, caps, and limits](#errors-caps-and-limits), and the staged grant is
+discarded.
 
 ### Secret discipline
 
@@ -1027,26 +1111,14 @@ occupy the unique `(document, epoch, device)` slot the fresh grant needs.
 
 ### Proof of key
 
-Before activation, and after its local SAS confirmation, the new device:
-
-1. verifies the grant MAC and that the header matches its pinned ceremony and
-   the base key state it reads from the grant-bound view;
-2. verifies each wrap's AAD against its own identifier and public key, the
-   document, the epoch, the pairing identifier, and the binding;
-3. verifies every membership MAC for the proposed roster with the base epoch's
-   membership key and recomputes the roster hash;
-4. verifies every confirmation MAC with the base epoch's confirmation key,
-   checks that the confirmation device set equals the proposed roster, and
-   checks each roster hash;
-5. verifies every historical epoch's memberships, confirmations, and transitions
-   from the grant-bound epoch pages under its transferred key, and checks the
-   chain is contiguous from 1 and the terminal rotation identifier;
-6. checks the cutoff and prefix digest in every confirmation against the key
-   state;
-7. verifies its own confirmation, which is the empty-log proof: it succeeds even
-   when no ciphertext exists;
-8. decrypts the lowest-sequence retained change of each transferred epoch that
-   has one and checks that the bytes hash to its `change_id`.
+The proof of key is the ordered verification in
+[Pre-activation acceptance](#pre-activation-acceptance-and-grant-bound-reads).
+It uses only the frozen grant snapshot and the immutable closed historical
+epoch pages; it never reads a live base row. In addition to that list, the new
+device verifies its own confirmation, which is the empty-log proof: it succeeds
+even when no ciphertext exists. It also decrypts the lowest-sequence retained
+change of each transferred epoch that has one and checks that the bytes hash to
+its `change_id`.
 
 Failure at any step fails `grant_unverified`, `membership_unverified`,
 `transition_unverified`, or `decrypt_failed`, and the device never activates. A
@@ -1541,7 +1613,7 @@ error echoes a key, nonce, AAD value, pairing code, token, or planner value.
 | `epoch_limit_exceeded`      | Worker      | 409  | The retained-epoch cap would be exceeded at rotation.                                                                                | Stop; Phase 7 compaction is required.                                                 | #210                   |
 | `write_paused`              | Worker      | 409  | A new append, approval, or activation while a revocation awaits cutover.                                                             | Wait for rotation; keep pending changes.                                              | #210                   |
 | `rotation_conflict`         | Worker      | 409  | Rotation CAS on version/rotation id is lost, or the same `rotation_id` carries different records.                                    | Re-read state; an exact committed retry is idempotent; otherwise re-prepare.          | #210                   |
-| `roster_mismatch`           | Worker      | 409  | Expected roster hash, survivor set, membership set, or wrap recipient set differs.                                                   | Re-fetch and re-prepare with the current roster.                                      | #209, #210             |
+| `roster_mismatch`           | Worker      | 409  | A rotation or revocation sees a different roster hash, survivor set, membership set, or wrap recipient set.                          | Re-fetch and re-prepare with the current roster.                                      | #209, #210             |
 | `membership_unverified`     | Client only | n/a  | A membership MAC, roster, device id, or membership chain fails, or the receiver is absent.                                           | Abort; keep cursor; never use the server roster.                                      | #209, #210             |
 | `transition_unverified`     | Client only | n/a  | A transition MAC, successor commitment, chain, or checkpoint fails.                                                                  | Abort; keep cursor; do not append.                                                    | #210                   |
 | `retained_epoch_missing`    | Client only | n/a  | The trusted device cannot recover an epoch key for the retained set.                                                                 | Enroll from a fully provisioned device or re-enroll.                                  | #209                   |
@@ -1554,6 +1626,7 @@ error echoes a key, nonce, AAD value, pairing code, token, or planner value.
 | `device_revoked`            | Worker      | 403  | A revoked device requests a device-identified action.                                                                                | Stop; register a new device if needed.                                                | #207, #210             |
 | `device_session_invalid`    | Worker      | 403  | The device credential is missing, mismatched, expired, bound elsewhere, or a plain re-registration targets an active or revoked row. | Renew, use the recovery proof, or register a new device.                              | #207, #212             |
 | `device_recovery_failed`    | Worker      | 401  | The active-device recovery challenge or ECDSA signature does not verify.                                                             | Restart recovery; if the recovery key is lost, re-enroll from another device.         | #207, #212             |
+| `credential_rotation_stale` | Worker      | 409  | A renew confirm or recovery confirm names a rotation or recovery id that is not the live pending candidate.                          | Restart the two-phase operation; never install an older candidate.                    | #207                   |
 | `pairing_round_stale`       | Worker      | 409  | A pairing mutation, approval, or retry carries an `expected_round` that is not current.                                              | Discard the delayed action; read the current round and re-pin.                        | #206, #209             |
 | `device_key_conflict`       | Worker      | 409  | The same device identifier arrives with a different public key.                                                                      | Generate a new device key and register a new pending device.                          | #207                   |
 | `device_limit_exceeded`     | Worker      | 409  | The account already has 10 non-revoked devices.                                                                                      | Revoke one first.                                                                     | #207                   |
@@ -1586,13 +1659,14 @@ Conflict recovery is per case, not one generic path:
 
 The mapping is one table on every route:
 
-| Predicate                                                                                                            | Code                            |
-| -------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| Lost CAS on `active_key_version` or `rotation_id`, or same `rotation_id` with different records                      | `rotation_conflict`             |
-| Expected roster hash, survivor set, membership set, or wrap recipient set differs, including a concurrent activation | `roster_mismatch`               |
-| Epoch-1 initialization lost, activation base stale, or a different manifest already approved for the pairing         | `key_state_conflict`            |
-| A revocation that embeds a prepared rotation                                                                         | The rotation/roster codes above |
-| Replayed older key state, roster, or terminal transition on the client                                               | `state_rollback`                |
+| Predicate                                                                                                                                                      | Code                            |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| Lost CAS on `active_key_version` or `rotation_id`, or same `rotation_id` with different records                                                                | `rotation_conflict`             |
+| A rotation or revocation sees a different roster hash, survivor set, membership set, or wrap recipient set, including a concurrent activation on that rotation | `roster_mismatch`               |
+| An activation base is stale                                                                                                                                    | `key_state_conflict`            |
+| Epoch-1 initialization lost, activation base stale, or a different manifest already approved for the pairing                                                   | `key_state_conflict`            |
+| A revocation that embeds a prepared rotation                                                                                                                   | The rotation/roster codes above |
+| Replayed older key state, roster, or terminal transition on the client                                                                                         | `state_rollback`                |
 
 Reused non-Phase-6 codes keep their existing meaning: `400 malformed_request`
 for malformed syntax or type, `401 unauthorized`, `403 origin_forbidden`,
@@ -1617,6 +1691,12 @@ deployment gate is also an indistinguishable `404 not_found`.
 | Pairing creation                | 5 per 10 minutes per device; 20 per hour per account |
 | Pairing approval                | 10 per hour per account                              |
 | Device registration             | 10 per hour per account                              |
+| Credential renew options        | 10 per hour per account                              |
+| Credential renew confirms       | 20 per hour per account                              |
+| Recovery options                | 5 per 10 minutes per device; 20 per hour per account |
+| Recovery verifies               | 10 per 10 minutes per device                         |
+| Recovery confirms               | 20 per hour per account                              |
+| Recovery-key replacement        | 5 per hour per account                               |
 | Key-state initialization        | 5 per hour per account                               |
 | Rotation                        | 5 per hour per document; 60 seconds minimum spacing  |
 | Plaintext per change            | `262128` bytes                                       |
@@ -1630,27 +1710,36 @@ ADR-0015's five-minute recent-auth window. Each row names the implementing
 issue. All routes are session-authenticated, same-origin, and closed unless the
 Phase 6 gate is on. `{id}` is the document. State-changing routes require CSRF.
 A device-identified route also requires the account-scoped `X-Tanikun-Device`
-credential and a matching, unexpired device owner. Every pairing mutation and
-retry carries `expected_round`.
+credential and a matching, unexpired device owner. The recovery options, verify,
+and confirm routes are the only device routes exempt from that header; they
+require the session, CSRF, exact Origin, recent auth, and a device owned by the
+session. Every pairing mutation and retry carries `expected_round`; the initial
+reservation creates round 1 and therefore sends no expected round.
 
-| Method | Path                                                          | Device state                                                         | Recent auth | Success                                                            | Owner |
-| ------ | ------------------------------------------------------------- | -------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------ | ----- |
-| GET    | `/api/v1/sync/documents/{id}/key-state`                       | active, revoked                                                      | no          | Key state, caller's wraps, memberships, confirmations, transitions | #208  |
-| POST   | `/api/v1/sync/documents/{id}/key-state`                       | pending; active read-back                                            | yes         | Epoch-1 CAS result, or the committed read-back                     | #208  |
-| GET    | `/api/v1/sync/documents/{id}/key-state/epochs`                | active, revoked; approved new device (closed historical epochs only) | no          | Paged closed-epoch records for catch-up                            | #210  |
-| POST   | `/api/v1/sync/documents/{id}/rotations`                       | active                                                               | yes         | Committed rotation and key state                                   | #210  |
-| POST   | `/api/v1/sync/documents/{id}/devices`                         | any session                                                          | no          | Pending device row and credential                                  | #207  |
-| GET    | `/api/v1/sync/documents/{id}/devices`                         | any session                                                          | no          | Device list                                                        | #207  |
-| POST   | `/api/v1/sync/documents/{id}/devices/{device}/revoke`         | active                                                               | yes         | Revocation and cutover or paused state                             | #210  |
-| POST   | `/api/v1/sync/documents/{id}/pairings`                        | pending                                                              | no          | Reserved pairing identifier and expiry                             | #209  |
-| GET    | `/api/v1/sync/documents/{id}/pairings/{pairing}`              | new pending or active trusted device                                 | no          | Public pairing state                                               | #209  |
-| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/commit`       | new pending or active trusted device                                 | no          | Committed pairing                                                  | #209  |
-| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/reveal`       | participant                                                          | no          | Revealed pairing                                                   | #209  |
-| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/reject`       | trusted active                                                       | no          | Failed comparison recorded; third report destroys the pairing      | #209  |
-| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/approve`      | trusted active                                                       | yes         | Staged grant snapshot and one share debit                          | #209  |
-| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/activate`     | new pending or active read-back                                      | no          | Activated device and key state                                     | #209  |
-| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/cancel`       | participant                                                          | no          | Canceled pairing                                                   | #209  |
-| GET    | `/api/v1/sync/documents/{id}/pairings/{pairing}/key-material` | approved new device                                                  | no          | Frozen grant snapshot                                              | #209  |
+| Method | Path                                                            | Device state                                                         | Recent auth | Success                                                            | Owner |
+| ------ | --------------------------------------------------------------- | -------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------ | ----- |
+| GET    | `/api/v1/sync/documents/{id}/key-state`                         | active, revoked                                                      | no          | Key state, caller's wraps, memberships, confirmations, transitions | #208  |
+| POST   | `/api/v1/sync/documents/{id}/key-state`                         | pending; active read-back                                            | yes         | Epoch-1 CAS result, or the committed read-back                     | #208  |
+| GET    | `/api/v1/sync/documents/{id}/key-state/epochs`                  | active, revoked; approved new device (closed historical epochs only) | no          | Paged closed-epoch records for catch-up                            | #210  |
+| POST   | `/api/v1/sync/documents/{id}/rotations`                         | active                                                               | yes         | Committed rotation and key state                                   | #210  |
+| POST   | `/api/v1/sync/documents/{id}/devices`                           | any session                                                          | no          | Pending device row and credential                                  | #207  |
+| GET    | `/api/v1/sync/documents/{id}/devices`                           | any session                                                          | no          | Device list, including `credential_expires_at`                     | #207  |
+| POST   | `/api/v1/sync/documents/{id}/devices/{device}/renew/options`    | active, revoked                                                      | no          | `{rotation_id, credential, expires_at}` candidate                  | #207  |
+| POST   | `/api/v1/sync/documents/{id}/devices/{device}/renew/confirm`    | active, revoked                                                      | no          | `200` installed credential; exact retry idempotent                 | #207  |
+| POST   | `/api/v1/sync/documents/{id}/devices/{device}/recovery/options` | active, revoked; no device credential                                | yes         | `{challenge_id, challenge, expires_at}`                            | #207  |
+| POST   | `/api/v1/sync/documents/{id}/devices/{device}/recovery/verify`  | active, revoked; no device credential                                | yes         | `{recovery_id, credential, expires_at}` pending candidate          | #207  |
+| POST   | `/api/v1/sync/documents/{id}/devices/{device}/recovery/confirm` | active, revoked; no device credential                                | yes         | `200` activated recovery; exact retry idempotent                   | #207  |
+| POST   | `/api/v1/sync/documents/{id}/devices/{device}/recovery-key`     | active, revoked                                                      | yes         | `200` replaced recovery public key; exact retry idempotent         | #207  |
+| POST   | `/api/v1/sync/documents/{id}/devices/{device}/revoke`           | active                                                               | yes         | Revocation and cutover or paused state                             | #210  |
+| POST   | `/api/v1/sync/documents/{id}/pairings`                          | pending                                                              | no          | Reserved pairing identifier and expiry                             | #209  |
+| GET    | `/api/v1/sync/documents/{id}/pairings/{pairing}`                | new pending or active trusted device                                 | no          | Public pairing state                                               | #209  |
+| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/commit`         | new pending or active trusted device                                 | no          | Committed pairing                                                  | #209  |
+| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/reveal`         | participant                                                          | no          | Revealed pairing                                                   | #209  |
+| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/reject`         | trusted active                                                       | no          | Failed comparison recorded; third report destroys the pairing      | #209  |
+| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/approve`        | trusted active                                                       | yes         | Staged grant snapshot and one share debit                          | #209  |
+| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/activate`       | new pending or active read-back                                      | no          | Activated device and key state                                     | #209  |
+| POST   | `/api/v1/sync/documents/{id}/pairings/{pairing}/cancel`         | participant                                                          | no          | Canceled pairing                                                   | #209  |
+| GET    | `/api/v1/sync/documents/{id}/pairings/{pairing}/key-material`   | approved new device                                                  | no          | Frozen grant snapshot                                              | #209  |
 
 The existing `GET` and `POST /api/v1/sync/document` bootstrap and the two
 changes routes keep ADR-0013 and ADR-0015 behavior. No new field is added to
@@ -1661,9 +1750,11 @@ epoch pages, its own wraps, and its authenticated records; every mutation is
 denied. A pending device may reserve a pairing and read its own pairing state;
 it may not read key state or key material before approval. An approved new
 device reads the base key state, the base active-epoch memberships and
-confirmations, and its wraps from the frozen grant snapshot, never from live
-rows. It may page only closed historical epochs below the base epoch, which are
-immutable. No route returns another device's wraps. A revoked or active device
+confirmations, the terminal transition entering the base, and its wraps from the
+frozen grant snapshot, never from live rows. It may page only closed historical
+epochs below the base epoch, which are immutable. Because the entering
+transition is in the snapshot, a page boundary can never hide it; no separate
+outbound-transition rule is needed. No route returns another device's wraps. A revoked or active device
 may renew or recover its own credential with the proof described above.
 
 ## Deployment gates
@@ -1733,8 +1824,8 @@ needs an amendment to this contract.
 
 1. Scope, assets, assumptions, and excluded systems.
    - Protected: planner content in transit and at rest on the server, document
-     keys, device private keys, membership integrity, epoch integrity, and the
-     plaintext prefix.
+     keys, device private keys, the device recovery private key, membership
+     integrity, epoch integrity, and the plaintext prefix.
    - Not protected: plaintext in the browser, a compromised device, delivered
      JavaScript, XSS, browser or OS compromise, and traffic analysis beyond the
      listed metadata.
@@ -1752,8 +1843,9 @@ needs an amendment to this contract.
      derived from the SAS ECDH secret, dual-MAC transitions with the
      successor-key commitment, MAC-verified memberships and confirmations,
      monotonic checkpoint with roster superset, device credential owner and
-     digest checks for device-identified routes, sealed-prefix digest, AEAD
-     tag, cursor high-water.
+     digest checks for device-identified routes, the ECDSA recovery-signature
+     check with a one-time bound challenge, sealed-prefix digest, AEAD tag,
+     cursor high-water.
    - Residual: denial, incompleteness, freshness, a consistent fork for a client
      without local evidence, the append-poisoning stop, and a restored IndexedDB
      snapshot that restores the nonce counter and its high-water together.
@@ -1769,7 +1861,9 @@ needs an amendment to this contract.
      production deployment, backup, recovery, and history re-encryption.
 6. Residual leakage table and each accepted risk with its owner issue.
 7. Verification mapping to the tests and proofs in #212 and #213, with the
-   limits of loopback and virtual-authenticator evidence.
+   limits of loopback and virtual-authenticator evidence. #207 owns the
+   non-extractable ECDSA recovery-key persistence, sign, and verify proof in the
+   packaged browser; #213 reuses it.
 
 ## Handoff reconciliation
 
@@ -1843,10 +1937,10 @@ an envelope version decision.
 | `counter_partial_loss`                             | A missing counter with a claim stops; a missing wrap alone re-fetches the own wrap.            |
 
 Some rows are local client tests rather than `sync-v1.json` request/response
-cases: the counter claim, restore, and partial-loss rows, the credential
-lifecycle rows, and the staging high-water row. They are listed here so that
-issues #207, #208, and #212 do not lose them; their exact harness is the
-owner's choice.
+cases: the counter claim, restore, and partial-loss rows and the staging
+high-water row. They are listed here so that issues #208 and #212 do not lose
+them; their exact harness is the owner's choice. Credential lifecycle cases are
+listed under #207 below.
 
 `packages/sync-contract/contract.mjs` edits owned by #208:
 
@@ -1857,54 +1951,77 @@ owner's choice.
   a second shared validator.
 - Keep the AAD array and the canonical envelope bytes unchanged.
 
+### Device-credential and recovery cases owned by #207
+
+| Fixture section or case              | Assertion                                                                                       |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `registration_idempotent_no_reissue` | Same device and key re-registration is idempotent and never re-issues through a session alone.  |
+| `session_only_reissue_refused`       | A same-account browser without the credential, bootstrap secret, or recovery key is refused.    |
+| `renew_two_phase_install`            | Renew options returns a candidate while the old credential works; confirm installs it.          |
+| `renew_options_lost`                 | A lost options response leaves the current credential valid and a retry issues a new candidate. |
+| `renew_confirm_lost`                 | A lost confirm response retries exactly inside the 10-minute grace.                             |
+| `renew_concurrent_fence`             | A second options call replaces the pending candidate; only the latest rotation id confirms.     |
+| `renew_after_expiry_refused`         | Renew after `credential_expires_at` is refused; recovery is the only path.                      |
+| `recovery_challenge_single_use`      | A recovery challenge is consumed by one verify; a replay or expired challenge returns 401.      |
+| `recovery_signature_verified`        | A real P-256 ECDSA-SHA-256 raw signature over the canonical preimage verifies.                  |
+| `recovery_cross_account_refused`     | A recovery attempt for another account's device is indistinguishable 404/401.                   |
+| `recovery_confirm_lost`              | A lost recovery confirm response retries exactly and activates once.                            |
+| `recovery_key_replacement`           | A current credential with recent auth replaces a lost recovery public key.                      |
+| `sole_device_expiry_recovery`        | A sole active device recovers after credential expiry with its recovery key.                    |
+| `account_switch_credential`          | Alice, then Bob, then Alice keeps Alice's account-scoped credential and authority.              |
+| `ecdsa_recovery_persistence`         | The non-extractable recovery key persists, signs, and verifies in the packaged browser.         |
+
+`docs/contracts/sync-v1.json` edits owned by #207: none. The device routes are
+JSON HTTP contracts, and the browser proof is a Chromium test. #213 reuses the
+packaged ECDSA persistence/sign/verify proof.
+
 ### `docs/contracts/sync-v1.json` cases owned by #209
 
-| Fixture section or case           | Assertion                                                                                        |
-| --------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `pairing_replayed`                | A second live pairing for the same `(document, new device)` returns `409 pairing_replayed`.      |
-| `pairing_expired`                 | A transition after the 10-minute expiry returns `409 pairing_expired`.                           |
-| `attempts_exceeded`               | Three human rejections across rounds destroy the pairing with `409 attempts_exceeded`.           |
-| `pairing_round_reset`             | A human rejection below three resets to a fresh round with new nonces and the same pairing id.   |
-| `pairing_round_stale_commit`      | A delayed prior-round commit returns `409 pairing_round_stale` with no state or share change.    |
-| `pairing_round_stale_reveal`      | A delayed prior-round reveal returns `409 pairing_round_stale` with no state or share change.    |
-| `pairing_round_stale_approval`    | A delayed prior-round approval returns `409 pairing_round_stale` and spends no share.            |
-| `pairing_crypto_failure_cancel`   | A client-detected MAC failure cancels to `failed` with no human attempt charged.                 |
-| `enrollment_after_rotation`       | An approved device proves a rotated history through the grant-bound permissions.                 |
-| `expired_grant_activation`        | An expired staged grant cannot activate and leaves no live wrap slot.                            |
-| `grant_base_snapshot_concurrent`  | A concurrent activation between reads does not change the pinned base records.                   |
-| `device_credential_recovery`      | A valid recovery signature reissues a credential for the same active row.                        |
-| `sole_device_expiry_recovery`     | A sole active device recovers after credential expiry with its recovery key.                     |
-| `account_switch_credential`       | Alice, then Bob, then Alice keeps Alice's account-scoped credential and authority.               |
-| `device_credential_renewal`       | A current credential renews before expiry and the old value stops working.                       |
-| `sas_mismatch`                    | A commitment or reveal MAC mismatch burns the pairing; it is not a human attempt.                |
-| `grant_unverified`                | A substituted grant manifest or MAC fails local verification and never activates.                |
-| `grant_before_local_confirmation` | A grant received before the new device's local comparison is staged only, never unwrapped.       |
-| `device_session_invalid`          | Plain re-registration of an active or revoked row, or a missing credential, returns `403`.       |
-| `stale_grant_activation`          | Activation against a changed base roster returns `409 key_state_conflict`; no live slot is left. |
-| `approval_retry_one_share`        | An exact approved-grant retry returns the snapshot and spends no second share.                   |
-| `activation_read_back`            | A lost activation response retried after activation returns `200` with the committed state.      |
-| `third_device_sequential`         | A third device grant preserves the second device's `enrolled` record byte for byte.              |
+| Fixture section or case           | Assertion                                                                                                  |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `pairing_replayed`                | A second live pairing for the same `(document, new device)` returns `409 pairing_replayed`.                |
+| `pairing_expired`                 | A transition after the 10-minute expiry returns `409 pairing_expired`.                                     |
+| `attempts_exceeded`               | Three human rejections across rounds destroy the pairing with `409 attempts_exceeded`.                     |
+| `pairing_round_reset`             | A human rejection below three resets to a fresh round with new nonces and the same pairing id.             |
+| `pairing_round_stale_commit`      | A delayed prior-round commit returns `409 pairing_round_stale` with no state or share change.              |
+| `pairing_round_stale_reveal`      | A delayed prior-round reveal returns `409 pairing_round_stale` with no state or share change.              |
+| `pairing_round_stale_approval`    | A delayed prior-round approval returns `409 pairing_round_stale` and spends no share.                      |
+| `pairing_crypto_failure_cancel`   | A client-detected MAC failure cancels to `failed` with no human attempt charged.                           |
+| `reject_retry_readback`           | An exact reject retry by `reject_id` and old round returns the committed reset, not `pairing_round_stale`. |
+| `peer_observes_reset`             | The non-rejecting browser sees `last_reset`, then clears pins and starts the new round.                    |
+| `initial_reservation_no_round`    | The initial reservation creates round 1 and sends no `expected_round`.                                     |
+| `enrollment_after_rotation`       | An approved device proves a rotated history through the grant-bound permissions.                           |
+| `expired_grant_activation`        | An expired staged grant cannot activate and leaves no live wrap slot.                                      |
+| `grant_base_snapshot_concurrent`  | A concurrent activation between reads does not change the pinned base records.                             |
+| `sas_mismatch`                    | A commitment or reveal MAC mismatch burns the pairing; it is not a human attempt.                          |
+| `grant_unverified`                | A substituted grant manifest or MAC fails local verification and never activates.                          |
+| `grant_before_local_confirmation` | A grant received before the new device's local comparison is staged only, never unwrapped.                 |
+| `device_session_invalid`          | Plain re-registration of an active or revoked row, or a missing credential, returns `403`.                 |
+| `stale_grant_activation`          | Activation against a changed base roster returns `409 key_state_conflict`; no live slot is left.           |
+| `approval_retry_one_share`        | An exact approved-grant retry returns the snapshot and spends no second share.                             |
+| `activation_read_back`            | A lost activation response retried after activation returns `200` with the committed state.                |
+| `third_device_sequential`         | A third device grant preserves the second device's `enrolled` record byte for byte.                        |
 
 `packages/sync-contract/contract.mjs` edits owned by #209: none. Pairing,
 approval, activation, and grant verification are server and client state.
 
 ### `docs/contracts/sync-v1.json` cases owned by #210
 
-| Fixture section or case        | Assertion                                                                                              |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------ |
-| `epoch_superseded`             | A new change under a closed epoch returns `409 epoch_superseded` and writes nothing.                   |
-| `epoch_unknown`                | An unknown or future `key_version` returns `409 epoch_unknown`.                                        |
-| `nonce_reuse`                  | A distinct change reusing `(document, epoch, nonce)` returns `409 nonce_reuse`.                        |
-| `idempotent_retry_every_epoch` | A byte-equal envelope is a no-write duplicate after rotation and after revocation.                     |
-| `mixed_epoch_batch`            | One invalid envelope rolls back the whole batch and consumes no sequence.                              |
-| `write_paused`                 | A new append while paused returns `409 write_paused`.                                                  |
-| `rotation_conflict`            | The losing rotation returns `409 rotation_conflict` plus the winner's state.                           |
-| `rotation_retry_same_id`       | A byte-equal retried `rotation_id` returns `200`; different records return `409 rotation_conflict`.    |
-| `roster_mismatch`              | A stale roster hash, survivor set, wrap set, or a concurrent activation returns `409 roster_mismatch`. |
-| `revoked_device_denial`        | Device-identified actions return `403 device_revoked`; retained reads still succeed.                   |
-| `key_state_replay`             | An older key state or same-epoch roster is rejected by the client checkpoint.                          |
-| `epoch_budget_exhausted`       | The 65th active share and the append cap return `409 epoch_budget_exhausted`.                          |
-| `closed_epoch_share_exempt`    | A closed-epoch wrap does not increment the active share count.                                         |
+| Fixture section or case        | Assertion                                                                                                                                           |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `epoch_superseded`             | A new change under a closed epoch returns `409 epoch_superseded` and writes nothing.                                                                |
+| `epoch_unknown`                | An unknown or future `key_version` returns `409 epoch_unknown`.                                                                                     |
+| `nonce_reuse`                  | A distinct change reusing `(document, epoch, nonce)` returns `409 nonce_reuse`.                                                                     |
+| `idempotent_retry_every_epoch` | A byte-equal envelope is a no-write duplicate after rotation and after revocation.                                                                  |
+| `mixed_epoch_batch`            | One invalid envelope rolls back the whole batch and consumes no sequence.                                                                           |
+| `write_paused`                 | A new append while paused returns `409 write_paused`.                                                                                               |
+| `rotation_conflict`            | The losing rotation returns `409 rotation_conflict` plus the winner's state.                                                                        |
+| `rotation_retry_same_id`       | A byte-equal retried `rotation_id` returns `200`; different records return `409 rotation_conflict`.                                                 |
+| `roster_mismatch`              | A rotation or revocation sees a stale roster hash, survivor set, or wrap set, including a concurrent activation, and returns `409 roster_mismatch`. |
+| `revoked_device_denial`        | Device-identified actions return `403 device_revoked`; retained reads still succeed.                                                                |
+| `key_state_replay`             | An older key state or same-epoch roster is rejected by the client checkpoint.                                                                       |
+| `epoch_budget_exhausted`       | The 65th active share and the append cap return `409 epoch_budget_exhausted`.                                                                       |
+| `closed_epoch_share_exempt`    | A closed-epoch wrap does not increment the active share count.                                                                                      |
 
 `packages/sync-contract/contract.mjs` edits owned by #210: none. Epoch policy,
 rotation, revocation, and the checkpoint are server and client state, not
@@ -1964,10 +2081,13 @@ just lint
 The focused canonical test checks every fixture vector, every negative case, the
 undefined and null matrix, the custom-array serializer, the SAS code hash and
 binding separation, both grant MACs including the sequential third-device grant
-with its preserved base membership, the 4096/4097 manifest boundary, every
-fixture MAC and successor commitment, the real P-256 fixture points, the HKDF
-`info` bytes, the device id derivation, the sealed-prefix digest, the crypto-free
-module source, and the shared UUID rule.
+with its preserved base membership, the decoded canonical grant positions and
+one fixed field order, cross-set sealed-prefix mismatches, the base-transition
+rule for a rotated base (including a constructed base-2 grant), the 4096/4097
+manifest boundary, the device-recovery preimage and raw 64-byte ECDSA signature,
+every fixture MAC and successor commitment, the real P-256 fixture points, the
+HKDF `info` bytes, the device id derivation, the sealed-prefix digest, the
+crypto-free module source, and the shared UUID rule.
 
 The same test is in the `web` and `api` Nix `checkPhase` lists, so
 `nix flake check` and the release build gate fixture drift. `just test` also

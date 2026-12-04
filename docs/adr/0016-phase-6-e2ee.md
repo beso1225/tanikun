@@ -65,16 +65,27 @@ device-blind and do not require it. A same-account profile without the
 credential, the pending bootstrap secret, or the recovery key cannot act as that
 device.
 
-A current credential renews within 30 days of expiry. A non-extractable P-256
-ECDSA recovery key, registered at first registration, signs a one-time
-account-, device-, and session-bound challenge and reissues a credential for the
+A current credential renews in the 30 days before `credential_expires_at` through
+a two-phase options and confirm exchange. Options returns a candidate while the
+current credential stays valid; confirm installs it and keeps the old value in a
+ten-minute grace, so a lost response is retried exactly or the old value still
+works. A second options call replaces the pending candidate and only the latest
+rotation id can confirm. A non-extractable P-256 ECDSA recovery key, registered
+at first registration, signs a one-time account-, device-, and session-bound
+challenge; a two-phase verify and confirm exchange reissues a credential for the
 same active or revoked row after expiry or credential loss, preserving its keys
-and membership. A session-only caller cannot renew or recover. The pending row
-keeps a separate browser-generated bootstrap recovery digest until activation;
-plain re-registration never re-issues through a session alone. Activation checks
-the digest and does not consume or rotate it. The Worker stores opaque bearer
-digests and verifies the recovery signature as authentication plumbing; it
-performs no document cryptography.
+and membership. A failed or replayed challenge returns the same recovery failure
+and a lost verify or confirm response restarts or retries safely. The
+recovery-key operation with a current credential and recent auth replaces a lost
+recovery public key before expiry. A session-only caller cannot renew or
+recover. The pending row keeps a separate browser-generated bootstrap recovery
+digest until registration completes or the row is permanently abandoned; plain
+re-registration never re-issues through a session alone. Activation checks the
+digest and does not consume or rotate it. The canonical recovery preimage is
+`["tanikun-e2ee-v1","device-recovery",account_handle,device_id,challenge]`,
+encoded by `e2ee.mjs`; the signature is raw 64-byte P-256 ECDSA-SHA-256
+`r||s`. The Worker stores opaque bearer digests and verifies the recovery
+signature as authentication plumbing; it performs no document cryptography.
 
 The append surface has one accepted availability consequence. A signed-in
 revoked or pending profile, or the relay, can submit a structurally valid
@@ -165,9 +176,13 @@ fault closes the pairing immediately. The code is displayed on both devices and
 confirmed only on the trusted device, and the new device also records a local
 comparison gate before it uses the grant.
 
-Every pairing mutation and retry carries `expected_round`. A delayed prior-round
-request fails `pairing_round_stale` without changing state, spending an attempt,
-or spending a share. Local consent and a staged grant are keyed by
+Every pairing mutation and retry carries `expected_round`; the initial
+reservation creates round 1. A delayed prior-round request fails
+`pairing_round_stale` without changing state, spending an attempt, or spending a
+share. A reject carries `reject_id`; an exact retry with the old round and the
+same `reject_id` returns the committed reset before the stale fence, and the
+non-rejecting participant observes the reset through the pairing status read
+before it clears pins. Local consent and a staged grant are keyed by
 `(pairing_id, round, sas_transcript_binding)`, and a round reset, cancel, or
 expiry clears the local gate, both local states, and the staged grant. A
 client-detected cryptographic failure cancels the pairing to `failed` with a
@@ -183,9 +198,14 @@ records together fails the MAC.
 
 The grant binds the round, base epoch, rotation identifier, base roster hash,
 the complete mutable base records (`base_memberships` and `base_confirmations`
-captured at approval), the proposed roster hash, both participants, the SAS
-binding, every wrap, the proposed membership set, and the proposed confirmation
-set. Existing base membership bytes, including an earlier enrollee's original
+captured at approval), the immutable transition entering the base epoch
+(`base_transition`, empty at epoch 1), the proposed roster hash, both
+participants, the SAS binding, every wrap, the proposed membership set, and the
+proposed confirmation set. Its canonical field order is header, wraps, proposed
+memberships, proposed confirmations, base memberships, base confirmations, base
+transition; the encoder, fixture, and contract use that one order. One sealed
+prefix spans both confirmation sets, and the proposed cutoff and digest must
+equal the authenticated base values. Existing base membership bytes, including an earlier enrollee's original
 pairing id, are carried unchanged; only the new member matches the current
 ceremony. The manifest is capped at 4096 epochs before it is walked. Approval
 stores it as an immutable snapshot and debits one active-epoch share; activation
