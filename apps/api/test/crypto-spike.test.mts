@@ -392,9 +392,9 @@ it("detects a same-DEK, same-epoch nonce collision against stored D1 rows", asyn
     plaintext: encoder.encode("second plaintext"),
   });
 
-  // The server keeps no nonce history, so both real ciphertexts are accepted.
-  // The client nonce counter and the cross-device per-epoch budget are the
-  // actual controls; this query is a detection mechanism only.
+  // The change log keeps no nonce history, so both real ciphertexts are
+  // accepted. Session-mode nonce reuse is fenced by the #205 ledger; dev-bearer
+  // remains outside that policy.
   expect(
     await repository.append("dev-alice", documentId, [first, second]),
   ).toMatchObject({ cursor: 2 });
@@ -408,8 +408,6 @@ it("detects a same-DEK, same-epoch nonce collision against stored D1 rows", asyn
     changeId,
     otherChangeId,
   ]);
-  // #204 should surface a stable `nonce_reuse` code if it ever adds this check.
-  // The spike adds no product query, index, or migration.
   expect(rows.results).toHaveLength(2);
 });
 

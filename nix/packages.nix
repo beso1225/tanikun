@@ -158,7 +158,7 @@ let
       cp apps/api/rate-limits/*.mjs "$out/apps/api/rate-limits/"
       cp apps/api/session/*.mjs "$out/apps/api/session/"
       cp apps/api/migrations/*.sql "$out/apps/api/migrations/"
-      cp packages/sync-contract/contract.mjs "$out/packages/sync-contract/"
+      cp packages/sync-contract/contract.mjs packages/sync-contract/e2ee.mjs "$out/packages/sync-contract/"
       cp _build/js/release/build/beso1225/tanikun-api/tanikun-api.js "$out/_build/js/release/build/beso1225/tanikun-api/"
       pnpm exec esbuild apps/api/webauthn/verify.mjs \
         --bundle \

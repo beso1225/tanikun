@@ -29,10 +29,29 @@ function requireOwner(ownerId) {
     throw new SyncError("unauthorized");
 }
 
+function sameBytes(left, right) {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+// Two append policies share one sequence, gap, duplicate, conflict, and batch
+// implementation. The default dev-bearer policy is the unchanged Phase 4/5
+// path. The session policy adds the Phase 6 key-state, pause, epoch, nonce, and
+// budget rules in the contract's exact precedence; it never runs in dev-bearer.
 export function createChangeRepository(
   db,
-  { newDocumentId = () => crypto.randomUUID(), now = Date.now } = {},
+  {
+    newDocumentId = () => crypto.randomUUID(),
+    now = Date.now,
+    mode = "dev_bearer",
+  } = {},
 ) {
+  if (mode !== "dev_bearer" && mode !== "session")
+    throw new TypeError("unsupported sync append mode");
+  const sessionPolicy = mode === "session";
   async function owned(ownerId, documentId) {
     requireOwner(ownerId);
     requireDocumentId(documentId);
@@ -113,9 +132,79 @@ export function createChangeRepository(
     async append(ownerId, documentId, changes) {
       await owned(ownerId, documentId);
       const validated = validateAppend(changes, documentId);
-      const scoped =
-        "document_id = ?1 AND EXISTS (SELECT 1 FROM documents WHERE id = ?1 AND owner_id = ?2)";
-      const statements = [
+      const ownerFence =
+        "EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?2)";
+      const scoped = `document_id = ?1 AND ${ownerFence}`;
+      const notDuplicate =
+        "NOT EXISTS (SELECT 1 FROM changes WHERE document_id = ?1 AND change_id = ?3)";
+
+      async function translateAppendError(error) {
+        if (error instanceof SyncError) return error;
+        const detail = `${error?.message ?? ""} ${error?.cause?.message ?? ""}`;
+        if (detail.includes("NOT NULL constraint failed: documents.last_seq")) {
+          const document = await owned(ownerId, documentId);
+          return new SyncError("log_gap", document.last_seq);
+        }
+        if (sessionPolicy) {
+          if (
+            detail.includes("NOT NULL constraint failed: documents.created_at")
+          )
+            return new SyncError("key_not_initialized");
+          if (
+            detail.includes(
+              "NOT NULL constraint failed: document_key_state.updated_at",
+            )
+          )
+            return new SyncError("plaintext_not_allowed");
+          if (
+            detail.includes(
+              "NOT NULL constraint failed: document_key_state.write_paused",
+            )
+          )
+            return new SyncError("write_paused");
+          if (
+            detail.includes(
+              "NOT NULL constraint failed: document_key_state.roster_hash",
+            )
+          )
+            return new SyncError("epoch_unknown");
+          if (
+            detail.includes(
+              "NOT NULL constraint failed: document_key_state.pending_cutover",
+            )
+          )
+            return new SyncError("epoch_superseded");
+          if (
+            detail.includes(
+              "NOT NULL constraint failed: document_key_state.rotation_id",
+            )
+          )
+            return new SyncError("nonce_reuse");
+          if (detail.includes("NOT NULL constraint failed: changes.payload"))
+            return new SyncError("nonce_reuse");
+          if (
+            detail.includes(
+              "CHECK constraint failed: epoch_change_count_budget",
+            )
+          )
+            return new SyncError("epoch_budget_exhausted");
+          if (
+            detail.includes(
+              "UNIQUE constraint failed: session_change_nonces.document_id, session_change_nonces.key_version, session_change_nonces.nonce",
+            )
+          )
+            return new SyncError("nonce_reuse");
+        }
+        if (detail.includes("NOT NULL constraint failed: changes.envelope")) {
+          return new SyncError("change_conflict");
+        }
+        if (detail.includes("CHECK constraint failed: sync_sequence_range")) {
+          return new SyncError("sequence_exhausted");
+        }
+        return new SyncError("temporarily_unavailable");
+      }
+
+      const admission = [
         db
           .prepare(
             "UPDATE documents SET last_seq = NULL WHERE id = ?1 AND owner_id = ?2 AND (" +
@@ -124,39 +213,223 @@ export function createChangeRepository(
           )
           .bind(documentId, ownerId),
       ];
-      for (const { wire, payload, nonce, canonical } of validated) {
-        statements.push(
+      if (sessionPolicy) {
+        // Session mode is read-only until key state exists. This guard precedes
+        // the duplicate, conflict, pause, epoch, and nonce checks, so a legacy
+        // none replay is key_not_initialized too.
+        admission.push(
           db
             .prepare(
-              `UPDATE changes SET envelope = NULL WHERE ${scoped} AND change_id = ?3 AND envelope != ?4`,
+              `UPDATE documents SET created_at = NULL WHERE id = ?1 AND owner_id = ?2 AND NOT EXISTS (SELECT 1 FROM document_key_state WHERE document_id = ?1)`,
             )
-            .bind(documentId, ownerId, wire.change_id, canonical),
-          db
-            .prepare(
-              "UPDATE documents SET last_seq = last_seq + 1 WHERE id = ?1 AND owner_id = ?2 AND NOT EXISTS (SELECT 1 FROM changes WHERE document_id = ?1 AND change_id = ?3)",
-            )
-            .bind(documentId, ownerId, wire.change_id),
-          db
-            .prepare(
-              "INSERT INTO changes (document_id, seq, change_id, payload, envelope_version, crypto_alg, key_version, nonce, envelope, created_at) SELECT ?1, last_seq, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9 FROM documents WHERE id = ?1 AND owner_id = ?2 AND NOT EXISTS (SELECT 1 FROM changes WHERE document_id = ?1 AND change_id = ?3)",
-            )
-            .bind(
-              documentId,
-              ownerId,
-              wire.change_id,
-              payload,
-              wire.crypto_algorithm,
-              wire.key_version,
-              nonce,
-              canonical,
-              now(),
-            ),
-          db
-            .prepare(
-              `SELECT change_id, seq AS server_sequence FROM changes WHERE ${scoped} AND change_id = ?3`,
-            )
-            .bind(documentId, ownerId, wire.change_id),
+            .bind(documentId, ownerId),
         );
+        // A single request may not carry two different envelopes for one change
+        // id. The conflict ranks after the gap and key-state admission checks and
+        // before every phase policy error, so evaluate those checks first.
+        const seen = new Map();
+        let internalConflict = false;
+        for (const item of validated) {
+          const prior = seen.get(item.wire.change_id);
+          if (prior && !sameBytes(prior, item.canonical))
+            internalConflict = true;
+          else if (!prior) seen.set(item.wire.change_id, item.canonical);
+        }
+        if (internalConflict) {
+          try {
+            await db.batch(admission);
+          } catch (error) {
+            throw await translateAppendError(error);
+          }
+          await owned(ownerId, documentId);
+          throw new SyncError("change_conflict");
+        }
+      }
+
+      const statements = [...admission];
+      const acceptedIndexes = [];
+      if (!sessionPolicy) {
+        for (const { wire, payload, nonce, canonical } of validated) {
+          statements.push(
+            db
+              .prepare(
+                `UPDATE changes SET envelope = NULL WHERE ${scoped} AND change_id = ?3 AND envelope != ?4`,
+              )
+              .bind(documentId, ownerId, wire.change_id, canonical),
+            db
+              .prepare(
+                "UPDATE documents SET last_seq = last_seq + 1 WHERE id = ?1 AND owner_id = ?2 AND NOT EXISTS (SELECT 1 FROM changes WHERE document_id = ?1 AND change_id = ?3)",
+              )
+              .bind(documentId, ownerId, wire.change_id),
+            db
+              .prepare(
+                "INSERT INTO changes (document_id, seq, change_id, payload, envelope_version, crypto_alg, key_version, nonce, envelope, created_at) SELECT ?1, last_seq, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9 FROM documents WHERE id = ?1 AND owner_id = ?2 AND NOT EXISTS (SELECT 1 FROM changes WHERE document_id = ?1 AND change_id = ?3)",
+              )
+              .bind(
+                documentId,
+                ownerId,
+                wire.change_id,
+                payload,
+                wire.crypto_algorithm,
+                wire.key_version,
+                nonce,
+                canonical,
+                now(),
+              ),
+          );
+          acceptedIndexes.push(statements.length);
+          statements.push(
+            db
+              .prepare(
+                `SELECT change_id, seq AS server_sequence FROM changes WHERE ${scoped} AND change_id = ?3`,
+              )
+              .bind(documentId, ownerId, wire.change_id),
+          );
+        }
+      } else {
+        // Ordered guards run across the whole batch before any write, so a
+        // later change_conflict outranks an earlier budget or policy error.
+        for (const { wire, canonical } of validated) {
+          statements.push(
+            db
+              .prepare(
+                `UPDATE changes SET envelope = NULL WHERE ${scoped} AND change_id = ?3 AND envelope != ?4`,
+              )
+              .bind(documentId, ownerId, wire.change_id, canonical),
+          );
+        }
+        for (const { wire } of validated) {
+          statements.push(
+            db
+              .prepare(
+                `UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND ${ownerFence} AND ?4 = 'none' AND ${notDuplicate}`,
+              )
+              .bind(documentId, ownerId, wire.change_id, wire.crypto_algorithm),
+          );
+        }
+        for (const { wire } of validated) {
+          statements.push(
+            db
+              .prepare(
+                `UPDATE document_key_state SET write_paused = NULL WHERE document_id = ?1 AND ${ownerFence} AND write_paused = 1 AND ${notDuplicate}`,
+              )
+              .bind(documentId, ownerId, wire.change_id),
+          );
+        }
+        for (const { wire } of validated) {
+          statements.push(
+            db
+              .prepare(
+                `UPDATE document_key_state SET roster_hash = NULL WHERE document_id = ?1 AND ${ownerFence} AND ${notDuplicate} AND (?4 > active_key_version OR NOT EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?4))`,
+              )
+              .bind(documentId, ownerId, wire.change_id, wire.key_version),
+          );
+        }
+        for (const { wire } of validated) {
+          statements.push(
+            db
+              .prepare(
+                `UPDATE document_key_state SET pending_cutover = NULL WHERE document_id = ?1 AND ${ownerFence} AND ${notDuplicate} AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?4 AND e.closed_at IS NOT NULL)`,
+              )
+              .bind(documentId, ownerId, wire.change_id, wire.key_version),
+          );
+        }
+        for (const { wire, nonce } of validated) {
+          statements.push(
+            db
+              .prepare(
+                `UPDATE changes SET payload = NULL WHERE document_id = ?1 AND ${ownerFence} AND ${notDuplicate} AND EXISTS (SELECT 1 FROM changes c WHERE c.document_id = ?1 AND c.crypto_alg = 'AES-256-GCM' AND c.key_version = ?4 AND c.nonce = ?5 AND c.change_id != ?3)`,
+              )
+              .bind(
+                documentId,
+                ownerId,
+                wire.change_id,
+                wire.key_version,
+                nonce,
+              ),
+          );
+        }
+        const batchAes = validated.filter(
+          ({ wire }) => wire.crypto_algorithm === "AES-256-GCM",
+        );
+        if (batchAes.length > 1) {
+          let placeholder = 3;
+          const rows = batchAes
+            .map(() => {
+              const row = `(?${placeholder}, ?${placeholder + 1}, ?${placeholder + 2})`;
+              placeholder += 3;
+              return row;
+            })
+            .join(", ");
+          statements.push(
+            db
+              .prepare(
+                `WITH batch(change_id, key_version, nonce) AS (VALUES ${rows}) UPDATE document_key_state SET rotation_id = NULL WHERE document_id = ?1 AND ${ownerFence} AND EXISTS (SELECT 1 FROM batch a JOIN batch b ON a.key_version = b.key_version AND a.nonce = b.nonce AND a.change_id < b.change_id WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.document_id = ?1 AND c.change_id = a.change_id) AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.document_id = ?1 AND c.change_id = b.change_id))`,
+              )
+              .bind(
+                documentId,
+                ownerId,
+                ...batchAes.flatMap(({ wire, nonce }) => [
+                  wire.change_id,
+                  wire.key_version,
+                  nonce,
+                ]),
+              ),
+          );
+        }
+        for (const { wire, payload, nonce, canonical } of validated) {
+          const createdAt = now();
+          statements.push(
+            db
+              .prepare(
+                `UPDATE document_epochs SET change_count = change_count + 1 WHERE document_id = ?1 AND key_version = ?4 AND closed_at IS NULL AND ${ownerFence} AND ${notDuplicate}`,
+              )
+              .bind(documentId, ownerId, wire.change_id, wire.key_version),
+            db
+              .prepare(
+                "UPDATE documents SET last_seq = last_seq + 1 WHERE id = ?1 AND owner_id = ?2 AND NOT EXISTS (SELECT 1 FROM changes WHERE document_id = ?1 AND change_id = ?3)",
+              )
+              .bind(documentId, ownerId, wire.change_id),
+            db
+              .prepare(
+                "INSERT INTO changes (document_id, seq, change_id, payload, envelope_version, crypto_alg, key_version, nonce, envelope, created_at) SELECT ?1, last_seq, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9 FROM documents WHERE id = ?1 AND owner_id = ?2 AND NOT EXISTS (SELECT 1 FROM changes WHERE document_id = ?1 AND change_id = ?3)",
+              )
+              .bind(
+                documentId,
+                ownerId,
+                wire.change_id,
+                payload,
+                wire.crypto_algorithm,
+                wire.key_version,
+                nonce,
+                canonical,
+                createdAt,
+              ),
+            db
+              .prepare(
+                "INSERT INTO session_change_nonces (document_id, key_version, nonce, change_id, created_at) SELECT ?1, ?4, ?5, ?3, ?9 WHERE ?6 = 'AES-256-GCM' AND changes() = 1 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?2) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?4 AND e.closed_at IS NULL)",
+              )
+              .bind(
+                documentId,
+                ownerId,
+                wire.change_id,
+                wire.key_version,
+                nonce,
+                wire.crypto_algorithm,
+                null,
+                null,
+                createdAt,
+              ),
+          );
+          acceptedIndexes.push(statements.length);
+          statements.push(
+            db
+              .prepare(
+                `SELECT change_id, seq AS server_sequence FROM changes WHERE ${scoped} AND change_id = ?3`,
+              )
+              .bind(documentId, ownerId, wire.change_id),
+          );
+        }
       }
       statements.push(
         db
@@ -171,18 +444,11 @@ export function createChangeRepository(
         if (!last) throw new SyncError("not_found");
         return {
           document_id: documentId,
-          accepted: validated.map(
-            (_, index) => results[4 + index * 4].results[0],
-          ),
+          accepted: acceptedIndexes.map((index) => results[index].results[0]),
           cursor: last.last_seq,
         };
       } catch (error) {
-        const detail = `${error?.message ?? ""} ${error?.cause?.message ?? ""}`;
-        if (detail.includes("NOT NULL constraint failed: documents.last_seq")) {
-          const document = await owned(ownerId, documentId);
-          throw new SyncError("log_gap", document.last_seq);
-        }
-        throw databaseError(error);
+        throw await translateAppendError(error);
       }
     },
 
@@ -299,4 +565,10 @@ export function createChangeRepository(
       }
     },
   };
+}
+
+// Session-mode append repository. The HTTP layer selects this policy only after
+// its Phase 6 gate is implemented; dev-bearer keeps createChangeRepository.
+export function createSessionChangeRepository(db, options = {}) {
+  return createChangeRepository(db, { ...options, mode: "session" });
 }
