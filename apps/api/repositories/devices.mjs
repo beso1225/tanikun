@@ -13,6 +13,14 @@ import {
 const deviceColumns =
   "device_id, owner_id, key_algorithm, public_key_crv, public_key_x, public_key_y, recovery_public_key_crv, recovery_public_key_x, recovery_public_key_y, state, credential_digest, credential_expires_at, grace_credential_digest, grace_expires_at, registration_recovery_digest, credential_revision, recovery_key_revision, created_at, activated_at, revoked_at, revoked_at_key_version";
 
+function sameBytes(left, right) {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
 function samePublicKey(row, publicKey) {
   return (
     row.public_key_crv === publicKey.crv &&
@@ -235,15 +243,42 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       const createdAt = requireTimestamp(now());
       const expiresAt = requireTimestamp(readBackExpiresAt);
       if (expiresAt <= createdAt) throw new SyncError("malformed_request");
-      await requireDevice(ownerId, deviceId);
+      const device = await requireDevice(ownerId, deviceId);
+      if (
+        !sameBytes(device.credential_digest, digest) ||
+        device.credential_revision !== credentialRevision ||
+        device.recovery_key_revision !== recoveryKeyRevision
+      )
+        throw new SyncError("credential_rotation_stale");
       const columns =
         "device_id, purpose, operation_id, credential_digest, credential_revision, recovery_key_revision, created_at, expires_at";
+      const selectCommitted = () =>
+        db
+          .prepare(
+            `SELECT o.* FROM device_credential_operations o JOIN devices v ON v.device_id = o.device_id WHERE o.device_id = ?1 AND v.owner_id = ?2 AND o.purpose = ?3 AND o.operation_id = ?4 AND v.credential_digest = ?5 AND v.credential_revision = ?6 AND v.recovery_key_revision = ?7 AND o.credential_digest = ?5 AND o.credential_revision = ?6 AND o.recovery_key_revision = ?7 AND o.expires_at > ?8`,
+          )
+          .bind(
+            deviceId,
+            ownerId,
+            purpose,
+            operationId,
+            digest,
+            credentialRevision,
+            recoveryKeyRevision,
+            createdAt,
+          )
+          .first();
+      const matches = (row) =>
+        row !== undefined &&
+        row !== null &&
+        row.expires_at === expiresAt &&
+        sameBytes(row.credential_digest, digest);
       let results;
       try {
         results = await db.batch([
           db
             .prepare(
-              "INSERT INTO device_credential_operations (device_id, purpose, operation_id, credential_digest, credential_revision, recovery_key_revision, created_at, expires_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?1 AND v.owner_id = ?9)",
+              "INSERT INTO device_credential_operations (device_id, purpose, operation_id, credential_digest, credential_revision, recovery_key_revision, created_at, expires_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM devices v WHERE v.device_id = ?1 AND v.owner_id = ?9 AND v.credential_digest = ?4 AND v.credential_revision = ?5 AND v.recovery_key_revision = ?6",
             )
             .bind(
               deviceId,
@@ -270,36 +305,23 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
           )
         )
           throw storageError(error);
-        const existing = await db
-          .prepare(
-            `SELECT ${columns} FROM device_credential_operations WHERE device_id = ?1 AND purpose = ?2 AND operation_id = ?3`,
-          )
-          .bind(deviceId, purpose, operationId)
-          .first();
-        if (!existing) throw storageError(error);
-        const same =
-          existing.credential_digest.length === digest.length &&
-          existing.credential_digest.every(
-            (byte, index) => byte === digest[index],
-          ) &&
-          existing.credential_revision === credentialRevision &&
-          existing.recovery_key_revision === recoveryKeyRevision;
-        if (!same) throw new SyncError("credential_rotation_stale");
-        return credentialOperationRecord(existing);
+        const existing = await selectCommitted();
+        if (matches(existing)) return credentialOperationRecord(existing);
+        throw new SyncError("credential_rotation_stale");
       }
       if (results[0].meta.changes === 1)
         return credentialOperationRecord(results[1].results[0]);
-      const existing = results[1].results[0];
-      if (!existing) throw new SyncError("not_found");
-      const same =
-        existing.credential_digest.length === digest.length &&
-        existing.credential_digest.every(
-          (byte, index) => byte === digest[index],
-        ) &&
-        existing.credential_revision === credentialRevision &&
-        existing.recovery_key_revision === recoveryKeyRevision;
-      if (!same) throw new SyncError("credential_rotation_stale");
-      return credentialOperationRecord(existing);
+      const currentDevice = await findRow(ownerId, deviceId);
+      if (!currentDevice) throw new SyncError("not_found");
+      if (
+        !sameBytes(currentDevice.credential_digest, digest) ||
+        currentDevice.credential_revision !== credentialRevision ||
+        currentDevice.recovery_key_revision !== recoveryKeyRevision
+      )
+        throw new SyncError("credential_rotation_stale");
+      const existing = await selectCommitted();
+      if (matches(existing)) return credentialOperationRecord(existing);
+      throw new SyncError("temporarily_unavailable");
     },
 
     async findCommittedCredentialOperation({
@@ -312,11 +334,12 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       requireOperationId(operationId);
       if (purpose !== "renewal" && purpose !== "recovery")
         throw new SyncError("malformed_request");
+      const current = requireTimestamp(now());
       const row = await db
         .prepare(
-          "SELECT o.device_id, o.purpose, o.operation_id, o.credential_digest, o.credential_revision, o.recovery_key_revision, o.created_at, o.expires_at FROM device_credential_operations o JOIN devices v ON v.device_id = o.device_id WHERE o.device_id = ?1 AND v.owner_id = ?2 AND o.purpose = ?3 AND o.operation_id = ?4",
+          "SELECT o.device_id, o.purpose, o.operation_id, o.credential_digest, o.credential_revision, o.recovery_key_revision, o.created_at, o.expires_at FROM device_credential_operations o JOIN devices v ON v.device_id = o.device_id WHERE o.device_id = ?1 AND v.owner_id = ?2 AND o.purpose = ?3 AND o.operation_id = ?4 AND v.credential_digest = o.credential_digest AND v.credential_revision = o.credential_revision AND v.recovery_key_revision = o.recovery_key_revision AND o.expires_at > ?5",
         )
-        .bind(deviceId, ownerId, purpose, operationId)
+        .bind(deviceId, ownerId, purpose, operationId, current)
         .first();
       if (!row) return null;
       return {

@@ -152,65 +152,11 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
     return device;
   }
 
-  async function epochOneIdentity(ownerId, documentId, deviceId) {
-    const wrap = await db
-      .prepare(
-        `SELECT w.* FROM device_key_envelopes w JOIN documents d ON d.id = w.document_id WHERE w.document_id = ?1 AND w.key_version = 1 AND w.device_id = ?2 AND d.owner_id = ?3`,
-      )
-      .bind(documentId, deviceId, ownerId)
-      .first();
-    const membership = await db
-      .prepare(
-        `SELECT m.* FROM device_memberships m JOIN documents d ON d.id = m.document_id WHERE m.document_id = ?1 AND m.key_version = 1 AND m.device_id = ?2 AND d.owner_id = ?3`,
-      )
-      .bind(documentId, deviceId, ownerId)
-      .first();
-    const confirmation = await db
-      .prepare(
-        `SELECT c.* FROM key_confirmations c JOIN documents d ON d.id = c.document_id WHERE c.document_id = ?1 AND c.key_version = 1 AND c.device_id = ?2 AND d.owner_id = ?3`,
-      )
-      .bind(documentId, deviceId, ownerId)
-      .first();
-    return { wrap, membership, confirmation };
-  }
-
-  // Shared owner-scoped exact read-back. The operation identity is the stored
-  // epoch-1 self wrap plus membership. The confirmation is deliberately not part
-  // of the identity because a later enrollment may reissue it; it is returned as
-  // the current committed row.
-  async function readEpochOneState(
-    ownerId,
-    documentId,
-    deviceId,
-    wrap,
-    membership,
-  ) {
-    const state = await readKeyStateRow(documentId, ownerId);
-    if (!state) return null;
-    const stored = await epochOneIdentity(ownerId, documentId, deviceId);
-    const keyState = keyStateWire(state);
-    if (
-      stored.wrap &&
-      stored.membership &&
-      keyEnvelopeIdentity(keyEnvelopeWire(stored.wrap)) ===
-        keyEnvelopeIdentity(wrap) &&
-      membershipIdentity(membershipWire(stored.membership)) ===
-        membershipIdentity(membership)
-    ) {
-      return {
-        status: "read_back",
-        keyState,
-        epoch: await readEpochRecord(db, documentId, 1, ownerId),
-        wrap: keyEnvelopeWire(stored.wrap),
-        membership: membershipWire(stored.membership),
-        confirmation: stored.confirmation
-          ? confirmationWire(stored.confirmation)
-          : null,
-      };
-    }
-    return { keyState };
-  }
-
+  // Shared owner- and device-scoped exact read-back. One D1 batch returns the
+  // state, epoch, wrap, membership, and confirmation from the same snapshot.
+  // The operation identity is the stored epoch-1 self wrap plus membership. The
+  // confirmation is deliberately not part of the identity because a later
+  // enrollment may reissue it; the snapshot returns the current committed row.
   async function hasAesChange(ownerId, documentId) {
     const row = await db
       .prepare(
@@ -219,6 +165,75 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
       .bind(documentId, ownerId)
       .first();
     return row !== null && row !== undefined;
+  }
+
+  // Shared owner- and device-scoped exact read-back. One D1 batch returns the
+  // state, epoch, wrap, membership, and confirmation from the same snapshot.
+  // The operation identity is the stored epoch-1 self wrap plus membership. The
+  // confirmation is deliberately not part of the identity because a later
+  // enrollment may reissue it; the snapshot returns the current committed row.
+  async function readEpochOneState(
+    ownerId,
+    documentId,
+    deviceId,
+    wrap,
+    membership,
+  ) {
+    const results = await db.batch([
+      db
+        .prepare(
+          `SELECT k.* FROM document_key_state k JOIN documents d ON d.id = k.document_id WHERE k.document_id = ?1 AND d.owner_id = ?2`,
+        )
+        .bind(documentId, ownerId),
+      db
+        .prepare(
+          `SELECT e.* FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = 1 AND d.owner_id = ?2`,
+        )
+        .bind(documentId, ownerId),
+      db
+        .prepare(
+          `SELECT w.* FROM device_key_envelopes w JOIN documents d ON d.id = w.document_id WHERE w.document_id = ?1 AND w.key_version = 1 AND w.device_id = ?2 AND d.owner_id = ?3`,
+        )
+        .bind(documentId, deviceId, ownerId),
+      db
+        .prepare(
+          `SELECT m.* FROM device_memberships m JOIN documents d ON d.id = m.document_id WHERE m.document_id = ?1 AND m.key_version = 1 AND m.device_id = ?2 AND d.owner_id = ?3`,
+        )
+        .bind(documentId, deviceId, ownerId),
+      db
+        .prepare(
+          `SELECT c.* FROM key_confirmations c JOIN documents d ON d.id = c.document_id WHERE c.document_id = ?1 AND c.key_version = 1 AND c.device_id = ?2 AND d.owner_id = ?3`,
+        )
+        .bind(documentId, deviceId, ownerId),
+    ]);
+    const state = results[0].results[0];
+    if (!state) return null;
+    const epoch = results[1].results[0];
+    const wrapRow = results[2].results[0];
+    const membershipRow = results[3].results[0];
+    const confirmationRow = results[4].results[0];
+    const keyState = keyStateWire(state);
+    if (
+      wrapRow &&
+      membershipRow &&
+      epoch &&
+      keyEnvelopeIdentity(keyEnvelopeWire(wrapRow)) ===
+        keyEnvelopeIdentity(wrap) &&
+      membershipIdentity(membershipWire(membershipRow)) ===
+        membershipIdentity(membership)
+    ) {
+      return {
+        status: "read_back",
+        keyState,
+        epoch: epochRecord(epoch),
+        wrap: keyEnvelopeWire(wrapRow),
+        membership: membershipWire(membershipRow),
+        confirmation: confirmationRow
+          ? confirmationWire(confirmationRow)
+          : null,
+      };
+    }
+    return { keyState };
   }
 
   async function resolveInitializationFailure({
@@ -320,6 +335,10 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
         confirmation,
       });
 
+      // An exact read-back is a read, not a mutation. An owned device may
+      // resolve its committed epoch-1 operation even after it became active or
+      // revoked, because this branch writes nothing and returns the committed
+      // rows. Every non-matching state still applies the device gate below.
       const readBack = await readEpochOneState(
         ownerId,
         documentId,
@@ -499,6 +518,21 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
               `SELECT e.* FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = 1 AND d.owner_id = ?2`,
             )
             .bind(documentId, ownerId),
+          db
+            .prepare(
+              `SELECT w.* FROM device_key_envelopes w JOIN documents d ON d.id = w.document_id WHERE w.document_id = ?1 AND w.key_version = 1 AND w.device_id = ?2 AND d.owner_id = ?3`,
+            )
+            .bind(documentId, deviceId, ownerId),
+          db
+            .prepare(
+              `SELECT m.* FROM device_memberships m JOIN documents d ON d.id = m.document_id WHERE m.document_id = ?1 AND m.key_version = 1 AND m.device_id = ?2 AND d.owner_id = ?3`,
+            )
+            .bind(documentId, deviceId, ownerId),
+          db
+            .prepare(
+              `SELECT c.* FROM key_confirmations c JOIN documents d ON d.id = c.document_id WHERE c.document_id = ?1 AND c.key_version = 1 AND c.device_id = ?2 AND d.owner_id = ?3`,
+            )
+            .bind(documentId, deviceId, ownerId),
         ]);
       } catch (error) {
         return resolveInitializationFailure({
@@ -513,19 +547,21 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
       }
       const state = results[9].results[0];
       const epoch = results[10].results[0];
-      if (!state || !epoch) {
+      const wrapRow = results[11].results[0];
+      const membershipRow = results[12].results[0];
+      const confirmationRow = results[13].results[0];
+      if (!state || !epoch || !wrapRow || !membershipRow) {
         await ownedDocument(ownerId, documentId);
         throw new SyncError("temporarily_unavailable");
       }
-      const committed = await epochOneIdentity(ownerId, documentId, deviceId);
       return {
         status: "initialized",
         keyState: keyStateWire(state),
         epoch: epochRecord(epoch),
-        wrap: keyEnvelopeWire(committed.wrap),
-        membership: membershipWire(committed.membership),
-        confirmation: committed.confirmation
-          ? confirmationWire(committed.confirmation)
+        wrap: keyEnvelopeWire(wrapRow),
+        membership: membershipWire(membershipRow),
+        confirmation: confirmationRow
+          ? confirmationWire(confirmationRow)
           : null,
       };
     },
@@ -568,7 +604,10 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
       if (shareCount > 64) throw new SyncError("malformed_request");
       const current = requireTimestamp(now());
       const currentState = await readKeyStateRow(documentId, ownerId);
-      if (!currentState) throw new SyncError("key_not_initialized");
+      if (!currentState) {
+        await ownedDocument(ownerId, documentId);
+        throw new SyncError("key_not_initialized");
+      }
 
       let results;
       try {

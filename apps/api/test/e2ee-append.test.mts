@@ -247,6 +247,104 @@ it("ranks a batch-wide conflict ahead of an earlier budget or policy error", asy
   expect(await epochCounter(1)).toBe(1073741824);
 });
 
+it("returns no-write duplicates for committed dev-bearer AES rows without a ledger", async () => {
+  await seededSession();
+  const envelope = aesEnvelope({
+    changeId: "a1".padEnd(64, "0"),
+    nonceFill: 40,
+  });
+  expect(
+    await devRepository().append(ownerId, documentId, [envelope]),
+  ).toMatchObject({ cursor: 4 });
+  expect(await countRows("session_change_nonces")).toBe(0);
+
+  // Active epoch, no ledger entry: the duplicate writes nothing and succeeds.
+  expect(
+    await sessionRepository().append(ownerId, documentId, [envelope]),
+  ).toMatchObject({ cursor: 4 });
+  expect(await countRows("session_change_nonces")).toBe(0);
+
+  // Closed epoch, still no ledger entry: the duplicate remains a no-write 200.
+  await keyStateRepository().advanceEpoch(ownerId, documentId, {
+    expectedActiveKeyVersion: 1,
+    expectedRotationId: "",
+    expectedRosterHash: b64url(bytes(0x11, 32)),
+    keyVersion: 2,
+    rotationId: fixture.identifiers.rotation_id,
+    rosterHash: b64url(bytes(0x33, 32)),
+  });
+  expect(
+    await sessionRepository().append(ownerId, documentId, [envelope]),
+  ).toMatchObject({ cursor: 4 });
+  const unknownEpoch = aesEnvelope({
+    changeId: "a2".padEnd(64, "0"),
+    nonceFill: 43,
+    keyVersion: 7,
+  });
+  expect(
+    await devRepository().append(ownerId, documentId, [unknownEpoch]),
+  ).toMatchObject({ cursor: 5 });
+  expect(
+    await sessionRepository().append(ownerId, documentId, [unknownEpoch]),
+  ).toMatchObject({ cursor: 5 });
+  expect(await countRows("session_change_nonces")).toBe(0);
+  expect(await epochCounter(1)).toBe(0);
+  expect(await epochCounter(2)).toBe(0);
+});
+
+it("ranks an intra-batch nonce collision ahead of the budget", async () => {
+  await seededSession();
+  const repository = sessionRepository();
+  await env.DB.prepare(
+    "UPDATE document_epochs SET change_count = 1073741824 WHERE document_id = ?1 AND key_version = 1",
+  )
+    .bind(documentId)
+    .run();
+  const first = aesEnvelope({ changeId: "b1".padEnd(64, "0"), nonceFill: 41 });
+  const second = aesEnvelope({
+    changeId: "b2".padEnd(64, "0"),
+    nonceFill: 41,
+  });
+  for (const batch of [
+    [first, second],
+    [second, first],
+  ]) {
+    await expect(
+      repository.append(ownerId, documentId, batch),
+    ).rejects.toMatchObject({ code: "nonce_reuse" });
+    expect(await documentCursor()).toBe(3);
+    expect(await changeCount()).toBe(3);
+    expect(await countRows("session_change_nonces")).toBe(0);
+    expect(await epochCounter(1)).toBe(1073741824);
+  }
+});
+
+it("returns not_found when an internal conflict and an ownership race coincide", async () => {
+  await seededSession();
+  await seedAccount(foreignOwnerId);
+  const database = {
+    prepare: (sql) => env.DB.prepare(sql),
+    batch: async (statements) => {
+      await env.DB.prepare("UPDATE documents SET owner_id = ?2 WHERE id = ?1")
+        .bind(documentId, foreignOwnerId)
+        .run();
+      return env.DB.batch(statements);
+    },
+  };
+  const repository = createSessionChangeRepository(database, {
+    now: () => 1_767_225_600_100,
+  });
+  const change = aesEnvelope({ changeId: "b3".padEnd(64, "0"), nonceFill: 42 });
+  await expect(
+    repository.append(ownerId, documentId, [
+      change,
+      { ...change, payload: btoa("different ciphertext") },
+    ]),
+  ).rejects.toMatchObject({ code: "not_found" });
+  expect(await changeCount()).toBe(3);
+  expect(await countRows("session_change_nonces")).toBe(0);
+});
+
 it("rejects one request that carries two envelopes for one change id", async () => {
   await seededSession();
   const repository = sessionRepository();

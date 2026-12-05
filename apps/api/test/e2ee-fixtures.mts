@@ -500,6 +500,7 @@ export function pairingRow(overrides = {}) {
     updated_at: NOW,
     expires_at: NOW + 600_000,
     cancel_reason: null,
+    terminal_reject_id: null,
     ...overrides,
   };
 }
@@ -534,15 +535,6 @@ export function candidateRow(overrides = {}) {
     recovery_key_revision: 0,
     created_at: NOW,
     expires_at: NOW + 600_000,
-    ...overrides,
-  };
-}
-
-export function terminalRejectRow(overrides = {}) {
-  return {
-    pairing_id: pairingId,
-    reject_id: b64url(bytes(0x57, 16)),
-    created_at: NOW,
     ...overrides,
   };
 }

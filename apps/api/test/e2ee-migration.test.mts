@@ -31,7 +31,6 @@ import {
   seedDocument,
   sessionNonceRow,
   snapshotRow,
-  terminalRejectRow,
   transitionRow,
 } from "./e2ee-fixtures.mts";
 
@@ -183,7 +182,6 @@ it("migrates a populated Phase 5 database forward without rewriting rows", async
     { name: "key_confirmations" },
     { name: "pairing_grant_snapshots" },
     { name: "pairing_round_resets" },
-    { name: "pairing_terminal_rejects" },
     { name: "pairings" },
     { name: "session_change_nonces" },
     { name: "sessions" },
@@ -390,7 +388,6 @@ it("creates the accepted Phase 6 column sets", async () => {
     "pairings",
     "pairing_round_resets",
     "pairing_grant_snapshots",
-    "pairing_terminal_rejects",
     "device_credential_candidates",
     "device_credential_operations",
     "device_recovery_challenges",
@@ -405,6 +402,7 @@ it("creates the accepted Phase 6 column sets", async () => {
     )
   ).map((row) => row.name);
   for (const index of [
+    "changes_aes_nonce_lookup",
     "document_epochs_one_open",
     "pairings_one_live",
     "pairings_scope",
@@ -1027,6 +1025,7 @@ it("enforces pairing, terminal, snapshot, candidate, challenge, and credential-l
         state: "failed_attempts",
         round: 3,
         attempts: 2,
+        terminal_reject_id: b64url(bytes(0x85, 16)),
       }),
     ),
   ).rejects.toThrow(/pairing_terminal_attempts/u);
@@ -1050,6 +1049,7 @@ it("enforces pairing, terminal, snapshot, candidate, challenge, and credential-l
       state: "failed_attempts",
       round: 3,
       attempts: 3,
+      terminal_reject_id: b64url(bytes(0x86, 16)),
     }),
   );
   await expect(
@@ -1138,28 +1138,42 @@ it("enforces pairing, terminal, snapshot, candidate, challenge, and credential-l
     ),
   ).rejects.toThrow(/pairing_reset_from_round_range/u);
 
-  await insertRow("pairing_terminal_rejects", terminalRejectRow());
-  await expect(
-    insertRow("pairing_terminal_rejects", terminalRejectRow()),
-  ).rejects.toThrow(/UNIQUE constraint failed: pairing_terminal_rejects/u);
   await expect(
     insertRow(
-      "pairing_terminal_rejects",
-      terminalRejectRow({
-        pairing_id: b64url(bytes(0x6c, 16)),
-        reject_id: b64url(bytes(0x79, 16)),
+      "pairings",
+      pairingRow({
+        pairing_id: b64url(bytes(0x87, 16)),
+        new_device_id: deviceC.device_id,
+        state: "failed_attempts",
+        round: 3,
+        attempts: 3,
       }),
     ),
-  ).rejects.toThrow(/FOREIGN KEY constraint failed/u);
+  ).rejects.toThrow(/pairing_terminal_reject_identity/u);
   await expect(
     insertRow(
-      "pairing_terminal_rejects",
-      terminalRejectRow({
-        pairing_id: b64url(bytes(0x72, 16)),
-        reject_id: "!",
+      "pairings",
+      pairingRow({
+        pairing_id: b64url(bytes(0x88, 16)),
+        new_device_id: deviceC.device_id,
+        state: "reserved",
+        terminal_reject_id: b64url(bytes(0x89, 16)),
       }),
     ),
-  ).rejects.toThrow(/pairing_terminal_reject_id_shape/u);
+  ).rejects.toThrow(/pairing_terminal_reject_identity/u);
+  await expect(
+    insertRow(
+      "pairings",
+      pairingRow({
+        pairing_id: b64url(bytes(0x8a, 16)),
+        new_device_id: deviceC.device_id,
+        state: "failed_attempts",
+        round: 3,
+        attempts: 3,
+        terminal_reject_id: "!",
+      }),
+    ),
+  ).rejects.toThrow(/pairing_terminal_reject_identity/u);
 
   await insertRow("pairing_grant_snapshots", snapshotRow());
   await expect(
@@ -1195,11 +1209,25 @@ it("enforces pairing, terminal, snapshot, candidate, challenge, and credential-l
   ).rejects.toThrow(/grant_expiry_mismatch/u);
   await expect(
     env.DB.prepare(
-      "UPDATE pairing_grant_snapshots SET expires_at = expires_at + 1 WHERE pairing_id = ?1",
+      "UPDATE pairing_grant_snapshots SET manifest = ?2 WHERE pairing_id = ?1",
+    )
+      .bind(pairingId, new TextEncoder().encode("changed manifest"))
+      .run(),
+  ).rejects.toThrow(/grant_snapshot_immutable/u);
+  await expect(
+    env.DB.prepare(
+      "UPDATE pairings SET created_at = created_at - 1 WHERE pairing_id = ?1",
     )
       .bind(pairingId)
       .run(),
-  ).rejects.toThrow(/grant_expiry_mismatch/u);
+  ).rejects.toThrow(/pairing_frozen/u);
+  await expect(
+    env.DB.prepare(
+      "UPDATE pairings SET expires_at = expires_at + 1 WHERE pairing_id = ?1",
+    )
+      .bind(pairingId)
+      .run(),
+  ).rejects.toThrow(/pairing_frozen/u);
   await expect(
     insertRow(
       "pairing_grant_snapshots",
@@ -1399,13 +1427,6 @@ it("enforces pairing, terminal, snapshot, candidate, challenge, and credential-l
   expect(
     await env.DB.prepare(
       "SELECT COUNT(*) AS count FROM pairing_grant_snapshots WHERE pairing_id = ?1",
-    )
-      .bind(pairingId)
-      .first(),
-  ).toEqual({ count: 0 });
-  expect(
-    await env.DB.prepare(
-      "SELECT COUNT(*) AS count FROM pairing_terminal_rejects WHERE pairing_id = ?1",
     )
       .bind(pairingId)
       .first(),

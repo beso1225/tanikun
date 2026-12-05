@@ -804,6 +804,10 @@ CREATE TABLE pairings (
       cancel_reason IS NULL
       OR cancel_reason IN ('user_cancel', 'sas_mismatch', 'grant_unverified')
     ),
+  -- Durable identity of the third human reject. It exists exactly for the
+  -- terminal failed_attempts row, so an ordinary pairing cannot carry one and a
+  -- terminal pairing cannot lose it.
+  terminal_reject_id TEXT,
   created_at INTEGER NOT NULL
     CONSTRAINT pairing_created_at_range CHECK (
       typeof(created_at) = 'integer'
@@ -824,6 +828,15 @@ CREATE TABLE pairings (
   -- Three human rejections are terminal and only three rejections are terminal.
   CONSTRAINT pairing_terminal_attempts CHECK (
     (attempts = 3) = (state = 'failed_attempts')
+  ),
+  CONSTRAINT pairing_terminal_reject_identity CHECK (
+    (
+      state = 'failed_attempts'
+      AND terminal_reject_id IS NOT NULL
+      AND length(terminal_reject_id) BETWEEN 1 AND 64
+      AND terminal_reject_id NOT GLOB '*[^A-Za-z0-9_-]*'
+    )
+    OR (state <> 'failed_attempts' AND terminal_reject_id IS NULL)
   ),
   CONSTRAINT pairing_distinct_participants CHECK (
     trusted_device_id IS NULL OR trusted_device_id <> new_device_id
@@ -869,24 +882,6 @@ CREATE TABLE pairing_round_resets (
     ),
   PRIMARY KEY (pairing_id, from_round),
   CONSTRAINT pairing_reset_round_step CHECK (to_round = from_round + 1)
-);
-
--- Durable identity of the terminal third human reject. An exact retry of that
--- reject by reject_id returns the recorded terminal result even though no
--- further round exists.
-CREATE TABLE pairing_terminal_rejects (
-  pairing_id TEXT PRIMARY KEY NOT NULL
-    REFERENCES pairings(pairing_id) ON DELETE CASCADE,
-  reject_id TEXT NOT NULL
-    CONSTRAINT pairing_terminal_reject_id_shape CHECK (
-      length(reject_id) BETWEEN 1 AND 64
-      AND reject_id NOT GLOB '*[^A-Za-z0-9_-]*'
-    ),
-  created_at INTEGER NOT NULL
-    CONSTRAINT pairing_terminal_reject_created_range CHECK (
-      typeof(created_at) = 'integer'
-      AND created_at BETWEEN 0 AND 9007199254740991
-    )
 );
 
 -- Immutable approved grant snapshot. Approval stores this copy instead of live
@@ -969,13 +964,26 @@ BEGIN
   SELECT RAISE(ABORT, 'grant_expiry_mismatch');
 END;
 
-CREATE TRIGGER pairing_grant_snapshots_expiry_update
+CREATE TRIGGER pairing_grant_snapshots_immutable
 BEFORE UPDATE ON pairing_grant_snapshots
-WHEN NEW.expires_at <> (
-  SELECT expires_at + 600000 FROM pairings WHERE pairing_id = NEW.pairing_id
+BEGIN
+  SELECT RAISE(ABORT, 'grant_snapshot_immutable');
+END;
+
+-- While a snapshot exists its parent reservation identity and read-back
+-- deadline are fixed. Rotation of a pairing row would silently move the
+-- snapshot deadline, so reject the timestamp update.
+CREATE TRIGGER pairings_frozen_while_snapshot
+BEFORE UPDATE OF created_at, expires_at ON pairings
+WHEN (
+  NEW.created_at <> OLD.created_at
+  OR NEW.expires_at <> OLD.expires_at
+)
+AND EXISTS (
+  SELECT 1 FROM pairing_grant_snapshots s WHERE s.pairing_id = OLD.pairing_id
 )
 BEGIN
-  SELECT RAISE(ABORT, 'grant_expiry_mismatch');
+  SELECT RAISE(ABORT, 'pairing_frozen');
 END;
 
 CREATE INDEX pairing_grant_snapshots_expiry
@@ -1028,6 +1036,13 @@ CREATE TABLE device_credential_operations (
 
 CREATE INDEX device_credential_operations_expiry
   ON device_credential_operations(expires_at);
+
+-- Non-unique lookup index for the stored AES nonce history. The unique rule is
+-- the session ledger below; dev-bearer and Phase 5 rows may legitimately repeat
+-- a tuple, so this index only makes the lookup bounded.
+CREATE INDEX changes_aes_nonce_lookup
+  ON changes(document_id, key_version, nonce)
+  WHERE crypto_alg = 'AES-256-GCM';
 
 -- Session-only nonce ledger. The change log itself stays mode-blind and may
 -- contain repeated AES nonces from Phase 5 or dev-bearer history. A session

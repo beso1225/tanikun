@@ -131,9 +131,9 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         throw new SyncError("epoch_unknown");
       const existing = await db
         .prepare(
-          `SELECT ${membershipColumns} FROM device_memberships WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3`,
+          `SELECT m.* FROM device_memberships m JOIN documents d ON d.id = m.document_id WHERE m.document_id = ?1 AND m.key_version = ?2 AND m.device_id = ?3 AND d.owner_id = ?4`,
         )
-        .bind(documentId, record.key_version, record.device_id)
+        .bind(documentId, record.key_version, record.device_id, ownerId)
         .first();
       if (existing) {
         if (
@@ -181,7 +181,10 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
           throw new SyncError("not_found");
         throw storageError(error);
       }
-      if (result.meta.changes !== 1) throw new SyncError("epoch_unknown");
+      if (result.meta.changes !== 1) {
+        await ownedDocument(ownerId, documentId);
+        throw new SyncError("epoch_unknown");
+      }
       const stored = await db
         .prepare(
           `SELECT ${membershipColumns} FROM device_memberships WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3`,
@@ -221,9 +224,9 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         throw new SyncError("epoch_unknown");
       const existing = await db
         .prepare(
-          `SELECT ${confirmationColumns} FROM key_confirmations WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3`,
+          `SELECT c.* FROM key_confirmations c JOIN documents d ON d.id = c.document_id WHERE c.document_id = ?1 AND c.key_version = ?2 AND c.device_id = ?3 AND d.owner_id = ?4`,
         )
-        .bind(documentId, record.key_version, record.device_id)
+        .bind(documentId, record.key_version, record.device_id, ownerId)
         .first();
       if (existing) {
         if (
@@ -232,10 +235,34 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         )
           return confirmationWire(existing);
         if (!replace) throw new SyncError("key_state_conflict");
+        if (device.state === "revoked") throw new SyncError("device_revoked");
+        if (device.state !== "active") throw new SyncError("device_pending");
+        const epoch = await db
+          .prepare(
+            "SELECT e.closed_at FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = ?2 AND d.owner_id = ?3",
+          )
+          .bind(documentId, record.key_version, ownerId)
+          .first();
+        if (!epoch) throw new SyncError("epoch_unknown");
+        if (epoch.closed_at !== null) throw new SyncError("epoch_superseded");
+        const keyState = await db
+          .prepare(
+            "SELECT k.active_key_version, k.plaintext_cutoff_seq, k.plaintext_prefix_digest FROM document_key_state k JOIN documents d ON d.id = k.document_id WHERE k.document_id = ?1 AND d.owner_id = ?2",
+          )
+          .bind(documentId, ownerId)
+          .first();
+        const prefixDigest = requireDigestBytes(record.plaintext_prefix_digest);
+        if (
+          !keyState ||
+          keyState.active_key_version !== record.key_version ||
+          keyState.plaintext_cutoff_seq !== record.plaintext_cutoff_seq ||
+          !sameBytes(keyState.plaintext_prefix_digest, prefixDigest)
+        )
+          throw new SyncError("malformed_request");
         const replacedAt = requireTimestamp(now());
         const replaced = await db
           .prepare(
-            "UPDATE key_confirmations SET context = ?4, roster_hash = ?5, plaintext_cutoff_seq = ?6, plaintext_prefix_digest = ?7, mac = ?8, created_at = ?9 WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?10) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?10 AND v.public_key_x = ?11 AND v.public_key_y = ?12)",
+            "UPDATE key_confirmations SET context = ?4, roster_hash = ?5, plaintext_cutoff_seq = ?6, plaintext_prefix_digest = ?7, mac = ?8, created_at = ?9 WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?10) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?10 AND v.public_key_x = ?11 AND v.public_key_y = ?12 AND v.state = 'active') AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?2 AND k.plaintext_cutoff_seq = ?6 AND k.plaintext_prefix_digest = ?7)",
           )
           .bind(
             documentId,
@@ -252,7 +279,10 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
             key.y,
           )
           .run();
-        if (replaced.meta.changes !== 1) throw new SyncError("not_found");
+        if (replaced.meta.changes !== 1) {
+          await ownedDocument(ownerId, documentId);
+          throw new SyncError("key_state_conflict");
+        }
         const stored = await db
           .prepare(
             `SELECT ${confirmationColumns} FROM key_confirmations WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3`,
@@ -292,7 +322,10 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
           throw new SyncError("not_found");
         throw storageError(error);
       }
-      if (result.meta.changes !== 1) throw new SyncError("epoch_unknown");
+      if (result.meta.changes !== 1) {
+        await ownedDocument(ownerId, documentId);
+        throw new SyncError("epoch_unknown");
+      }
       const stored = await db
         .prepare(
           `SELECT ${confirmationColumns} FROM key_confirmations WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3`,
@@ -326,9 +359,9 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         throw new SyncError("epoch_unknown");
       const existing = await db
         .prepare(
-          `SELECT ${transitionColumns} FROM epoch_transitions WHERE document_id = ?1 AND to_key_version = ?2`,
+          `SELECT t.* FROM epoch_transitions t JOIN documents d ON d.id = t.document_id WHERE t.document_id = ?1 AND t.to_key_version = ?2 AND d.owner_id = ?3`,
         )
-        .bind(documentId, record.to_key_version)
+        .bind(documentId, record.to_key_version, ownerId)
         .first();
       if (existing) {
         if (
@@ -343,7 +376,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       try {
         result = await db
           .prepare(
-            "INSERT INTO epoch_transitions (document_id, from_key_version, to_key_version, rotation_id, roster_hash_from, roster_hash_to, successor_key_commitment, mac_from, mac_to, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE EXISTS (SELECT 1 FROM document_epochs a WHERE a.document_id = ?1 AND a.key_version = ?2) AND EXISTS (SELECT 1 FROM document_epochs b WHERE b.document_id = ?1 AND b.key_version = ?3)",
+            "INSERT INTO epoch_transitions (document_id, from_key_version, to_key_version, rotation_id, roster_hash_from, roster_hash_to, successor_key_commitment, mac_from, mac_to, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE EXISTS (SELECT 1 FROM document_epochs a JOIN documents d ON d.id = a.document_id WHERE a.document_id = ?1 AND a.key_version = ?2 AND d.owner_id = ?11) AND EXISTS (SELECT 1 FROM document_epochs b JOIN documents d ON d.id = b.document_id WHERE b.document_id = ?1 AND b.key_version = ?3 AND d.owner_id = ?11)",
           )
           .bind(
             documentId,
@@ -356,6 +389,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
             requireDigestBytes(record.mac_from),
             requireDigestBytes(record.mac_to),
             createdAt,
+            ownerId,
           )
           .run();
       } catch (error) {
@@ -366,7 +400,10 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
           throw new SyncError("epoch_unknown");
         throw storageError(error);
       }
-      if (result.meta.changes !== 1) throw new SyncError("epoch_unknown");
+      if (result.meta.changes !== 1) {
+        await ownedDocument(ownerId, documentId);
+        throw new SyncError("epoch_unknown");
+      }
       const stored = await db
         .prepare(
           `SELECT ${transitionColumns} FROM epoch_transitions WHERE document_id = ?1 AND to_key_version = ?2`,
@@ -619,7 +656,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         results = await db.batch([
           db
             .prepare(
-              "DELETE FROM pairing_grant_snapshots WHERE rowid IN (SELECT s.rowid FROM pairing_grant_snapshots s WHERE s.expires_at <= ?1 AND EXISTS (SELECT 1 FROM pairings p WHERE p.pairing_id = s.pairing_id AND p.expires_at + ?3 <= ?1) ORDER BY s.expires_at LIMIT ?2)",
+              "DELETE FROM pairing_grant_snapshots WHERE pairing_id IN (SELECT p.pairing_id FROM pairings p WHERE p.expires_at + ?3 <= ?1 ORDER BY p.expires_at, p.pairing_id LIMIT ?2)",
             )
             .bind(
               current,
@@ -628,7 +665,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
             ),
           db
             .prepare(
-              "DELETE FROM pairings WHERE rowid IN (SELECT rowid FROM pairings WHERE expires_at + ?3 <= ?1 ORDER BY expires_at LIMIT ?2)",
+              "DELETE FROM pairings WHERE rowid IN (SELECT p.rowid FROM pairings p WHERE p.expires_at + ?3 <= ?1 ORDER BY p.expires_at, p.pairing_id LIMIT ?2)",
             )
             .bind(
               current,

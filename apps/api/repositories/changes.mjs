@@ -174,6 +174,12 @@ export function createChangeRepository(
             )
           )
             return new SyncError("epoch_superseded");
+          if (
+            detail.includes(
+              "NOT NULL constraint failed: document_key_state.rotation_id",
+            )
+          )
+            return new SyncError("nonce_reuse");
           if (detail.includes("NOT NULL constraint failed: changes.payload"))
             return new SyncError("nonce_reuse");
           if (
@@ -235,6 +241,7 @@ export function createChangeRepository(
           } catch (error) {
             throw await translateAppendError(error);
           }
+          await owned(ownerId, documentId);
           throw new SyncError("change_conflict");
         }
       }
@@ -342,6 +349,34 @@ export function createChangeRepository(
               ),
           );
         }
+        const batchAes = validated.filter(
+          ({ wire }) => wire.crypto_algorithm === "AES-256-GCM",
+        );
+        if (batchAes.length > 1) {
+          let placeholder = 3;
+          const rows = batchAes
+            .map(() => {
+              const row = `(?${placeholder}, ?${placeholder + 1}, ?${placeholder + 2})`;
+              placeholder += 3;
+              return row;
+            })
+            .join(", ");
+          statements.push(
+            db
+              .prepare(
+                `WITH batch(change_id, key_version, nonce) AS (VALUES ${rows}) UPDATE document_key_state SET rotation_id = NULL WHERE document_id = ?1 AND ${ownerFence} AND EXISTS (SELECT 1 FROM batch a JOIN batch b ON a.key_version = b.key_version AND a.nonce = b.nonce AND a.change_id < b.change_id WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.document_id = ?1 AND c.change_id = a.change_id) AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.document_id = ?1 AND c.change_id = b.change_id))`,
+              )
+              .bind(
+                documentId,
+                ownerId,
+                ...batchAes.flatMap(({ wire, nonce }) => [
+                  wire.change_id,
+                  wire.key_version,
+                  nonce,
+                ]),
+              ),
+          );
+        }
         for (const { wire, payload, nonce, canonical } of validated) {
           const createdAt = now();
           statements.push(
@@ -372,7 +407,7 @@ export function createChangeRepository(
               ),
             db
               .prepare(
-                "INSERT INTO session_change_nonces (document_id, key_version, nonce, change_id, created_at) SELECT ?1, ?4, ?5, ?3, ?9 WHERE ?6 = 'AES-256-GCM' AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?2) AND EXISTS (SELECT 1 FROM changes c WHERE c.document_id = ?1 AND c.change_id = ?3) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?4 AND e.closed_at IS NULL) ON CONFLICT(document_id, key_version, nonce) DO NOTHING",
+                "INSERT INTO session_change_nonces (document_id, key_version, nonce, change_id, created_at) SELECT ?1, ?4, ?5, ?3, ?9 WHERE ?6 = 'AES-256-GCM' AND changes() = 1 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?2) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?4 AND e.closed_at IS NULL)",
               )
               .bind(
                 documentId,
@@ -393,25 +428,6 @@ export function createChangeRepository(
                 `SELECT change_id, seq AS server_sequence FROM changes WHERE ${scoped} AND change_id = ?3`,
               )
               .bind(documentId, ownerId, wire.change_id),
-          );
-        }
-        // Completeness fence for the session ledger: every AES change in this
-        // batch must own its (document, epoch, nonce) row. The ON CONFLICT above
-        // deliberately hides a cross-row collision until this point so the whole
-        // batch rolls back with nonce_reuse instead of committing a second row.
-        const batchIds = [
-          ...new Set(validated.map((item) => item.wire.change_id)),
-        ];
-        if (batchIds.length > 0) {
-          const placeholders = batchIds
-            .map((_, index) => `?${index + 2}`)
-            .join(", ");
-          statements.push(
-            db
-              .prepare(
-                `UPDATE changes SET payload = NULL WHERE document_id = ?1 AND crypto_alg = 'AES-256-GCM' AND change_id IN (${placeholders}) AND NOT EXISTS (SELECT 1 FROM session_change_nonces n WHERE n.document_id = changes.document_id AND n.key_version = changes.key_version AND n.nonce = changes.nonce AND n.change_id = changes.change_id)`,
-              )
-              .bind(documentId, ...batchIds),
           );
         }
       }
