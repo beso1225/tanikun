@@ -556,7 +556,7 @@ export function credentialOperationRow(overrides = {}) {
     purpose: "renewal",
     operation_id: b64url(bytes(0x59, 16)),
     credential_digest: bytes(9, 32),
-    credential_revision: 0,
+    credential_revision: 1,
     recovery_key_revision: 0,
     created_at: NOW,
     expires_at: NOW + 1_200_000,

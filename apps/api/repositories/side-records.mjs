@@ -74,6 +74,36 @@ function sameBytes(left, right) {
   return true;
 }
 
+function checkConfirmationState({
+  keyState,
+  epoch,
+  record,
+  device,
+  requireActiveDevice,
+}) {
+  if (!epoch) throw new SyncError("epoch_unknown");
+  if (epoch.closed_at !== null) throw new SyncError("epoch_superseded");
+  if (!keyState) throw new SyncError("key_not_initialized");
+  if (keyState.active_key_version !== record.key_version) {
+    if (record.key_version < keyState.active_key_version)
+      throw new SyncError("epoch_superseded");
+    throw new SyncError("epoch_unknown");
+  }
+  if (!sameBytes(keyState.roster_hash, requireDigestBytes(record.roster_hash)))
+    throw new SyncError("roster_mismatch");
+  if (
+    keyState.plaintext_cutoff_seq !== record.plaintext_cutoff_seq ||
+    !sameBytes(
+      keyState.plaintext_prefix_digest,
+      requireDigestBytes(record.plaintext_prefix_digest),
+    )
+  )
+    throw new SyncError("malformed_request");
+  if (device.state === "revoked") throw new SyncError("device_revoked");
+  if (requireActiveDevice && device.state !== "active")
+    throw new SyncError("device_pending");
+}
+
 export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
   async function ownedDocument(ownerId, documentId) {
     if (typeof ownerId !== "string" || ownerId.length === 0)
@@ -117,6 +147,134 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       .first();
   }
 
+  async function readEpochGuard(ownerId, documentId, keyVersion) {
+    const results = await db.batch([
+      db
+        .prepare(
+          "SELECT k.active_key_version, k.roster_hash, k.plaintext_cutoff_seq, k.plaintext_prefix_digest FROM document_key_state k JOIN documents d ON d.id = k.document_id WHERE k.document_id = ?1 AND d.owner_id = ?2",
+        )
+        .bind(documentId, ownerId),
+      db
+        .prepare(
+          "SELECT e.closed_at FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = ?2 AND d.owner_id = ?3",
+        )
+        .bind(documentId, keyVersion, ownerId),
+    ]);
+    return {
+      keyState: results[0].results[0] ?? null,
+      epoch: results[1].results[0] ?? null,
+    };
+  }
+
+  async function diagnoseMembershipMiss({ ownerId, documentId, record }) {
+    const statements = [
+      db
+        .prepare(
+          "SELECT 1 AS found FROM documents WHERE id = ?1 AND owner_id = ?2",
+        )
+        .bind(documentId, ownerId),
+      db
+        .prepare(
+          "SELECT owner_id, state, public_key_x, public_key_y FROM devices WHERE device_id = ?1",
+        )
+        .bind(record.device_id),
+      db
+        .prepare(
+          "SELECT closed_at FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = ?2 AND d.owner_id = ?3",
+        )
+        .bind(documentId, record.key_version, ownerId),
+    ];
+    if (record.role !== "self") {
+      statements.push(
+        db
+          .prepare("SELECT owner_id, state FROM devices WHERE device_id = ?1")
+          .bind(record.approver_device_id),
+      );
+    }
+    const results = await db.batch(statements);
+    const owner = results[0].results[0];
+    const device = results[1].results[0];
+    const epoch = results[2].results[0];
+    const approver = record.role === "self" ? null : results[3].results[0];
+    if (!owner) throw new SyncError("not_found");
+    if (!device || device.owner_id !== ownerId)
+      throw new SyncError("not_found");
+    if (
+      device.public_key_x !== record.public_key.x ||
+      device.public_key_y !== record.public_key.y
+    )
+      throw new SyncError("device_key_conflict");
+    if (device.state === "revoked") throw new SyncError("device_revoked");
+    if (record.role !== "self") {
+      if (!approver || approver.owner_id !== ownerId)
+        throw new SyncError("not_found");
+      if (approver.state === "revoked") throw new SyncError("device_revoked");
+      if (approver.state !== "active") throw new SyncError("device_pending");
+    }
+    if (!epoch) throw new SyncError("epoch_unknown");
+    if (epoch.closed_at !== null) throw new SyncError("epoch_superseded");
+    throw new SyncError("temporarily_unavailable");
+  }
+
+  async function diagnoseConfirmationMiss({ ownerId, documentId, record }) {
+    const results = await db.batch([
+      db
+        .prepare(
+          "SELECT 1 AS found FROM documents WHERE id = ?1 AND owner_id = ?2",
+        )
+        .bind(documentId, ownerId),
+      db
+        .prepare(
+          "SELECT owner_id, state, public_key_x, public_key_y FROM devices WHERE device_id = ?1",
+        )
+        .bind(record.device_id),
+      db
+        .prepare(
+          "SELECT e.closed_at FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = ?2 AND d.owner_id = ?3",
+        )
+        .bind(documentId, record.key_version, ownerId),
+      db
+        .prepare(
+          "SELECT k.active_key_version, k.roster_hash, k.plaintext_cutoff_seq, k.plaintext_prefix_digest FROM document_key_state k JOIN documents d ON d.id = k.document_id WHERE k.document_id = ?1 AND d.owner_id = ?2",
+        )
+        .bind(documentId, ownerId),
+    ]);
+    const owner = results[0].results[0];
+    const device = results[1].results[0];
+    const epoch = results[2].results[0];
+    const keyState = results[3].results[0];
+    if (!owner) throw new SyncError("not_found");
+    if (!device || device.owner_id !== ownerId)
+      throw new SyncError("not_found");
+    if (
+      device.public_key_x !== record.public_key.x ||
+      device.public_key_y !== record.public_key.y
+    )
+      throw new SyncError("device_key_conflict");
+    if (!epoch) throw new SyncError("epoch_unknown");
+    if (epoch.closed_at !== null) throw new SyncError("epoch_superseded");
+    if (!keyState) throw new SyncError("key_not_initialized");
+    if (keyState.active_key_version !== record.key_version) {
+      if (record.key_version < keyState.active_key_version)
+        throw new SyncError("epoch_superseded");
+      throw new SyncError("epoch_unknown");
+    }
+    if (
+      !sameBytes(keyState.roster_hash, requireDigestBytes(record.roster_hash))
+    )
+      throw new SyncError("roster_mismatch");
+    if (
+      keyState.plaintext_cutoff_seq !== record.plaintext_cutoff_seq ||
+      !sameBytes(
+        keyState.plaintext_prefix_digest,
+        requireDigestBytes(record.plaintext_prefix_digest),
+      )
+    )
+      throw new SyncError("malformed_request");
+    if (device.state === "revoked") throw new SyncError("device_revoked");
+    throw new SyncError("temporarily_unavailable");
+  }
+
   return {
     async putMembership(ownerId, documentId, record) {
       await ownedDocument(ownerId, documentId);
@@ -127,8 +285,6 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       const device = await requireOwnedDevice(ownerId, record.device_id);
       const key = requirePublicKey(record.public_key);
       assertDevicePublicKey(device, key);
-      if (!(await epochExists(documentId, record.key_version)))
-        throw new SyncError("epoch_unknown");
       const existing = await db
         .prepare(
           `SELECT m.* FROM device_memberships m JOIN documents d ON d.id = m.document_id WHERE m.document_id = ?1 AND m.key_version = ?2 AND m.device_id = ?3 AND d.owner_id = ?4`,
@@ -136,6 +292,8 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         .bind(documentId, record.key_version, record.device_id, ownerId)
         .first();
       if (existing) {
+        // An exact historical row is a no-write read-back and survives the
+        // epoch close.
         if (
           membershipIdentity(membershipWire(existing)) ===
           membershipIdentity(record)
@@ -143,6 +301,15 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
           return membershipWire(existing);
         throw new SyncError("key_state_conflict");
       }
+      if (device.state === "revoked") throw new SyncError("device_revoked");
+      const epoch = await readEpochGuard(
+        ownerId,
+        documentId,
+        record.key_version,
+      );
+      if (!epoch.epoch) throw new SyncError("epoch_unknown");
+      if (epoch.epoch.closed_at !== null)
+        throw new SyncError("epoch_superseded");
       if (record.role !== "self") {
         const approver = await requireOwnedDevice(
           ownerId,
@@ -156,7 +323,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       try {
         result = await db
           .prepare(
-            "INSERT INTO device_memberships (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, role, approver_device_id, pairing_id, mac, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 WHERE EXISTS (SELECT 1 FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = ?2 AND d.owner_id = ?12) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?12 AND v.public_key_x = ?5 AND v.public_key_y = ?6 AND v.state <> 'revoked') AND (?7 = 'self' OR EXISTS (SELECT 1 FROM devices a WHERE a.device_id = ?8 AND a.owner_id = ?12 AND a.state = 'active'))",
+            "INSERT INTO device_memberships (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, role, approver_device_id, pairing_id, mac, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 WHERE EXISTS (SELECT 1 FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = ?2 AND d.owner_id = ?12 AND e.closed_at IS NULL) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?12 AND v.public_key_x = ?5 AND v.public_key_y = ?6 AND v.state <> 'revoked') AND (?7 = 'self' OR EXISTS (SELECT 1 FROM devices a WHERE a.device_id = ?8 AND a.owner_id = ?12 AND a.state = 'active'))",
           )
           .bind(
             documentId,
@@ -182,8 +349,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         throw storageError(error);
       }
       if (result.meta.changes !== 1) {
-        await ownedDocument(ownerId, documentId);
-        throw new SyncError("epoch_unknown");
+        await diagnoseMembershipMiss({ ownerId, documentId, record });
       }
       const stored = await db
         .prepare(
@@ -220,49 +386,37 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       const device = await requireOwnedDevice(ownerId, record.device_id);
       const key = requirePublicKey(record.public_key);
       assertDevicePublicKey(device, key);
-      if (!(await epochExists(documentId, record.key_version)))
-        throw new SyncError("epoch_unknown");
       const existing = await db
         .prepare(
           `SELECT c.* FROM key_confirmations c JOIN documents d ON d.id = c.document_id WHERE c.document_id = ?1 AND c.key_version = ?2 AND c.device_id = ?3 AND d.owner_id = ?4`,
         )
         .bind(documentId, record.key_version, record.device_id, ownerId)
         .first();
+      const current = await readEpochGuard(
+        ownerId,
+        documentId,
+        record.key_version,
+      );
       if (existing) {
+        // An exact historical row is a no-write read-back and survives the
+        // epoch close.
         if (
           confirmationIdentity(confirmationWire(existing)) ===
           confirmationIdentity(record)
         )
           return confirmationWire(existing);
         if (!replace) throw new SyncError("key_state_conflict");
-        if (device.state === "revoked") throw new SyncError("device_revoked");
-        if (device.state !== "active") throw new SyncError("device_pending");
-        const epoch = await db
-          .prepare(
-            "SELECT e.closed_at FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = ?2 AND d.owner_id = ?3",
-          )
-          .bind(documentId, record.key_version, ownerId)
-          .first();
-        if (!epoch) throw new SyncError("epoch_unknown");
-        if (epoch.closed_at !== null) throw new SyncError("epoch_superseded");
-        const keyState = await db
-          .prepare(
-            "SELECT k.active_key_version, k.plaintext_cutoff_seq, k.plaintext_prefix_digest FROM document_key_state k JOIN documents d ON d.id = k.document_id WHERE k.document_id = ?1 AND d.owner_id = ?2",
-          )
-          .bind(documentId, ownerId)
-          .first();
-        const prefixDigest = requireDigestBytes(record.plaintext_prefix_digest);
-        if (
-          !keyState ||
-          keyState.active_key_version !== record.key_version ||
-          keyState.plaintext_cutoff_seq !== record.plaintext_cutoff_seq ||
-          !sameBytes(keyState.plaintext_prefix_digest, prefixDigest)
-        )
-          throw new SyncError("malformed_request");
+        checkConfirmationState({
+          keyState: current.keyState,
+          epoch: current.epoch,
+          record,
+          device,
+          requireActiveDevice: true,
+        });
         const replacedAt = requireTimestamp(now());
         const replaced = await db
           .prepare(
-            "UPDATE key_confirmations SET context = ?4, roster_hash = ?5, plaintext_cutoff_seq = ?6, plaintext_prefix_digest = ?7, mac = ?8, created_at = ?9 WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?10) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?10 AND v.public_key_x = ?11 AND v.public_key_y = ?12 AND v.state = 'active') AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?2 AND k.plaintext_cutoff_seq = ?6 AND k.plaintext_prefix_digest = ?7)",
+            "UPDATE key_confirmations SET context = ?4, roster_hash = ?5, plaintext_cutoff_seq = ?6, plaintext_prefix_digest = ?7, mac = ?8, created_at = ?9 WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?10) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?10 AND v.public_key_x = ?11 AND v.public_key_y = ?12 AND v.state = 'active') AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?2 AND k.roster_hash = ?5 AND k.plaintext_cutoff_seq = ?6 AND k.plaintext_prefix_digest = ?7)",
           )
           .bind(
             documentId,
@@ -280,8 +434,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
           )
           .run();
         if (replaced.meta.changes !== 1) {
-          await ownedDocument(ownerId, documentId);
-          throw new SyncError("key_state_conflict");
+          await diagnoseConfirmationMiss({ ownerId, documentId, record });
         }
         const stored = await db
           .prepare(
@@ -291,12 +444,20 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
           .first();
         return confirmationWire(stored);
       }
+
+      checkConfirmationState({
+        keyState: current.keyState,
+        epoch: current.epoch,
+        record,
+        device,
+        requireActiveDevice: false,
+      });
       const createdAt = requireTimestamp(now());
       let result;
       try {
         result = await db
           .prepare(
-            "INSERT INTO key_confirmations (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, context, roster_hash, plaintext_cutoff_seq, plaintext_prefix_digest, mac, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = ?2 AND d.owner_id = ?13) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?13 AND v.public_key_x = ?5 AND v.public_key_y = ?6 AND v.state <> 'revoked')",
+            "INSERT INTO key_confirmations (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, context, roster_hash, plaintext_cutoff_seq, plaintext_prefix_digest, mac, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = ?2 AND d.owner_id = ?13 AND e.closed_at IS NULL) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?2 AND k.roster_hash = ?8 AND k.plaintext_cutoff_seq = ?9 AND k.plaintext_prefix_digest = ?10) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?13 AND v.public_key_x = ?5 AND v.public_key_y = ?6 AND v.state <> 'revoked')",
           )
           .bind(
             documentId,
@@ -323,8 +484,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         throw storageError(error);
       }
       if (result.meta.changes !== 1) {
-        await ownedDocument(ownerId, documentId);
-        throw new SyncError("epoch_unknown");
+        await diagnoseConfirmationMiss({ ownerId, documentId, record });
       }
       const stored = await db
         .prepare(
@@ -333,6 +493,81 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         .bind(documentId, record.key_version, record.device_id)
         .first();
       return confirmationWire(stored);
+    },
+
+    // Guarded statements for issue #206 to replace the active roster hash and
+    // its complete confirmation set in the caller's activation/rotation batch.
+    // The caller checks the CAS result at casIndex; every later statement is
+    // fenced to the new committed roster and the open epoch, so a failed CAS
+    // leaves the set untouched. Wraps and memberships are composed by #206.
+    confirmationSetReplacementStatements({
+      ownerId,
+      documentId,
+      keyVersion,
+      expectedRosterHash,
+      rosterHash,
+      confirmations,
+    }) {
+      requireDocumentId(documentId);
+      requireEpoch(keyVersion);
+      const expected = requireDigestBytes(expectedRosterHash);
+      const roster = requireDigestBytes(rosterHash);
+      const rosterText = bytesToBase64Url(roster);
+      if (!Array.isArray(confirmations) || confirmations.length === 0)
+        throw new SyncError("malformed_request");
+      const records = confirmations.map((record) => {
+        requireConfirmation(record);
+        if (
+          record.document_id !== documentId ||
+          record.key_version !== keyVersion ||
+          record.roster_hash !== rosterText
+        )
+          throw new SyncError("malformed_request");
+        return record;
+      });
+      const updatedAt = requireTimestamp(now());
+      const statements = [
+        db
+          .prepare(
+            "UPDATE document_key_state SET roster_hash = ?3, updated_at = ?4 WHERE document_id = ?1 AND active_key_version = ?5 AND roster_hash = ?6 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?2) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?5 AND e.closed_at IS NULL)",
+          )
+          .bind(documentId, ownerId, roster, updatedAt, keyVersion, expected),
+        db
+          .prepare(
+            "UPDATE document_epochs SET roster_hash = ?3 WHERE document_id = ?1 AND key_version = ?5 AND closed_at IS NULL AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?2) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?5 AND k.roster_hash = ?3)",
+          )
+          .bind(documentId, ownerId, roster, updatedAt, keyVersion),
+        db
+          .prepare(
+            "DELETE FROM key_confirmations WHERE document_id = ?1 AND key_version = ?5 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?2) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?5 AND k.roster_hash = ?3) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?5 AND e.closed_at IS NULL)",
+          )
+          .bind(documentId, ownerId, roster, updatedAt, keyVersion),
+      ];
+      for (const record of records) {
+        const key = requirePublicKey(record.public_key);
+        statements.push(
+          db
+            .prepare(
+              "INSERT INTO key_confirmations (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, context, roster_hash, plaintext_cutoff_seq, plaintext_prefix_digest, mac, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?13) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?2 AND k.roster_hash = ?8 AND k.plaintext_cutoff_seq = ?9 AND k.plaintext_prefix_digest = ?10) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?13 AND v.public_key_x = ?5 AND v.public_key_y = ?6 AND v.state <> 'revoked')",
+            )
+            .bind(
+              documentId,
+              keyVersion,
+              record.device_id,
+              key.crv,
+              key.x,
+              key.y,
+              record.context,
+              roster,
+              requireCount(record.plaintext_cutoff_seq),
+              requireDigestBytes(record.plaintext_prefix_digest),
+              requireDigestBytes(record.mac, "confirmation_mac"),
+              updatedAt,
+              ownerId,
+            ),
+        );
+      }
+      return { statements, casIndex: 0 };
     },
 
     async listConfirmations(ownerId, documentId, keyVersion) {

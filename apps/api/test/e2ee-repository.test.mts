@@ -39,6 +39,8 @@ import {
   transitionFor,
 } from "./e2ee-fixtures.mts";
 
+const RAW_D1 = Symbol("rawD1");
+
 const keyStateRepository = () =>
   createKeyStateRepository(env.DB, { now: () => NOW });
 const deviceRepository = () =>
@@ -52,6 +54,15 @@ async function seededEpochOne() {
   await seedAccountAndDocument({ noneRows: 3, lastSeq: 3 });
   await createDevice({ device: deviceA });
   return initializeEpochOne({ cutoff: 3 });
+}
+
+function revokedTargetMembership(device, approver, macFill) {
+  return membershipFor(device, {
+    role: "enrolled",
+    approver_device_id: approver,
+    pairing_id: pairingId,
+    mac: b64url(bytes(macFill, 32)),
+  });
 }
 
 function enrolledMembership(approver, macFill = 0x92) {
@@ -871,7 +882,7 @@ it("stores memberships, confirmations, transitions, pairings, and grant snapshot
   ).toHaveLength(2);
 
   const confirmationB = confirmationFor(deviceB, {
-    rosterHash: b64url(bytes(0xe5, 32)),
+    rosterHash: digestText(0x11),
     cutoff: 3,
     prefixDigest: digestText(0x22),
     context: "enrollment",
@@ -1090,7 +1101,7 @@ it("rejects foreign, missing, and non-active approvers and replaces confirmation
 
   await deviceRepository().markDeviceActive(ownerId, deviceB.device_id);
   const confirmation = confirmationFor(deviceB, {
-    rosterHash: digestText(0x93),
+    rosterHash: digestText(0x11),
     cutoff: 3,
     prefixDigest: digestText(0x22),
     context: "enrollment",
@@ -1108,6 +1119,41 @@ it("rejects foreign, missing, and non-active approvers and replaces confirmation
       replace: true,
     }),
   ).toEqual(reissued);
+  await expect(
+    repository.putConfirmation(
+      ownerId,
+      documentId,
+      {
+        ...reissued,
+        roster_hash: digestText(0x94),
+        mac: b64url(bytes(0x99, 32)),
+      },
+      { replace: true },
+    ),
+  ).rejects.toMatchObject({ code: "roster_mismatch" });
+  expect(
+    (await repository.listConfirmations(ownerId, documentId, 1)).find(
+      (row) => row.device_id === deviceB.device_id,
+    ),
+  ).toEqual(reissued);
+  const freshDevice = {
+    device_id: b64url(bytes(0x9a, 32)),
+    public_key: deviceC.public_key,
+  };
+  await createDevice({ device: freshDevice });
+  await expect(
+    repository.putConfirmation(
+      ownerId,
+      documentId,
+      confirmationFor(freshDevice, {
+        rosterHash: digestText(0x94),
+        cutoff: 3,
+        prefixDigest: digestText(0x22),
+        context: "enrollment",
+        mac: b64url(bytes(0x9b, 32)),
+      }),
+    ),
+  ).rejects.toMatchObject({ code: "roster_mismatch" });
   await expect(
     repository.putConfirmation(ownerId, documentId, {
       ...confirmation,
@@ -1162,28 +1208,251 @@ it("rejects foreign, missing, and non-active approvers and replaces confirmation
       replace: true,
     }),
   ).rejects.toMatchObject({ code: "epoch_superseded" });
+  await expect(
+    repository.putMembership(
+      ownerId,
+      documentId,
+      membershipFor(freshDevice, {
+        role: "enrolled",
+        approver_device_id: deviceA.device_id,
+        pairing_id: pairingId,
+        mac: b64url(bytes(0x9c, 32)),
+      }),
+    ),
+  ).rejects.toMatchObject({ code: "epoch_superseded" });
+  await expect(
+    repository.putConfirmation(
+      ownerId,
+      documentId,
+      confirmationFor(freshDevice, {
+        rosterHash: digestText(0x11),
+        cutoff: 3,
+        prefixDigest: digestText(0x22),
+        context: "enrollment",
+        mac: b64url(bytes(0x9d, 32)),
+      }),
+    ),
+  ).rejects.toMatchObject({ code: "epoch_superseded" });
+  expect(await countRows("device_memberships")).toBe(3);
+  expect(await countRows("key_confirmations")).toBe(2);
+  const historicalMembership = membershipFor(deviceA);
+  expect(
+    await repository.putMembership(ownerId, documentId, historicalMembership),
+  ).toEqual(historicalMembership);
+  const historicalConfirmation = confirmationFor(deviceA, {
+    rosterHash: digestText(0x11),
+    cutoff: 3,
+    prefixDigest: digestText(0x22),
+  });
+  expect(
+    await repository.putConfirmation(
+      ownerId,
+      documentId,
+      historicalConfirmation,
+    ),
+  ).toEqual(historicalConfirmation);
 });
 
-it("reads committed credential operations and retires expired reservations", async () => {
+it("classifies revoked target and approver states at the write boundary", async () => {
+  await seededEpochOne();
+  await createDevice({ device: deviceB });
+  await createDevice({
+    device: deviceC,
+    credentialDigest: bytes(0xc1, 32),
+    registrationRecoveryDigest: bytes(0xc2, 32),
+  });
+  const approver = {
+    device_id: b64url(bytes(0xc3, 32)),
+    public_key: deviceC.public_key,
+  };
+  await createDevice({ device: approver });
+  await deviceRepository().markDeviceActive(ownerId, approver.device_id);
+  await deviceRepository().markDeviceActive(ownerId, deviceB.device_id);
+
+  const repository = sideRecordRepository();
+
+  await deviceRepository().markDeviceRevoked(ownerId, deviceB.device_id, {
+    revokedAtKeyVersion: 1,
+  });
+  await expect(
+    repository.putMembership(
+      ownerId,
+      documentId,
+      revokedTargetMembership(deviceB, deviceA.device_id, 0xc4),
+    ),
+  ).rejects.toMatchObject({ code: "device_revoked" });
+  await expect(
+    repository.putConfirmation(
+      ownerId,
+      documentId,
+      confirmationFor(deviceB, {
+        rosterHash: digestText(0x11),
+        cutoff: 3,
+        prefixDigest: digestText(0x22),
+        context: "enrollment",
+        mac: b64url(bytes(0xc5, 32)),
+      }),
+    ),
+  ).rejects.toMatchObject({ code: "device_revoked" });
+
+  const database = {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      return {
+        bind(...args) {
+          const bound = statement.bind(...args);
+          return {
+            [RAW_D1]: bound,
+            first: () => bound.first(),
+            all: () => bound.all(),
+            run: async () => {
+              if (sql.startsWith("INSERT INTO device_memberships")) {
+                await env.DB.prepare(
+                  "UPDATE devices SET state = 'revoked', revoked_at = ?2, revoked_at_key_version = 1 WHERE device_id = ?1 AND state = 'active'",
+                )
+                  .bind(approver.device_id, NOW)
+                  .run();
+              }
+              return bound.run();
+            },
+          };
+        },
+        first: () => statement.first(),
+        all: () => statement.all(),
+        run: () => statement.run(),
+      };
+    },
+    batch: (statements) =>
+      env.DB.batch(
+        statements.map((statement) => statement[RAW_D1] ?? statement),
+      ),
+  };
+  const raced = createE2eeSideRecordRepository(database, { now: () => NOW });
+  await expect(
+    raced.putMembership(
+      ownerId,
+      documentId,
+      revokedTargetMembership(deviceC, approver.device_id, 0xc6),
+    ),
+  ).rejects.toMatchObject({ code: "device_revoked" });
+  expect(
+    await env.DB.prepare(
+      "SELECT COUNT(*) AS count FROM device_memberships WHERE device_id = ?1",
+    )
+      .bind(deviceC.device_id)
+      .first(),
+  ).toEqual({ count: 0 });
+});
+
+it("replaces the active confirmation set through the guarded helper", async () => {
+  await seededEpochOne();
+  await createDevice({ device: deviceB });
+  const repository = sideRecordRepository();
+  const rosterHash = digestText(0x44);
+  const confirmations = [
+    confirmationFor(deviceA, {
+      rosterHash,
+      cutoff: 3,
+      prefixDigest: digestText(0x22),
+      context: "self",
+      mac: b64url(bytes(0xc7, 32)),
+    }),
+    confirmationFor(deviceB, {
+      rosterHash,
+      cutoff: 3,
+      prefixDigest: digestText(0x22),
+      context: "enrollment",
+      mac: b64url(bytes(0xc8, 32)),
+    }),
+  ];
+  const replacement = repository.confirmationSetReplacementStatements({
+    ownerId,
+    documentId,
+    keyVersion: 1,
+    expectedRosterHash: digestText(0x11),
+    rosterHash,
+    confirmations,
+  });
+  const results = await env.DB.batch(replacement.statements);
+  expect(results[replacement.casIndex].meta.changes).toBe(1);
+  expect(
+    await keyStateRepository().readKeyState(ownerId, documentId),
+  ).toMatchObject({ roster_hash: rosterHash });
+  expect(
+    await keyStateRepository().readEpoch(ownerId, documentId, 1),
+  ).toMatchObject({ rosterHash });
+  const stored = await repository.listConfirmations(ownerId, documentId, 1);
+  expect(stored).toHaveLength(2);
+  expect(stored.every((row) => row.roster_hash === rosterHash)).toBe(true);
+
+  const staleRoster = digestText(0x45);
+  const stale = repository.confirmationSetReplacementStatements({
+    ownerId,
+    documentId,
+    keyVersion: 1,
+    expectedRosterHash: digestText(0x11),
+    rosterHash: staleRoster,
+    confirmations: [
+      confirmationFor(deviceA, {
+        rosterHash: staleRoster,
+        cutoff: 3,
+        prefixDigest: digestText(0x22),
+        context: "self",
+      }),
+    ],
+  });
+  const staleResults = await env.DB.batch(stale.statements);
+  expect(staleResults[stale.casIndex].meta.changes).toBe(0);
+  expect(
+    await keyStateRepository().readKeyState(ownerId, documentId),
+  ).toMatchObject({ roster_hash: rosterHash });
+  expect(
+    (await repository.listConfirmations(ownerId, documentId, 1)).map(
+      (row) => row.mac,
+    ),
+  ).toEqual(confirmations.map((row) => row.mac));
+});
+
+it("binds committed credential operations to one installed revision", async () => {
   await seededEpochOne();
   const repository = deviceRepository();
   const operationId = b64url(bytes(0x96, 16));
-  const installedDigest = bytes(9, 32);
-  const readBackExpiresAt = NOW + 1_200_000;
+  const installedDigest = bytes(0x97, 32);
+  const readBackExpiresAt = NOW + 1_000;
+  const registrationDigest = bytes(9, 32);
+
+  await expect(
+    repository.recordCommittedCredentialOperation({
+      ownerId,
+      deviceId: deviceA.device_id,
+      purpose: "renewal",
+      operationId,
+      credentialDigest: registrationDigest,
+      credentialRevision: 0,
+      recoveryKeyRevision: 0,
+      readBackExpiresAt,
+    }),
+  ).rejects.toMatchObject({ code: "credential_rotation_stale" });
+
+  await env.DB.prepare(
+    "UPDATE devices SET credential_revision = 1, credential_digest = ?2 WHERE device_id = ?1",
+  )
+    .bind(deviceA.device_id, installedDigest)
+    .run();
   const recorded = await repository.recordCommittedCredentialOperation({
     ownerId,
     deviceId: deviceA.device_id,
     purpose: "renewal",
     operationId,
     credentialDigest: installedDigest,
-    credentialRevision: 0,
+    credentialRevision: 1,
     recoveryKeyRevision: 0,
     readBackExpiresAt,
   });
   expect(recorded).toMatchObject({
     purpose: "renewal",
     operationId,
-    credentialRevision: 0,
+    credentialRevision: 1,
     expiresAt: readBackExpiresAt,
   });
   expect(
@@ -1201,7 +1470,7 @@ it("reads committed credential operations and retires expired reservations", asy
       purpose: "renewal",
       operationId,
       credentialDigest: installedDigest,
-      credentialRevision: 0,
+      credentialRevision: 1,
       recoveryKeyRevision: 0,
       readBackExpiresAt,
     }),
@@ -1210,61 +1479,54 @@ it("reads committed credential operations and retires expired reservations", asy
     repository.recordCommittedCredentialOperation({
       ownerId,
       deviceId: deviceA.device_id,
-      purpose: "renewal",
-      operationId,
-      credentialDigest: bytes(0x98, 32),
-      credentialRevision: 0,
+      purpose: "recovery",
+      operationId: b64url(bytes(0x98, 16)),
+      credentialDigest: installedDigest,
+      credentialRevision: 1,
       recoveryKeyRevision: 0,
       readBackExpiresAt,
     }),
   ).rejects.toMatchObject({ code: "credential_rotation_stale" });
-  await expect(
-    repository.recordCommittedCredentialOperation({
-      ownerId,
-      deviceId: deviceA.device_id,
-      purpose: "renewal",
-      operationId,
-      credentialDigest: installedDigest,
-      credentialRevision: 0,
-      recoveryKeyRevision: 0,
-      readBackExpiresAt: readBackExpiresAt + 1,
-    }),
-  ).rejects.toMatchObject({ code: "credential_rotation_stale" });
-
-  const expiringId = b64url(bytes(0x99, 16));
-  await repository.recordCommittedCredentialOperation({
-    ownerId,
-    deviceId: deviceA.device_id,
-    purpose: "recovery",
-    operationId: expiringId,
-    credentialDigest: installedDigest,
-    credentialRevision: 0,
-    recoveryKeyRevision: 0,
-    readBackExpiresAt: NOW + 1_000,
-  });
-  await env.DB.prepare(
-    "UPDATE device_credential_operations SET created_at = ?4, expires_at = ?2 WHERE device_id = ?1 AND operation_id = ?3",
-  )
-    .bind(deviceA.device_id, NOW - 1, expiringId, NOW - 2_000)
-    .run();
   expect(
     await repository.findCommittedCredentialOperation({
       ownerId,
       deviceId: deviceA.device_id,
       purpose: "recovery",
-      operationId: expiringId,
+      operationId: b64url(bytes(0x98, 16)),
     }),
   ).toBeNull();
   await expect(
     repository.recordCommittedCredentialOperation({
       ownerId,
       deviceId: deviceA.device_id,
-      purpose: "recovery",
-      operationId: expiringId,
+      purpose: "renewal",
+      operationId,
       credentialDigest: installedDigest,
-      credentialRevision: 0,
+      credentialRevision: 1,
       recoveryKeyRevision: 0,
-      readBackExpiresAt: NOW + 1_000,
+      readBackExpiresAt: readBackExpiresAt + 1,
+    }),
+  ).rejects.toMatchObject({ code: "credential_rotation_stale" });
+
+  const late = createDeviceRepository(env.DB, { now: () => NOW + 2_000 });
+  expect(
+    await late.findCommittedCredentialOperation({
+      ownerId,
+      deviceId: deviceA.device_id,
+      purpose: "renewal",
+      operationId,
+    }),
+  ).toBeNull();
+  await expect(
+    late.recordCommittedCredentialOperation({
+      ownerId,
+      deviceId: deviceA.device_id,
+      purpose: "renewal",
+      operationId,
+      credentialDigest: installedDigest,
+      credentialRevision: 1,
+      recoveryKeyRevision: 0,
+      readBackExpiresAt,
     }),
   ).rejects.toMatchObject({ code: "credential_rotation_stale" });
 
@@ -1295,9 +1557,9 @@ it("reads committed credential operations and retires expired reservations", asy
   ).toBeNull();
 
   await env.DB.prepare(
-    "UPDATE devices SET credential_revision = 1 WHERE device_id = ?1",
+    "UPDATE devices SET credential_revision = 2, credential_digest = ?2 WHERE device_id = ?1",
   )
-    .bind(deviceA.device_id)
+    .bind(deviceA.device_id, bytes(0x9b, 32))
     .run();
   expect(
     await repository.findCommittedCredentialOperation({
@@ -1314,7 +1576,7 @@ it("reads committed credential operations and retires expired reservations", asy
       purpose: "renewal",
       operationId,
       credentialDigest: installedDigest,
-      credentialRevision: 0,
+      credentialRevision: 1,
       recoveryKeyRevision: 0,
       readBackExpiresAt,
     }),
@@ -1500,6 +1762,7 @@ it("cleans only expired pairings, snapshots, staging rows, and operations", asyn
     "device_credential_operations",
     credentialOperationRow({
       operation_id: b64url(bytes(0x17, 16)),
+      credential_revision: 2,
       created_at: NOW,
       expires_at: NOW + 1_200_000,
     }),

@@ -1407,6 +1407,26 @@ it("enforces pairing, terminal, snapshot, candidate, challenge, and credential-l
     insertRow(
       "device_credential_operations",
       credentialOperationRow({
+        operation_id: b64url(bytes(0x85, 16)),
+        credential_revision: 0,
+      }),
+    ),
+  ).rejects.toThrow(/credential_operation_revision_range/u);
+  await expect(
+    insertRow(
+      "device_credential_operations",
+      credentialOperationRow({
+        purpose: "recovery",
+        operation_id: b64url(bytes(0x86, 16)),
+      }),
+    ),
+  ).rejects.toThrow(
+    /UNIQUE constraint failed: device_credential_operations.device_id, device_credential_operations.credential_revision/u,
+  );
+  await expect(
+    insertRow(
+      "device_credential_operations",
+      credentialOperationRow({
         operation_id: b64url(bytes(0x84, 16)),
         created_at: NOW,
         expires_at: NOW,

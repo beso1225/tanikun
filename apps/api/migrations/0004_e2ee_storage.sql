@@ -1013,7 +1013,7 @@ CREATE TABLE device_credential_operations (
   credential_revision INTEGER NOT NULL
     CONSTRAINT credential_operation_revision_range CHECK (
       typeof(credential_revision) = 'integer'
-      AND credential_revision BETWEEN 0 AND 9007199254740991
+      AND credential_revision BETWEEN 1 AND 9007199254740991
     ),
   recovery_key_revision INTEGER NOT NULL
     CONSTRAINT credential_operation_key_revision_range CHECK (
@@ -1036,6 +1036,11 @@ CREATE TABLE device_credential_operations (
 
 CREATE INDEX device_credential_operations_expiry
   ON device_credential_operations(expires_at);
+
+-- A confirmed renewal or recovery advances the installed credential exactly
+-- once, so only one committed operation can name a given revision.
+CREATE UNIQUE INDEX device_credential_operations_revision
+  ON device_credential_operations(device_id, credential_revision);
 
 -- Non-unique lookup index for the stored AES nonce history. The unique rule is
 -- the session ledger below; dev-bearer and Phase 5 rows may legitimately repeat
