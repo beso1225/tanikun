@@ -151,6 +151,11 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
     const results = await db.batch([
       db
         .prepare(
+          "SELECT 1 AS found FROM documents WHERE id = ?1 AND owner_id = ?2",
+        )
+        .bind(documentId, ownerId),
+      db
+        .prepare(
           "SELECT k.active_key_version, k.roster_hash, k.plaintext_cutoff_seq, k.plaintext_prefix_digest FROM document_key_state k JOIN documents d ON d.id = k.document_id WHERE k.document_id = ?1 AND d.owner_id = ?2",
         )
         .bind(documentId, ownerId),
@@ -161,8 +166,9 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         .bind(documentId, keyVersion, ownerId),
     ]);
     return {
-      keyState: results[0].results[0] ?? null,
-      epoch: results[1].results[0] ?? null,
+      owned: results[0].results[0] !== undefined,
+      keyState: results[1].results[0] ?? null,
+      epoch: results[2].results[0] ?? null,
     };
   }
 
@@ -307,6 +313,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         documentId,
         record.key_version,
       );
+      if (!epoch.owned) throw new SyncError("not_found");
       if (!epoch.epoch) throw new SyncError("epoch_unknown");
       if (epoch.epoch.closed_at !== null)
         throw new SyncError("epoch_superseded");
@@ -397,6 +404,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         documentId,
         record.key_version,
       );
+      if (!current.owned) throw new SyncError("not_found");
       if (existing) {
         // An exact historical row is a no-write read-back and survives the
         // epoch close.
@@ -450,7 +458,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         epoch: current.epoch,
         record,
         device,
-        requireActiveDevice: false,
+        requireActiveDevice: true,
       });
       const createdAt = requireTimestamp(now());
       let result;
@@ -500,7 +508,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
     // The caller checks the CAS result at casIndex; every later statement is
     // fenced to the new committed roster and the open epoch, so a failed CAS
     // leaves the set untouched. Wraps and memberships are composed by #206.
-    confirmationSetReplacementStatements({
+    async confirmationSetReplacementStatements({
       ownerId,
       documentId,
       keyVersion,
@@ -525,13 +533,38 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
           throw new SyncError("malformed_request");
         return record;
       });
+      const deviceIds = new Set(records.map((record) => record.device_id));
+      if (deviceIds.size !== records.length)
+        throw new SyncError("malformed_request");
       const updatedAt = requireTimestamp(now());
+      const current = await db
+        .prepare(
+          "SELECT k.roster_revision FROM document_key_state k JOIN documents d ON d.id = k.document_id WHERE k.document_id = ?1 AND d.owner_id = ?2 AND k.active_key_version = ?3",
+        )
+        .bind(documentId, ownerId, keyVersion)
+        .first();
+      if (!current) throw new SyncError("roster_mismatch");
+      const nextRosterRevision = current.roster_revision + 1;
       const statements = [
         db
           .prepare(
-            "UPDATE document_key_state SET roster_hash = ?3, updated_at = ?4 WHERE document_id = ?1 AND active_key_version = ?5 AND roster_hash = ?6 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?2) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?5 AND e.closed_at IS NULL)",
+            "UPDATE document_key_state SET roster_hash = ?3, roster_revision = ?7, updated_at = ?4 WHERE document_id = ?1 AND active_key_version = ?5 AND roster_hash = ?6 AND roster_revision = ?8 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?2) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?5 AND e.closed_at IS NULL)",
           )
-          .bind(documentId, ownerId, roster, updatedAt, keyVersion, expected),
+          .bind(
+            documentId,
+            ownerId,
+            roster,
+            updatedAt,
+            keyVersion,
+            expected,
+            nextRosterRevision,
+            current.roster_revision,
+          ),
+        db
+          .prepare(
+            "UPDATE document_epochs SET roster_hash = NULL WHERE document_id = ?1 AND key_version = ?2 AND NOT EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?2 AND k.roster_hash = ?3 AND k.roster_revision = ?4)",
+          )
+          .bind(documentId, keyVersion, roster, nextRosterRevision),
         db
           .prepare(
             "UPDATE document_epochs SET roster_hash = ?3 WHERE document_id = ?1 AND key_version = ?5 AND closed_at IS NULL AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?2) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?5 AND k.roster_hash = ?3)",
@@ -565,9 +598,21 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
               updatedAt,
               ownerId,
             ),
+          db
+            .prepare(
+              "UPDATE document_key_state SET roster_revision = NULL WHERE document_id = ?1 AND changes() <> 1",
+            )
+            .bind(documentId),
         );
       }
-      return { statements, casIndex: 0 };
+      statements.push(
+        db
+          .prepare(
+            "UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND (SELECT COUNT(*) FROM key_confirmations WHERE document_id = ?1 AND key_version = ?2 AND roster_hash = ?3) <> ?4",
+          )
+          .bind(documentId, keyVersion, roster, records.length),
+      );
+      return { statements, casIndex: 0, guardIndex: 1 };
     },
 
     async listConfirmations(ownerId, documentId, keyVersion) {

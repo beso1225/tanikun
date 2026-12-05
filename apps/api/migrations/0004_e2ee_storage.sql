@@ -99,6 +99,12 @@ CREATE TABLE devices (
       typeof(recovery_key_revision) = 'integer'
       AND recovery_key_revision BETWEEN 0 AND 9007199254740991
     ),
+  -- Identity of the committed renewal/recovery operation that installed the
+  -- current credential_revision. The row survives operation-row cleanup so a
+  -- different operation ID can never be recorded for the same installation.
+  last_credential_operation_id TEXT,
+  last_credential_operation_purpose TEXT,
+  last_credential_operation_expires_at INTEGER,
   created_at INTEGER NOT NULL
     CONSTRAINT device_created_at_range CHECK (
       typeof(created_at) = 'integer'
@@ -133,6 +139,21 @@ CREATE TABLE devices (
     ),
   CONSTRAINT device_grace_pair CHECK (
     (grace_credential_digest IS NULL) = (grace_expires_at IS NULL)
+  ),
+  CONSTRAINT device_last_credential_operation CHECK (
+    (
+      last_credential_operation_id IS NULL
+      AND last_credential_operation_purpose IS NULL
+      AND last_credential_operation_expires_at IS NULL
+    )
+    OR (
+      length(last_credential_operation_id) = 22
+      AND last_credential_operation_id NOT GLOB '*[^A-Za-z0-9_-]*'
+      AND last_credential_operation_purpose IN ('renewal', 'recovery')
+      AND typeof(last_credential_operation_expires_at) = 'integer'
+      AND last_credential_operation_expires_at BETWEEN 0 AND 9007199254740991
+      AND last_credential_operation_expires_at >= created_at
+    )
   ),
   CONSTRAINT device_state_timestamps CHECK (
     (
@@ -322,6 +343,14 @@ CREATE TABLE document_key_state (
   roster_hash BLOB NOT NULL
     CONSTRAINT key_state_roster_hash_shape CHECK (
       typeof(roster_hash) = 'blob' AND length(roster_hash) = 32
+    ),
+  -- Monotonic roster-generation marker. A roster CAS increments it, so a
+  -- transaction can prove its own write happened even when the proposed hash
+  -- equals the current value.
+  roster_revision INTEGER NOT NULL DEFAULT 0
+    CONSTRAINT key_state_roster_revision_range CHECK (
+      typeof(roster_revision) = 'integer'
+      AND roster_revision BETWEEN 0 AND 9007199254740991
     ),
   plaintext_cutoff_seq INTEGER NOT NULL
     CONSTRAINT key_state_cutoff_range CHECK (

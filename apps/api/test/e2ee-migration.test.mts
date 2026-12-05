@@ -331,6 +331,9 @@ it("creates the accepted Phase 6 column sets", async () => {
     "registration_recovery_digest",
     "credential_revision",
     "recovery_key_revision",
+    "last_credential_operation_id",
+    "last_credential_operation_purpose",
+    "last_credential_operation_expires_at",
     "created_at",
     "activated_at",
     "revoked_at",
@@ -340,6 +343,7 @@ it("creates the accepted Phase 6 column sets", async () => {
     "document_id",
     "active_key_version",
     "roster_hash",
+    "roster_revision",
     "plaintext_cutoff_seq",
     "plaintext_prefix_digest",
     "write_paused",
@@ -476,6 +480,37 @@ it("enforces every devices constraint", async () => {
     insertRow(
       "devices",
       deviceRow({
+        device_id: b64url(bytes(0x8b, 32)),
+        last_credential_operation_id: b64url(bytes(0x8c, 16)),
+      }),
+    ),
+  ).rejects.toThrow(/device_last_credential_operation/u);
+  await expect(
+    insertRow(
+      "devices",
+      deviceRow({
+        device_id: b64url(bytes(0x8d, 32)),
+        last_credential_operation_id: "short",
+        last_credential_operation_purpose: "renewal",
+        last_credential_operation_expires_at: NOW + 1,
+      }),
+    ),
+  ).rejects.toThrow(/device_last_credential_operation/u);
+  await expect(
+    insertRow(
+      "devices",
+      deviceRow({
+        device_id: b64url(bytes(0x8e, 32)),
+        last_credential_operation_id: b64url(bytes(0x8f, 16)),
+        last_credential_operation_purpose: "other",
+        last_credential_operation_expires_at: NOW + 1,
+      }),
+    ),
+  ).rejects.toThrow(/device_last_credential_operation/u);
+  await expect(
+    insertRow(
+      "devices",
+      deviceRow({
         device_id: b64url(bytes(0x76, 32)),
         grace_credential_digest: bytes(1, 32),
       }),
@@ -551,6 +586,12 @@ it("enforces document key-state constraints and sealed-prefix immutability", asy
   await expect(
     insertRow("document_key_state", keyStateRow({ plaintext_cutoff_seq: -1 })),
   ).rejects.toThrow(/key_state_cutoff_range/u);
+  await expect(
+    insertRow("document_key_state", keyStateRow({ roster_revision: -1 })),
+  ).rejects.toThrow(/key_state_roster_revision_range/u);
+  await expect(
+    insertRow("document_key_state", keyStateRow({ roster_revision: 1.5 })),
+  ).rejects.toThrow(/key_state_roster_revision_range/u);
   await expect(
     insertRow(
       "document_key_state",

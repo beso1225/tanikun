@@ -666,7 +666,7 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
             ),
           db
             .prepare(
-              "UPDATE document_key_state SET active_key_version = ?2, rotation_id = ?3, roster_hash = ?4, write_paused = 0, pending_cutover = 0, updated_at = ?5 WHERE document_id = ?1 AND active_key_version = ?6 AND rotation_id = ?7 AND roster_hash = ?8 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?9)",
+              "UPDATE document_key_state SET active_key_version = ?2, rotation_id = ?3, roster_hash = ?4, roster_revision = roster_revision + 1, write_paused = 0, pending_cutover = 0, updated_at = ?5 WHERE document_id = ?1 AND active_key_version = ?6 AND rotation_id = ?7 AND roster_hash = ?8 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?9)",
             )
             .bind(
               documentId,
