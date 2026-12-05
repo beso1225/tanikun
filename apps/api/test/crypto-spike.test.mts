@@ -380,7 +380,7 @@ it("rejects an unknown or future key version as an unsupported epoch", async () 
   });
 });
 
-it("detects a same-DEK, same-epoch nonce collision against stored D1 rows", async () => {
+it("rejects a same-DEK, same-epoch nonce collision through the Phase 6 index", async () => {
   const repository = await seeded();
   const documentKey = await createDocumentKey();
   const nonce = crypto.getRandomValues(new Uint8Array(12));
@@ -392,25 +392,19 @@ it("detects a same-DEK, same-epoch nonce collision against stored D1 rows", asyn
     plaintext: encoder.encode("second plaintext"),
   });
 
-  // The server keeps no nonce history, so both real ciphertexts are accepted.
-  // The client nonce counter and the cross-device per-epoch budget are the
-  // actual controls; this query is a detection mechanism only.
-  expect(
-    await repository.append("dev-alice", documentId, [first, second]),
-  ).toMatchObject({ cursor: 2 });
+  // #205 replaced the spike's detection query with a partial unique index, so a
+  // distinct change cannot reuse a stored (document, key_version, nonce).
+  await expect(
+    repository.append("dev-alice", documentId, [first, second]),
+  ).rejects.toMatchObject({ code: "nonce_reuse" });
 
   const rows = await env.DB.prepare(
     "SELECT change_id FROM changes WHERE document_id = ?1 AND key_version = ?2 AND nonce = ?3 ORDER BY seq",
   )
     .bind(documentId, 1, nonce)
     .all();
-  expect(rows.results.map((row) => row.change_id)).toEqual([
-    changeId,
-    otherChangeId,
-  ]);
-  // #204 should surface a stable `nonce_reuse` code if it ever adds this check.
-  // The spike adds no product query, index, or migration.
-  expect(rows.results).toHaveLength(2);
+  // The whole append batch rolls back, so the first envelope is not stored.
+  expect(rows.results).toEqual([]);
 });
 
 it("persists a wrong key, a ciphertext mutation, and a tag mutation without decrypting", async () => {
