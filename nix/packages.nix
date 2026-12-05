@@ -111,7 +111,7 @@ let
       moon check --frozen --target js --deny-warn
       moon test --frozen --target js --deny-warn -p beso1225/tanikun-web/app -p beso1225/tanikun-web/cmd/browser
       moon build --frozen --target js --release --deny-warn
-      node --test tests/integration/planner-record-reader.test.mjs tests/integration/moonbit-export.test.mjs tests/integration/tailwind.test.mjs tests/integration/planner-document.test.mjs tests/integration/persistence.test.mjs tests/integration/auth-client.test.mjs tests/integration/auth-state.test.mjs tests/integration/auth-persistence.test.mjs tests/integration/sync-transport.test.mjs tests/integration/sync-coordinator.test.mjs tests/integration/sync-account-fence.test.mjs
+      node --test tests/integration/planner-record-reader.test.mjs tests/integration/moonbit-export.test.mjs tests/integration/tailwind.test.mjs tests/integration/planner-document.test.mjs tests/integration/persistence.test.mjs tests/integration/auth-client.test.mjs tests/integration/auth-state.test.mjs tests/integration/auth-persistence.test.mjs tests/integration/sync-transport.test.mjs tests/integration/sync-coordinator.test.mjs tests/integration/sync-account-fence.test.mjs tests/integration/e2ee-contract.test.mjs
     '';
     installPhase = ''
       mkdir -p "$out"
@@ -137,7 +137,7 @@ let
       moon fmt --check
       moon check --frozen --target js --deny-warn
       moon test --frozen --target js --deny-warn -p beso1225/tanikun-api
-      node --test tests/integration/moonbit-export.test.mjs tests/integration/parse-jsonc.test.mjs tests/integration/deployment-config.test.mjs
+      node --test tests/integration/moonbit-export.test.mjs tests/integration/parse-jsonc.test.mjs tests/integration/deployment-config.test.mjs tests/integration/e2ee-contract.test.mjs
     '';
     # Keep the bridge's relative imports intact. The WebAuthn verifier and the
     # Phase 5 API entry are bundled into self-contained ESM files so the release

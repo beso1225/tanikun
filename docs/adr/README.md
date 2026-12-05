@@ -17,6 +17,7 @@
 | [0013](0013-http-sync-protocol.md)                        | Exchange opaque changes through a versioned HTTP sync log                | accepted |
 | [0014](0014-local-development-auth.md)                    | Restrict temporary sync identities to local development                  | accepted |
 | [0015](0015-passkey-session-account-boundary.md)          | Use passkey accounts and opaque cookie sessions at one HTTPS origin      | accepted |
+| [0016](0016-phase-6-e2ee.md)                              | Encrypt document changes with epoch keys and approved device enrollment  | accepted |
 
 ADR-0013 and ADR-0014 are implemented. The
 [Phase 4 results](../PHASE_4_RESULTS.md) record the implementation evidence and
@@ -25,5 +26,9 @@ local-development limits.
 ADR-0015 governs the implemented Phase 5 account and session boundary.
 The [Phase 5 results](../PHASE_5_RESULTS.md) record verification and release
 limits. ADR-0014 remains current for the separate local-bearer mode.
+
+ADR-0016 governs the Phase 6 encryption, document-key, device-enrollment, and
+epoch contracts. The [Phase 6 contract](../PHASE_6.md) holds the state, error,
+limit, and test matrices. Its implementation issues are #205 through #213.
 
 See the [documentation index](../README.md) for current contracts.
