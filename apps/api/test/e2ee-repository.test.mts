@@ -1367,6 +1367,17 @@ it("replaces the active confirmation set through the guarded helper", async () =
   await seededEpochOne();
   await createDevice({ device: deviceB });
   const repository = sideRecordRepository();
+  expect(
+    await repository.putMembership(
+      ownerId,
+      documentId,
+      membershipFor(deviceB, {
+        role: "rotation",
+        approver_device_id: deviceA.device_id,
+        mac: b64url(bytes(0xc6, 32)),
+      }),
+    ),
+  ).toMatchObject({ device_id: deviceB.device_id, role: "rotation" });
   const rosterHash = digestText(0x44);
   const confirmations = [
     confirmationFor(deviceA, {
@@ -1380,7 +1391,7 @@ it("replaces the active confirmation set through the guarded helper", async () =
       rosterHash,
       cutoff: 3,
       prefixDigest: digestText(0x22),
-      context: "enrollment",
+      context: "rotation",
       mac: b64url(bytes(0xc8, 32)),
     }),
   ];
@@ -1430,7 +1441,7 @@ it("replaces the active confirmation set through the guarded helper", async () =
     ],
   });
   await expect(env.DB.batch(staleSame.statements)).rejects.toThrow(
-    /NOT NULL constraint failed: document_epochs\.roster_hash/u,
+    /NOT NULL constraint failed: document_key_state\.roster_revision/u,
   );
   expect(await keyStateRepository().readKeyState(ownerId, documentId)).toEqual(
     priorState,
@@ -1459,7 +1470,7 @@ it("replaces the active confirmation set through the guarded helper", async () =
     ],
   });
   await expect(env.DB.batch(stale.statements)).rejects.toThrow(
-    /NOT NULL constraint failed: document_epochs\.roster_hash/u,
+    /NOT NULL constraint failed: document_key_state\.roster_revision/u,
   );
   expect(await repository.listConfirmations(ownerId, documentId, 1)).toEqual(
     confirmations,
@@ -1484,7 +1495,7 @@ it("replaces the active confirmation set through the guarded helper", async () =
         rosterHash: partialRoster,
         cutoff: 3,
         prefixDigest: digestText(0x24),
-        context: "enrollment",
+        context: "rotation",
         mac: b64url(bytes(0xcb, 32)),
       }),
     ],
@@ -1500,6 +1511,131 @@ it("replaces the active confirmation set through the guarded helper", async () =
   );
   expect(await repository.listConfirmations(ownerId, documentId, 1)).toEqual(
     confirmations,
+  );
+
+  // Two batches prepared from the same revision and targeting the same proposed
+  // hash. The first commits; the second must abort on its own zero-row CAS.
+  const concurrentRoster = digestText(0x47);
+  const concurrentConfirmations = [
+    confirmationFor(deviceA, {
+      rosterHash: concurrentRoster,
+      cutoff: 3,
+      prefixDigest: digestText(0x22),
+      context: "self",
+      mac: b64url(bytes(0xcc, 32)),
+    }),
+    confirmationFor(deviceB, {
+      rosterHash: concurrentRoster,
+      cutoff: 3,
+      prefixDigest: digestText(0x22),
+      context: "rotation",
+      mac: b64url(bytes(0xcd, 32)),
+    }),
+  ];
+  const winner = await repository.confirmationSetReplacementStatements({
+    ownerId,
+    documentId,
+    keyVersion: 1,
+    expectedRosterHash: rosterHash,
+    rosterHash: concurrentRoster,
+    confirmations: concurrentConfirmations,
+  });
+  const loser = await repository.confirmationSetReplacementStatements({
+    ownerId,
+    documentId,
+    keyVersion: 1,
+    expectedRosterHash: rosterHash,
+    rosterHash: concurrentRoster,
+    confirmations: concurrentConfirmations,
+  });
+  await env.DB.batch(winner.statements);
+  const winnerState = await keyStateRepository().readKeyState(
+    ownerId,
+    documentId,
+  );
+  const winnerEpoch = await keyStateRepository().readEpoch(
+    ownerId,
+    documentId,
+    1,
+  );
+  const winnerSet = await repository.listConfirmations(ownerId, documentId, 1);
+  await expect(env.DB.batch(loser.statements)).rejects.toThrow(
+    /NOT NULL constraint failed: document_key_state\.roster_revision/u,
+  );
+  expect(await keyStateRepository().readKeyState(ownerId, documentId)).toEqual(
+    winnerState,
+  );
+  expect(await keyStateRepository().readEpoch(ownerId, documentId, 1)).toEqual(
+    winnerEpoch,
+  );
+  expect(await repository.listConfirmations(ownerId, documentId, 1)).toEqual(
+    winnerSet,
+  );
+
+  const omittedRoster = digestText(0x48);
+  const omitted = await repository.confirmationSetReplacementStatements({
+    ownerId,
+    documentId,
+    keyVersion: 1,
+    expectedRosterHash: concurrentRoster,
+    rosterHash: omittedRoster,
+    confirmations: [
+      confirmationFor(deviceA, {
+        rosterHash: omittedRoster,
+        cutoff: 3,
+        prefixDigest: digestText(0x22),
+        context: "self",
+        mac: b64url(bytes(0xce, 32)),
+      }),
+    ],
+  });
+  await expect(env.DB.batch(omitted.statements)).rejects.toThrow(
+    /NOT NULL constraint failed: document_key_state\.updated_at/u,
+  );
+  expect(await keyStateRepository().readKeyState(ownerId, documentId)).toEqual(
+    winnerState,
+  );
+  expect(await repository.listConfirmations(ownerId, documentId, 1)).toEqual(
+    winnerSet,
+  );
+
+  const substituteDevice = {
+    device_id: b64url(bytes(0xcf, 32)),
+    public_key: deviceC.public_key,
+  };
+  await createDevice({ device: substituteDevice });
+  const substitutedRoster = digestText(0x49);
+  const substituted = await repository.confirmationSetReplacementStatements({
+    ownerId,
+    documentId,
+    keyVersion: 1,
+    expectedRosterHash: concurrentRoster,
+    rosterHash: substitutedRoster,
+    confirmations: [
+      confirmationFor(deviceA, {
+        rosterHash: substitutedRoster,
+        cutoff: 3,
+        prefixDigest: digestText(0x22),
+        context: "self",
+        mac: b64url(bytes(0xd0, 32)),
+      }),
+      confirmationFor(substituteDevice, {
+        rosterHash: substitutedRoster,
+        cutoff: 3,
+        prefixDigest: digestText(0x22),
+        context: "enrollment",
+        mac: b64url(bytes(0xd1, 32)),
+      }),
+    ],
+  });
+  await expect(env.DB.batch(substituted.statements)).rejects.toThrow(
+    /NOT NULL constraint failed: document_key_state\.updated_at/u,
+  );
+  expect(await keyStateRepository().readKeyState(ownerId, documentId)).toEqual(
+    winnerState,
+  );
+  expect(await repository.listConfirmations(ownerId, documentId, 1)).toEqual(
+    winnerSet,
   );
 });
 
@@ -1555,6 +1691,7 @@ it("binds committed credential operations to the candidate installation", async 
     purpose: "renewal",
     operationId: wrongOperationId,
     sessionDigest,
+    expectedCandidateDigest: newDigest,
     expectedCredentialRevision: 0,
     expectedRecoveryKeyRevision: 0,
     credentialExpiresAt: NOW + 31_536_000_000,
@@ -1573,12 +1710,40 @@ it("binds committed credential operations to the candidate installation", async 
   ).toEqual({ credential_revision: 0, last_credential_operation_id: null });
   expect(await countRows("device_credential_candidates")).toBe(1);
 
+  const wrongDigestInstall =
+    repository.credentialCandidateInstallationStatements({
+      ownerId,
+      deviceId: deviceA.device_id,
+      purpose: "renewal",
+      operationId,
+      sessionDigest,
+      expectedCandidateDigest: bytes(0xaa, 32),
+      expectedCredentialRevision: 0,
+      expectedRecoveryKeyRevision: 0,
+      credentialExpiresAt: NOW + 31_536_000_000,
+      graceExpiresAt: NOW + 600_000,
+      readBackExpiresAt,
+    });
+  await expect(env.DB.batch(wrongDigestInstall.statements)).rejects.toThrow(
+    /NOT NULL constraint failed: devices\.credential_revision/u,
+  );
+  expect(
+    await env.DB.prepare(
+      "SELECT credential_revision, last_credential_operation_id FROM devices WHERE device_id = ?1",
+    )
+      .bind(deviceA.device_id)
+      .first(),
+  ).toEqual({ credential_revision: 0, last_credential_operation_id: null });
+  expect(await countRows("device_credential_candidates")).toBe(1);
+  expect(await countRows("device_credential_operations")).toBe(0);
+
   const install = repository.credentialCandidateInstallationStatements({
     ownerId,
     deviceId: deviceA.device_id,
     purpose: "renewal",
     operationId,
     sessionDigest,
+    expectedCandidateDigest: newDigest,
     expectedCredentialRevision: 0,
     expectedRecoveryKeyRevision: 0,
     credentialExpiresAt: NOW + 31_536_000_000,
@@ -1735,6 +1900,7 @@ it("binds committed credential operations to the candidate installation", async 
     purpose: "renewal",
     operationId: wrongOperationId,
     sessionDigest: sessionDigestTwo,
+    expectedCandidateDigest: newDigestTwo,
     expectedCredentialRevision: 1,
     expectedRecoveryKeyRevision: 0,
     credentialExpiresAt: NOW + 31_536_000_000,

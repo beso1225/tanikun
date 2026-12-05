@@ -511,6 +511,28 @@ it("enforces every devices constraint", async () => {
     insertRow(
       "devices",
       deviceRow({
+        device_id: b64url(bytes(0x90, 32)),
+        last_credential_operation_id: null,
+        last_credential_operation_purpose: "renewal",
+        last_credential_operation_expires_at: NOW + 1,
+      }),
+    ),
+  ).rejects.toThrow(/device_last_credential_operation/u);
+  await expect(
+    insertRow(
+      "devices",
+      deviceRow({
+        device_id: b64url(bytes(0x91, 32)),
+        last_credential_operation_id: b64url(bytes(0x92, 16)),
+        last_credential_operation_purpose: null,
+        last_credential_operation_expires_at: NOW + 1,
+      }),
+    ),
+  ).rejects.toThrow(/device_last_credential_operation/u);
+  await expect(
+    insertRow(
+      "devices",
+      deviceRow({
         device_id: b64url(bytes(0x76, 32)),
         grace_credential_digest: bytes(1, 32),
       }),

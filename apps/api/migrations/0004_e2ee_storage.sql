@@ -147,7 +147,9 @@ CREATE TABLE devices (
       AND last_credential_operation_expires_at IS NULL
     )
     OR (
-      length(last_credential_operation_id) = 22
+      last_credential_operation_id IS NOT NULL
+      AND last_credential_operation_purpose IS NOT NULL
+      AND length(last_credential_operation_id) = 22
       AND last_credential_operation_id NOT GLOB '*[^A-Za-z0-9_-]*'
       AND last_credential_operation_purpose IN ('renewal', 'recovery')
       AND typeof(last_credential_operation_expires_at) = 'integer'

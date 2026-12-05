@@ -229,6 +229,7 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       purpose,
       operationId,
       sessionDigest,
+      expectedCandidateDigest,
       expectedCredentialRevision,
       expectedRecoveryKeyRevision,
       credentialExpiresAt,
@@ -240,6 +241,10 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
         throw new SyncError("malformed_request");
       requireOperationId(operationId);
       const session = requireDigestBytes(sessionDigest, "session_digest");
+      const candidateDigest = requireDigestBytes(
+        expectedCandidateDigest,
+        "candidate_digest",
+      );
       if (
         !Number.isSafeInteger(expectedCredentialRevision) ||
         expectedCredentialRevision < 0 ||
@@ -261,7 +266,7 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       const statements = [
         db
           .prepare(
-            "UPDATE devices SET credential_digest = (SELECT c.credential_digest FROM device_credential_candidates c WHERE c.device_id = ?1 AND c.purpose = ?5 AND c.operation_id = ?6), grace_credential_digest = credential_digest, grace_expires_at = ?9, credential_expires_at = ?10, credential_revision = credential_revision + 1, last_credential_operation_id = ?6, last_credential_operation_purpose = ?5, last_credential_operation_expires_at = ?11 WHERE device_id = ?1 AND owner_id = ?2 AND credential_revision = ?3 AND recovery_key_revision = ?4 AND EXISTS (SELECT 1 FROM device_credential_candidates c WHERE c.device_id = ?1 AND c.purpose = ?5 AND c.operation_id = ?6 AND c.credential_revision = ?3 AND c.recovery_key_revision = ?4 AND c.session_digest = ?7 AND c.expires_at > ?8)",
+            "UPDATE devices SET credential_digest = ?12, grace_credential_digest = credential_digest, grace_expires_at = ?9, credential_expires_at = ?10, credential_revision = credential_revision + 1, last_credential_operation_id = ?6, last_credential_operation_purpose = ?5, last_credential_operation_expires_at = ?11 WHERE device_id = ?1 AND owner_id = ?2 AND credential_revision = ?3 AND recovery_key_revision = ?4 AND EXISTS (SELECT 1 FROM device_credential_candidates c WHERE c.device_id = ?1 AND c.purpose = ?5 AND c.operation_id = ?6 AND c.credential_digest = ?12 AND c.credential_revision = ?3 AND c.recovery_key_revision = ?4 AND c.session_digest = ?7 AND c.expires_at > ?8)",
           )
           .bind(
             deviceId,
@@ -275,6 +280,7 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
             graceExpiry,
             credentialExpiry,
             readBackExpiry,
+            candidateDigest,
           ),
         db
           .prepare(

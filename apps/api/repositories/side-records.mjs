@@ -503,11 +503,12 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       return confirmationWire(stored);
     },
 
-    // Guarded statements for issue #206 to replace the active roster hash and
-    // its complete confirmation set in the caller's activation/rotation batch.
-    // The caller checks the CAS result at casIndex; every later statement is
-    // fenced to the new committed roster and the open epoch, so a failed CAS
-    // leaves the set untouched. Wraps and memberships are composed by #206.
+    // Guarded statements for issue #206 to replace the active roster hash, the
+    // epoch roster, and the complete confirmation set in the caller's
+    // activation/rotation batch. The caller must write the proposed
+    // device_memberships first; the final guard requires the confirmation
+    // device set to equal that membership set. The CAS zero-row assertion at
+    // guardIndex aborts the batch immediately. Wraps are composed by #206.
     async confirmationSetReplacementStatements({
       ownerId,
       documentId,
@@ -562,6 +563,11 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
           ),
         db
           .prepare(
+            "UPDATE document_key_state SET roster_revision = NULL WHERE document_id = ?1 AND changes() = 0",
+          )
+          .bind(documentId),
+        db
+          .prepare(
             "UPDATE document_epochs SET roster_hash = NULL WHERE document_id = ?1 AND key_version = ?2 AND NOT EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?2 AND k.roster_hash = ?3 AND k.roster_revision = ?4)",
           )
           .bind(documentId, keyVersion, roster, nextRosterRevision),
@@ -608,7 +614,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       statements.push(
         db
           .prepare(
-            "UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND (SELECT COUNT(*) FROM key_confirmations WHERE document_id = ?1 AND key_version = ?2 AND roster_hash = ?3) <> ?4",
+            "UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND ((SELECT COUNT(*) FROM key_confirmations WHERE document_id = ?1 AND key_version = ?2 AND roster_hash = ?3) <> ?4 OR EXISTS (SELECT 1 FROM device_memberships m WHERE m.document_id = ?1 AND m.key_version = ?2 AND NOT EXISTS (SELECT 1 FROM key_confirmations c WHERE c.document_id = ?1 AND c.key_version = ?2 AND c.device_id = m.device_id)) OR EXISTS (SELECT 1 FROM key_confirmations c WHERE c.document_id = ?1 AND c.key_version = ?2 AND NOT EXISTS (SELECT 1 FROM device_memberships m WHERE m.document_id = ?1 AND m.key_version = ?2 AND m.device_id = c.device_id)))",
           )
           .bind(documentId, keyVersion, roster, records.length),
       );
