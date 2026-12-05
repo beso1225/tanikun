@@ -21,6 +21,16 @@ function databaseError(error) {
   if (detail.includes("CHECK constraint failed: sync_sequence_range")) {
     return new SyncError("sequence_exhausted");
   }
+  // The Phase 6 partial unique index is a schema invariant in both modes, so a
+  // dev-bearer AES collision is still reported as the same storage conflict.
+  if (
+    detail.includes(
+      "UNIQUE constraint failed: changes.document_id, changes.key_version, changes.nonce",
+    ) ||
+    detail.includes("changes_aes_nonce_unique")
+  ) {
+    return new SyncError("nonce_reuse");
+  }
   return new SyncError("temporarily_unavailable");
 }
 
@@ -29,10 +39,21 @@ function requireOwner(ownerId) {
     throw new SyncError("unauthorized");
 }
 
+// Two append policies share one sequence, gap, duplicate, conflict, and batch
+// implementation. The default dev-bearer policy is the unchanged Phase 4/5
+// path. The session policy adds the Phase 6 key-state, pause, epoch, nonce, and
+// budget rules in the contract's exact precedence; it never runs in dev-bearer.
 export function createChangeRepository(
   db,
-  { newDocumentId = () => crypto.randomUUID(), now = Date.now } = {},
+  {
+    newDocumentId = () => crypto.randomUUID(),
+    now = Date.now,
+    mode = "dev_bearer",
+  } = {},
 ) {
+  if (mode !== "dev_bearer" && mode !== "session")
+    throw new TypeError("unsupported sync append mode");
+  const sessionPolicy = mode === "session";
   async function owned(ownerId, documentId) {
     requireOwner(ownerId);
     requireDocumentId(documentId);
@@ -124,13 +145,77 @@ export function createChangeRepository(
           )
           .bind(documentId, ownerId),
       ];
+      if (sessionPolicy) {
+        // Session mode is read-only until key state exists. This guard precedes
+        // the duplicate, conflict, pause, epoch, and nonce checks, so a legacy
+        // none replay is key_not_initialized too. The sentinel NULL aborts the
+        // whole batch and is mapped to the protocol code below.
+        statements.push(
+          db
+            .prepare(
+              "UPDATE documents SET created_at = NULL WHERE id = ?1 AND owner_id = ?2 AND NOT EXISTS (SELECT 1 FROM document_key_state WHERE document_id = ?1)",
+            )
+            .bind(documentId, ownerId),
+        );
+      }
+      const acceptedIndexes = [];
       for (const { wire, payload, nonce, canonical } of validated) {
+        // A different envelope for a committed change id wins over every
+        // session policy error, including a retired-epoch mismatch.
         statements.push(
           db
             .prepare(
               `UPDATE changes SET envelope = NULL WHERE ${scoped} AND change_id = ?3 AND envelope != ?4`,
             )
             .bind(documentId, ownerId, wire.change_id, canonical),
+        );
+        if (sessionPolicy) {
+          // Every guard below is skipped for a byte-equal duplicate because the
+          // change id already exists. That is the contract's no-write duplicate
+          // precedence at any epoch, including a retired epoch and a paused
+          // document.
+          const notDuplicate =
+            "NOT EXISTS (SELECT 1 FROM changes WHERE document_id = ?1 AND change_id = ?3)";
+          statements.push(
+            db
+              .prepare(
+                `UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND ?4 = 'none' AND ${notDuplicate}`,
+              )
+              .bind(documentId, ownerId, wire.change_id, wire.crypto_algorithm),
+            db
+              .prepare(
+                `UPDATE document_key_state SET write_paused = NULL WHERE document_id = ?1 AND write_paused = 1 AND ${notDuplicate}`,
+              )
+              .bind(documentId, ownerId, wire.change_id),
+            db
+              .prepare(
+                `UPDATE document_key_state SET roster_hash = NULL WHERE document_id = ?1 AND ${notDuplicate} AND (?4 > active_key_version OR NOT EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?4))`,
+              )
+              .bind(documentId, ownerId, wire.change_id, wire.key_version),
+            db
+              .prepare(
+                `UPDATE document_key_state SET pending_cutover = NULL WHERE document_id = ?1 AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?4 AND e.closed_at IS NOT NULL) AND ${notDuplicate}`,
+              )
+              .bind(documentId, ownerId, wire.change_id, wire.key_version),
+            db
+              .prepare(
+                `UPDATE changes SET payload = NULL WHERE document_id = ?1 AND crypto_alg = 'AES-256-GCM' AND key_version = ?4 AND nonce = ?5 AND change_id != ?3`,
+              )
+              .bind(
+                documentId,
+                ownerId,
+                wire.change_id,
+                wire.key_version,
+                nonce,
+              ),
+            db
+              .prepare(
+                `UPDATE document_epochs SET change_count = change_count + 1 WHERE document_id = ?1 AND key_version = ?4 AND closed_at IS NULL AND ${notDuplicate}`,
+              )
+              .bind(documentId, ownerId, wire.change_id, wire.key_version),
+          );
+        }
+        statements.push(
           db
             .prepare(
               "UPDATE documents SET last_seq = last_seq + 1 WHERE id = ?1 AND owner_id = ?2 AND NOT EXISTS (SELECT 1 FROM changes WHERE document_id = ?1 AND change_id = ?3)",
@@ -151,6 +236,9 @@ export function createChangeRepository(
               canonical,
               now(),
             ),
+        );
+        acceptedIndexes.push(statements.length);
+        statements.push(
           db
             .prepare(
               `SELECT change_id, seq AS server_sequence FROM changes WHERE ${scoped} AND change_id = ?3`,
@@ -171,18 +259,68 @@ export function createChangeRepository(
         if (!last) throw new SyncError("not_found");
         return {
           document_id: documentId,
-          accepted: validated.map(
-            (_, index) => results[4 + index * 4].results[0],
-          ),
+          accepted: acceptedIndexes.map((index) => results[index].results[0]),
           cursor: last.last_seq,
         };
       } catch (error) {
+        if (error instanceof SyncError) throw error;
         const detail = `${error?.message ?? ""} ${error?.cause?.message ?? ""}`;
         if (detail.includes("NOT NULL constraint failed: documents.last_seq")) {
           const document = await owned(ownerId, documentId);
           throw new SyncError("log_gap", document.last_seq);
         }
-        throw databaseError(error);
+        if (sessionPolicy) {
+          if (
+            detail.includes("NOT NULL constraint failed: documents.created_at")
+          )
+            throw new SyncError("key_not_initialized");
+          if (
+            detail.includes(
+              "NOT NULL constraint failed: document_key_state.updated_at",
+            )
+          )
+            throw new SyncError("plaintext_not_allowed");
+          if (
+            detail.includes(
+              "NOT NULL constraint failed: document_key_state.write_paused",
+            )
+          )
+            throw new SyncError("write_paused");
+          if (
+            detail.includes(
+              "NOT NULL constraint failed: document_key_state.roster_hash",
+            )
+          )
+            throw new SyncError("epoch_unknown");
+          if (
+            detail.includes(
+              "NOT NULL constraint failed: document_key_state.pending_cutover",
+            )
+          )
+            throw new SyncError("epoch_superseded");
+          if (detail.includes("NOT NULL constraint failed: changes.payload"))
+            throw new SyncError("nonce_reuse");
+          if (
+            detail.includes(
+              "CHECK constraint failed: epoch_change_count_budget",
+            )
+          )
+            throw new SyncError("epoch_budget_exhausted");
+        }
+        if (
+          detail.includes(
+            "UNIQUE constraint failed: changes.document_id, changes.key_version, changes.nonce",
+          ) ||
+          detail.includes("changes_aes_nonce_unique")
+        )
+          throw new SyncError("nonce_reuse");
+        if (detail.includes("NOT NULL constraint failed: changes.envelope")) {
+          throw new SyncError("change_conflict");
+        }
+        if (detail.includes("CHECK constraint failed: sync_sequence_range")) {
+          throw new SyncError("sequence_exhausted");
+        }
+        throw new SyncError("temporarily_unavailable");
       }
     },
 
@@ -299,4 +437,10 @@ export function createChangeRepository(
       }
     },
   };
+}
+
+// Session-mode append repository. The HTTP layer selects this policy only after
+// its Phase 6 gate is implemented; dev-bearer keeps createChangeRepository.
+export function createSessionChangeRepository(db, options = {}) {
+  return createChangeRepository(db, { ...options, mode: "session" });
 }
