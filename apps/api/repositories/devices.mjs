@@ -4,6 +4,7 @@ import {
   deviceRecord,
   requireDeviceId,
   requireDigestBytes,
+  requireOperationId,
   requirePublicKey,
   requireTimestamp,
   storageError,
@@ -18,6 +19,19 @@ function samePublicKey(row, publicKey) {
     row.public_key_x === publicKey.x &&
     row.public_key_y === publicKey.y
   );
+}
+
+function credentialOperationRecord(row) {
+  return {
+    deviceId: row.device_id,
+    purpose: row.purpose,
+    operationId: row.operation_id,
+    credentialDigest: new Uint8Array(row.credential_digest),
+    credentialRevision: row.credential_revision,
+    recoveryKeyRevision: row.recovery_key_revision,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+  };
 }
 
 export function createDeviceRepository(db, { now = Date.now } = {}) {
@@ -108,13 +122,17 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
           throw new SyncError("device_key_conflict");
         return deviceRecord(existing);
       }
+      const user = await db
+        .prepare("SELECT 1 AS found FROM users WHERE id = ?1")
+        .bind(ownerId)
+        .first();
+      if (!user) throw new SyncError("not_found");
       const count = await db
         .prepare(
           "SELECT COUNT(*) AS count FROM devices WHERE owner_id = ?1 AND state <> 'revoked'",
         )
         .bind(ownerId)
         .first();
-      if (!count) throw new SyncError("not_found");
       if (count.count >= E2EE_STORAGE_LIMITS.maxDevices)
         throw new SyncError("device_limit_exceeded");
       throw new SyncError("temporarily_unavailable");
@@ -187,6 +205,130 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
         .run();
       const row = await requireDevice(ownerId, deviceId);
       return { updated: result.meta.changes === 1, device: deviceRecord(row) };
+    },
+    // Durable committed renewal/recovery operation identity. The pending
+    // candidate slot can be replaced or expire; this ledger keeps the exact
+    // installed operation id bound to its purpose, credential digest, installed
+    // revisions, and read-back deadline. Lifecycle transitions remain #207.
+    async recordCommittedCredentialOperation({
+      ownerId,
+      deviceId,
+      purpose,
+      operationId,
+      credentialDigest,
+      credentialRevision,
+      recoveryKeyRevision,
+      readBackExpiresAt,
+    }) {
+      requireDeviceId(deviceId);
+      if (purpose !== "renewal" && purpose !== "recovery")
+        throw new SyncError("malformed_request");
+      requireOperationId(operationId);
+      const digest = requireDigestBytes(credentialDigest, "credential_digest");
+      if (
+        !Number.isSafeInteger(credentialRevision) ||
+        credentialRevision < 0 ||
+        !Number.isSafeInteger(recoveryKeyRevision) ||
+        recoveryKeyRevision < 0
+      )
+        throw new SyncError("malformed_request");
+      const createdAt = requireTimestamp(now());
+      const expiresAt = requireTimestamp(readBackExpiresAt);
+      if (expiresAt <= createdAt) throw new SyncError("malformed_request");
+      await requireDevice(ownerId, deviceId);
+      const columns =
+        "device_id, purpose, operation_id, credential_digest, credential_revision, recovery_key_revision, created_at, expires_at";
+      let results;
+      try {
+        results = await db.batch([
+          db
+            .prepare(
+              "INSERT INTO device_credential_operations (device_id, purpose, operation_id, credential_digest, credential_revision, recovery_key_revision, created_at, expires_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?1 AND v.owner_id = ?9)",
+            )
+            .bind(
+              deviceId,
+              purpose,
+              operationId,
+              digest,
+              credentialRevision,
+              recoveryKeyRevision,
+              createdAt,
+              expiresAt,
+              ownerId,
+            ),
+          db
+            .prepare(
+              `SELECT ${columns} FROM device_credential_operations WHERE device_id = ?1 AND purpose = ?2 AND operation_id = ?3`,
+            )
+            .bind(deviceId, purpose, operationId),
+        ]);
+      } catch (error) {
+        const detail = `${error?.message ?? ""} ${error?.cause?.message ?? ""}`;
+        if (
+          !detail.includes(
+            "UNIQUE constraint failed: device_credential_operations",
+          )
+        )
+          throw storageError(error);
+        const existing = await db
+          .prepare(
+            `SELECT ${columns} FROM device_credential_operations WHERE device_id = ?1 AND purpose = ?2 AND operation_id = ?3`,
+          )
+          .bind(deviceId, purpose, operationId)
+          .first();
+        if (!existing) throw storageError(error);
+        const same =
+          existing.credential_digest.length === digest.length &&
+          existing.credential_digest.every(
+            (byte, index) => byte === digest[index],
+          ) &&
+          existing.credential_revision === credentialRevision &&
+          existing.recovery_key_revision === recoveryKeyRevision;
+        if (!same) throw new SyncError("credential_rotation_stale");
+        return credentialOperationRecord(existing);
+      }
+      if (results[0].meta.changes === 1)
+        return credentialOperationRecord(results[1].results[0]);
+      const existing = results[1].results[0];
+      if (!existing) throw new SyncError("not_found");
+      const same =
+        existing.credential_digest.length === digest.length &&
+        existing.credential_digest.every(
+          (byte, index) => byte === digest[index],
+        ) &&
+        existing.credential_revision === credentialRevision &&
+        existing.recovery_key_revision === recoveryKeyRevision;
+      if (!same) throw new SyncError("credential_rotation_stale");
+      return credentialOperationRecord(existing);
+    },
+
+    async findCommittedCredentialOperation({
+      ownerId,
+      deviceId,
+      purpose,
+      operationId,
+    }) {
+      requireDeviceId(deviceId);
+      requireOperationId(operationId);
+      if (purpose !== "renewal" && purpose !== "recovery")
+        throw new SyncError("malformed_request");
+      const row = await db
+        .prepare(
+          "SELECT o.device_id, o.purpose, o.operation_id, o.credential_digest, o.credential_revision, o.recovery_key_revision, o.created_at, o.expires_at FROM device_credential_operations o JOIN devices v ON v.device_id = o.device_id WHERE o.device_id = ?1 AND v.owner_id = ?2 AND o.purpose = ?3 AND o.operation_id = ?4",
+        )
+        .bind(deviceId, ownerId, purpose, operationId)
+        .first();
+      if (!row) return null;
+      return {
+        deviceId: row.device_id,
+        purpose: row.purpose,
+        operationId: row.operation_id,
+        credentialDigest: new Uint8Array(row.credential_digest),
+        credentialRevision: row.credential_revision,
+        recoveryKeyRevision: row.recovery_key_revision,
+        createdAt: row.created_at,
+        expiresAt: row.expires_at,
+      };
     },
   };
 }

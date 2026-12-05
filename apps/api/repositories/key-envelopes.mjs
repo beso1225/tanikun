@@ -29,6 +29,24 @@ export function createKeyEnvelopeRepository(db, { now = Date.now } = {}) {
     if (!row) throw new SyncError("not_found");
   }
 
+  async function requireDevicePublicKey(ownerId, deviceId, publicKey) {
+    const device = await db
+      .prepare(
+        "SELECT owner_id, public_key_crv, public_key_x, public_key_y FROM devices WHERE device_id = ?1",
+      )
+      .bind(deviceId)
+      .first();
+    if (!device || device.owner_id !== ownerId)
+      throw new SyncError("not_found");
+    if (
+      device.public_key_crv !== publicKey.crv ||
+      device.public_key_x !== publicKey.x ||
+      device.public_key_y !== publicKey.y
+    )
+      throw new SyncError("device_key_conflict");
+    return device;
+  }
+
   async function findRow(documentId, keyVersion, deviceId) {
     return db
       .prepare(
@@ -51,6 +69,17 @@ export function createKeyEnvelopeRepository(db, { now = Date.now } = {}) {
         throw new SyncError("malformed_request");
       requireEpoch(record.key_version);
       requireDeviceId(record.device_id);
+      requireDeviceId(record.sender_device_id);
+      await requireDevicePublicKey(
+        ownerId,
+        record.recipient_device_id,
+        record.recipient_public_key,
+      );
+      await requireDevicePublicKey(
+        ownerId,
+        record.sender_device_id,
+        record.sender_public_key,
+      );
       const existing = await findRow(
         documentId,
         record.key_version,
@@ -70,7 +99,7 @@ export function createKeyEnvelopeRepository(db, { now = Date.now } = {}) {
         results = await db.batch([
           db
             .prepare(
-              "INSERT INTO device_key_envelopes (document_id, key_version, device_id, wrap_algorithm, suite, context, sender_device_id, sender_public_key_crv, sender_public_key_x, sender_public_key_y, recipient_device_id, recipient_public_key_crv, recipient_public_key_x, recipient_public_key_y, ephemeral_public_key_crv, ephemeral_public_key_x, ephemeral_public_key_y, hkdf_salt, nonce, wrapped_key, pairing_id, sas_transcript_binding, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23 WHERE EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?24) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?24 AND v.state <> 'revoked') AND EXISTS (SELECT 1 FROM devices s WHERE s.device_id = ?7 AND s.owner_id = ?24 AND s.state <> 'revoked') AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2)",
+              "INSERT INTO device_key_envelopes (document_id, key_version, device_id, wrap_algorithm, suite, context, sender_device_id, sender_public_key_crv, sender_public_key_x, sender_public_key_y, recipient_device_id, recipient_public_key_crv, recipient_public_key_x, recipient_public_key_y, ephemeral_public_key_crv, ephemeral_public_key_x, ephemeral_public_key_y, hkdf_salt, nonce, wrapped_key, pairing_id, sas_transcript_binding, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23 WHERE EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?24) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?24 AND v.state <> 'revoked' AND v.public_key_x = ?13 AND v.public_key_y = ?14) AND EXISTS (SELECT 1 FROM devices s WHERE s.device_id = ?7 AND s.owner_id = ?24 AND s.state <> 'revoked' AND s.public_key_x = ?9 AND s.public_key_y = ?10) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2)",
             )
             .bind(
               documentId,
@@ -112,7 +141,9 @@ export function createKeyEnvelopeRepository(db, { now = Date.now } = {}) {
       }
       if (results[0].meta.changes !== 1) {
         const device = await db
-          .prepare("SELECT owner_id, state FROM devices WHERE device_id = ?1")
+          .prepare(
+            "SELECT owner_id, state, public_key_x, public_key_y FROM devices WHERE device_id = ?1",
+          )
           .bind(record.device_id)
           .first();
         if (!device || device.owner_id !== ownerId)

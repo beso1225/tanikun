@@ -13,6 +13,7 @@ import {
   captureError,
   confirmationFor,
   countRows,
+  credentialOperationRow,
   createDevice,
   deviceA,
   deviceB,
@@ -26,12 +27,14 @@ import {
   initializeEpochOne,
   insertRow,
   membershipFor,
+  ownerId,
   pairingId,
   pairingRow,
   recoveryChallengeRow,
   seedAccount,
   seedAccountAndDocument,
   seedDocument,
+  selfWrap,
   snapshotRow,
   transitionFor,
 } from "./e2ee-fixtures.mts";
@@ -49,6 +52,15 @@ async function seededEpochOne() {
   await seedAccountAndDocument({ noneRows: 3, lastSeq: 3 });
   await createDevice({ device: deviceA });
   return initializeEpochOne({ cutoff: 3 });
+}
+
+function enrolledMembership(approver, macFill = 0x92) {
+  return membershipFor(deviceB, {
+    role: "enrolled",
+    approver_device_id: approver,
+    pairing_id: pairingId,
+    mac: b64url(bytes(macFill, 32)),
+  });
 }
 
 beforeEach(async () => {
@@ -72,6 +84,15 @@ it("registers only pending devices, is idempotent for the same key, and caps non
   });
   expect(created.publicKey).toEqual(deviceA.public_key);
   expect(created.recoveryPublicKey).toEqual(deviceC.public_key);
+  await expect(
+    createDevice({
+      owner: "missing-owner",
+      device: {
+        device_id: b64url(bytes(0x8f, 32)),
+        public_key: deviceB.public_key,
+      },
+    }),
+  ).rejects.toMatchObject({ code: "not_found" });
 
   expect(await createDevice({ device: deviceA })).toEqual(created);
   await expect(
@@ -191,6 +212,161 @@ it("initializes epoch 1 through one CAS and recovers the exact read-back", async
   expect(error.keyState).toEqual(initialized.keyState);
 });
 
+it("checks owned device identity and static keys before epoch-1 state decisions", async () => {
+  await seedAccountAndDocument({ noneRows: 3, lastSeq: 3 });
+  await createDevice({ device: deviceA });
+  await seedAccount(foreignOwnerId);
+  await createDevice({ owner: foreignOwnerId, device: deviceB });
+  const rosterHash = digestText(0x11);
+  const prefixDigest = digestText(0x22);
+  const cutoff = 3;
+  const base = {
+    expectedCutoff: cutoff,
+    rosterHash,
+    plaintextPrefixDigest: prefixDigest,
+    deviceId: deviceA.device_id,
+    wrap: selfWrap(deviceA),
+    membership: membershipFor(deviceA),
+    confirmation: confirmationFor(deviceA, {
+      rosterHash,
+      cutoff,
+      prefixDigest,
+    }),
+  };
+  const repository = keyStateRepository();
+
+  await expect(
+    repository.initializeEpoch1(ownerId, documentId, {
+      ...base,
+      deviceId: b64url(bytes(0x90, 32)),
+    }),
+  ).rejects.toMatchObject({ code: "not_found" });
+  await expect(
+    repository.initializeEpoch1(ownerId, documentId, {
+      ...base,
+      deviceId: deviceB.device_id,
+    }),
+  ).rejects.toMatchObject({ code: "not_found" });
+  for (const overrides of [
+    {
+      wrap: selfWrap(deviceA, {
+        sender_public_key: deviceB.public_key,
+        recipient_public_key: deviceB.public_key,
+      }),
+    },
+    { membership: membershipFor(deviceA, { public_key: deviceB.public_key }) },
+    {
+      confirmation: {
+        ...confirmationFor(deviceA, { rosterHash, cutoff, prefixDigest }),
+        public_key: deviceB.public_key,
+      },
+    },
+  ]) {
+    await expect(
+      repository.initializeEpoch1(ownerId, documentId, {
+        ...base,
+        ...overrides,
+      }),
+    ).rejects.toMatchObject({ code: "device_key_conflict" });
+  }
+  for (const table of [
+    "document_key_state",
+    "document_epochs",
+    "device_key_envelopes",
+    "device_memberships",
+    "key_confirmations",
+  ]) {
+    expect(await countRows(table)).toBe(0);
+  }
+
+  // An exact retry that overlaps another commit resolves through the owner-scoped
+  // read-back even though the device is active by the time the batch runs.
+  const winner = keyStateRepository();
+  let injected = false;
+  const database = {
+    prepare: (sql) => env.DB.prepare(sql),
+    batch: async (statements) => {
+      if (!injected) {
+        injected = true;
+        await winner.initializeEpoch1(ownerId, documentId, base);
+      }
+      return env.DB.batch(statements);
+    },
+  };
+  const overlapping = createKeyStateRepository(database, { now: () => NOW });
+  const readBack = await overlapping.initializeEpoch1(
+    ownerId,
+    documentId,
+    base,
+  );
+  expect(readBack.status).toBe("read_back");
+  expect(readBack.keyState).toMatchObject({
+    active_key_version: 1,
+    plaintext_cutoff_seq: cutoff,
+    updated_at: NOW,
+  });
+  expect(readBack.wrap).toEqual(base.wrap);
+  expect(readBack.membership).toEqual(base.membership);
+
+  // A later enrollment may reissue the confirmation. It is not part of the
+  // operation identity but is returned as the current committed row.
+  const reissued = {
+    ...confirmationFor(deviceA, { rosterHash, cutoff, prefixDigest }),
+    mac: b64url(bytes(0x91, 32)),
+  };
+  await sideRecordRepository().putConfirmation(ownerId, documentId, reissued, {
+    replace: true,
+  });
+  const retried = await repository.initializeEpoch1(ownerId, documentId, base);
+  expect(retried.status).toBe("read_back");
+  expect(retried.confirmation).toEqual(reissued);
+
+  // The owned-device scope still precedes every conflict on an initialized
+  // document, so a foreign or missing identifier is indistinguishable not_found.
+  await expect(
+    repository.initializeEpoch1(ownerId, documentId, {
+      ...base,
+      deviceId: b64url(bytes(0x92, 32)),
+    }),
+  ).rejects.toMatchObject({ code: "not_found" });
+  await expect(
+    repository.initializeEpoch1(ownerId, documentId, {
+      ...base,
+      deviceId: deviceB.device_id,
+    }),
+  ).rejects.toMatchObject({ code: "not_found" });
+
+  // Server write time is never taken from the caller.
+  await seedDocument({
+    owner: foreignOwnerId,
+    document: foreignDocumentId,
+    noneRows: 0,
+    lastSeq: 0,
+  });
+  const bobRoster = digestText(0x23);
+  const bobPrefix = digestText(0x24);
+  const bobInit = await keyStateRepository().initializeEpoch1(
+    foreignOwnerId,
+    foreignDocumentId,
+    {
+      expectedCutoff: 0,
+      rosterHash: bobRoster,
+      plaintextPrefixDigest: bobPrefix,
+      deviceId: deviceB.device_id,
+      wrap: selfWrap(deviceB, { document_id: foreignDocumentId }),
+      membership: membershipFor(deviceB, { document_id: foreignDocumentId }),
+      confirmation: confirmationFor(deviceB, {
+        document: foreignDocumentId,
+        rosterHash: bobRoster,
+        cutoff: 0,
+        prefixDigest: bobPrefix,
+      }),
+      updatedAt: NOW + 999_999,
+    },
+  );
+  expect(bobInit.keyState.updated_at).toBe(NOW);
+});
+
 it("lets exactly one of two concurrent epoch-1 initializations win", async () => {
   await seedAccountAndDocument({ noneRows: 3, lastSeq: 3 });
   await createDevice({ device: deviceA });
@@ -268,6 +444,8 @@ it("advances one epoch through a compare-and-set with distinguishable conflicts"
     rosterHash: digestText(0x33),
     closedRosterHash: digestText(0x44),
     shareCount: 2,
+    closedAt: NOW + 999_999,
+    updatedAt: NOW + 999_999,
   };
   await env.DB.prepare(
     "UPDATE document_key_state SET write_paused = 1, pending_cutover = 1 WHERE document_id = ?1",
@@ -299,6 +477,7 @@ it("advances one epoch through a compare-and-set with distinguishable conflicts"
     shareCount: 1,
     rosterHash: b64url(bytes(0x44, 32)),
   });
+  expect(advanced.keyState.updated_at).toBe(NOW);
 
   const staleVersion = await captureError(() =>
     repository.advanceEpoch("dev-alice", documentId, expected),
@@ -378,6 +557,38 @@ it("requires key state before advancing an epoch", async () => {
   ).rejects.toMatchObject({ code: "key_not_initialized" });
 });
 
+it("keeps epoch advancement owner-fenced when ownership changes before the batch", async () => {
+  await seededEpochOne();
+  await seedAccount(foreignOwnerId);
+  const database = {
+    prepare: (sql) => env.DB.prepare(sql),
+    batch: async (statements) => {
+      await env.DB.prepare("UPDATE documents SET owner_id = ?2 WHERE id = ?1")
+        .bind(documentId, foreignOwnerId)
+        .run();
+      return env.DB.batch(statements);
+    },
+  };
+  const repository = createKeyStateRepository(database, { now: () => NOW });
+  await expect(
+    repository.advanceEpoch("dev-alice", documentId, {
+      expectedActiveKeyVersion: 1,
+      expectedRotationId: "",
+      expectedRosterHash: digestText(0x11),
+      keyVersion: 2,
+      rotationId: fixture.identifiers.rotation_id,
+      rosterHash: digestText(0x33),
+      shareCount: 1,
+    }),
+  ).rejects.toMatchObject({ code: "not_found" });
+  expect(
+    await keyStateRepository().readKeyState("dev-bob", documentId),
+  ).toMatchObject({
+    active_key_version: 1,
+  });
+  expect(await countRows("document_epochs")).toBe(1);
+});
+
 it("stores one key envelope per epoch and device and rejects foreign devices", async () => {
   await seededEpochOne();
   await createDevice({
@@ -402,6 +613,20 @@ it("stores one key envelope per epoch and device and rejects foreign devices", a
       wrapped_key: b64url(bytes(0xd1, 48)),
     }),
   ).rejects.toMatchObject({ code: "key_state_conflict" });
+  await expect(
+    repository.addKeyEnvelope("dev-alice", documentId, {
+      ...enrollment,
+      key_version: 2,
+      recipient_public_key: deviceC.public_key,
+    }),
+  ).rejects.toMatchObject({ code: "device_key_conflict" });
+  await expect(
+    repository.addKeyEnvelope("dev-alice", documentId, {
+      ...enrollment,
+      key_version: 2,
+      sender_public_key: deviceC.public_key,
+    }),
+  ).rejects.toMatchObject({ code: "device_key_conflict" });
   expect(
     await repository.listDeviceEnvelopes(
       "dev-alice",
@@ -626,6 +851,21 @@ it("stores memberships, confirmations, transitions, pairings, and grant snapshot
   expect(
     await repository.readGrantSnapshot("dev-alice", documentId, pairingId),
   ).toEqual(snapshot);
+  expect(
+    await repository.storeGrantSnapshot({
+      ownerId: "dev-alice",
+      documentId,
+      pairingId,
+      grantId,
+      baseKeyVersion: 2,
+      baseRotationId: fixture.identifiers.rotation_id,
+      baseRosterHash: digestText(0x33),
+      proposedRosterHash: digestText(0x35),
+      manifest,
+      manifestMac: digestText(0x36),
+      proposedRoster: roster,
+    }),
+  ).toEqual(snapshot);
   await expect(
     repository.storeGrantSnapshot({
       ownerId: "dev-alice",
@@ -643,7 +883,221 @@ it("stores memberships, confirmations, transitions, pairings, and grant snapshot
   ).rejects.toMatchObject({ code: "key_state_conflict" });
 });
 
-it("cleans only expired pairings, snapshots, candidates, and challenges", async () => {
+it("rejects foreign, missing, and non-active approvers and replaces confirmations", async () => {
+  await seededEpochOne();
+  await createDevice({ device: deviceB });
+  await createDevice({
+    device: deviceC,
+    credentialDigest: bytes(0x9b, 32),
+    registrationRecoveryDigest: bytes(0x9c, 32),
+  });
+  await seedAccount(foreignOwnerId);
+  const foreignDevice = {
+    device_id: b64url(bytes(0x9d, 32)),
+    public_key: deviceB.public_key,
+  };
+  await createDevice({ owner: foreignOwnerId, device: foreignDevice });
+  const repository = sideRecordRepository();
+
+  await expect(
+    repository.putMembership(
+      ownerId,
+      documentId,
+      enrolledMembership(foreignDevice.device_id),
+    ),
+  ).rejects.toMatchObject({ code: "not_found" });
+  await expect(
+    repository.putMembership(
+      ownerId,
+      documentId,
+      enrolledMembership(b64url(bytes(0x9e, 32))),
+    ),
+  ).rejects.toMatchObject({ code: "not_found" });
+  await expect(
+    repository.putMembership(
+      ownerId,
+      documentId,
+      enrolledMembership(deviceC.device_id),
+    ),
+  ).rejects.toMatchObject({ code: "device_pending" });
+  await deviceRepository().markDeviceActive(ownerId, deviceC.device_id);
+  await deviceRepository().markDeviceRevoked(ownerId, deviceC.device_id, {
+    revokedAtKeyVersion: 1,
+  });
+  await expect(
+    repository.putMembership(
+      ownerId,
+      documentId,
+      enrolledMembership(deviceC.device_id),
+    ),
+  ).rejects.toMatchObject({ code: "device_revoked" });
+  await expect(
+    repository.putMembership(
+      ownerId,
+      documentId,
+      membershipFor(deviceB, { public_key: deviceA.public_key }),
+    ),
+  ).rejects.toMatchObject({ code: "device_key_conflict" });
+
+  const valid = enrolledMembership(deviceA.device_id);
+  expect(await repository.putMembership(ownerId, documentId, valid)).toEqual(
+    valid,
+  );
+  const rotating = {
+    device_id: b64url(bytes(0xa2, 32)),
+    public_key: deviceC.public_key,
+  };
+  await createDevice({ device: rotating });
+  await deviceRepository().markDeviceActive(ownerId, rotating.device_id);
+  const rotationMembership = membershipFor(rotating, {
+    role: "rotation",
+    approver_device_id: deviceA.device_id,
+    mac: b64url(bytes(0xa3, 32)),
+  });
+  expect(
+    await repository.putMembership(ownerId, documentId, rotationMembership),
+  ).toEqual(rotationMembership);
+
+  const confirmation = confirmationFor(deviceB, {
+    rosterHash: digestText(0x93),
+    cutoff: 3,
+    prefixDigest: digestText(0x22),
+    context: "enrollment",
+    mac: b64url(bytes(0x94, 32)),
+  });
+  expect(
+    await repository.putConfirmation(ownerId, documentId, confirmation),
+  ).toEqual(confirmation);
+  const reissued = { ...confirmation, mac: b64url(bytes(0x95, 32)) };
+  await expect(
+    repository.putConfirmation(ownerId, documentId, reissued),
+  ).rejects.toMatchObject({ code: "key_state_conflict" });
+  expect(
+    await repository.putConfirmation(ownerId, documentId, reissued, {
+      replace: true,
+    }),
+  ).toEqual(reissued);
+  await expect(
+    repository.putConfirmation(ownerId, documentId, {
+      ...confirmation,
+      device_id: deviceC.device_id,
+      public_key: deviceA.public_key,
+    }),
+  ).rejects.toMatchObject({ code: "device_key_conflict" });
+});
+
+it("reads committed credential operations and retires expired reservations", async () => {
+  await seededEpochOne();
+  const repository = deviceRepository();
+  const operationId = b64url(bytes(0x96, 16));
+  const digest = bytes(0x97, 32);
+  const recorded = await repository.recordCommittedCredentialOperation({
+    ownerId,
+    deviceId: deviceA.device_id,
+    purpose: "renewal",
+    operationId,
+    credentialDigest: digest,
+    credentialRevision: 1,
+    recoveryKeyRevision: 0,
+    readBackExpiresAt: NOW + 1_200_000,
+  });
+  expect(recorded).toMatchObject({
+    purpose: "renewal",
+    operationId,
+    credentialRevision: 1,
+    expiresAt: NOW + 1_200_000,
+  });
+  expect(
+    await repository.findCommittedCredentialOperation({
+      ownerId,
+      deviceId: deviceA.device_id,
+      purpose: "renewal",
+      operationId,
+    }),
+  ).toEqual(recorded);
+  expect(
+    await repository.recordCommittedCredentialOperation({
+      ownerId,
+      deviceId: deviceA.device_id,
+      purpose: "renewal",
+      operationId,
+      credentialDigest: digest,
+      credentialRevision: 1,
+      recoveryKeyRevision: 0,
+      readBackExpiresAt: NOW + 1_200_000,
+    }),
+  ).toEqual(recorded);
+  await expect(
+    repository.recordCommittedCredentialOperation({
+      ownerId,
+      deviceId: deviceA.device_id,
+      purpose: "renewal",
+      operationId,
+      credentialDigest: bytes(0x98, 32),
+      credentialRevision: 1,
+      recoveryKeyRevision: 0,
+      readBackExpiresAt: NOW + 1_200_000,
+    }),
+  ).rejects.toMatchObject({ code: "credential_rotation_stale" });
+  await insertRow(
+    "device_credential_candidates",
+    candidateRow({
+      operation_id: b64url(bytes(0x99, 16)),
+      created_at: NOW,
+      expires_at: NOW + 600_000,
+    }),
+  );
+  await env.DB.prepare("DELETE FROM device_credential_candidates").run();
+  expect(
+    await repository.findCommittedCredentialOperation({
+      ownerId,
+      deviceId: deviceA.device_id,
+      purpose: "renewal",
+      operationId,
+    }),
+  ).toEqual(recorded);
+  expect(
+    await repository.findCommittedCredentialOperation({
+      ownerId: foreignOwnerId,
+      deviceId: deviceA.device_id,
+      purpose: "renewal",
+      operationId,
+    }),
+  ).toBeNull();
+
+  await createDevice({ device: deviceB });
+  const expiredPairingId = b64url(bytes(0x9a, 16));
+  await insertRow(
+    "pairings",
+    pairingRow({
+      pairing_id: expiredPairingId,
+      new_device_id: deviceB.device_id,
+      created_at: NOW - 1_200_000,
+      updated_at: NOW - 1_200_000,
+      expires_at: NOW - 600_000,
+    }),
+  );
+  const reserved = await sideRecordRepository().reservePairing({
+    ownerId,
+    documentId,
+    pairingId: b64url(bytes(0x9d, 16)),
+    newDeviceId: deviceB.device_id,
+  });
+  expect(reserved).toMatchObject({
+    newDeviceId: deviceB.device_id,
+    state: "reserved",
+    expiresAt: NOW + 600_000,
+  });
+  expect(
+    await sideRecordRepository().readPairing(
+      ownerId,
+      documentId,
+      expiredPairingId,
+    ),
+  ).toMatchObject({ state: "expired" });
+});
+
+it("cleans only expired pairings, snapshots, staging rows, and operations", async () => {
   await seededEpochOne();
   await createDevice({
     device: deviceB,
@@ -673,6 +1127,7 @@ it("cleans only expired pairings, snapshots, candidates, and challenges", async 
   });
 
   const expiredPairingId = b64url(bytes(0x10, 16));
+  const deadlinePairingId = b64url(bytes(0x1f, 16));
   const livePairingId = b64url(bytes(0x20, 16));
   const windowPairingId = b64url(bytes(0x30, 16));
   await insertRow(
@@ -683,6 +1138,16 @@ it("cleans only expired pairings, snapshots, candidates, and challenges", async 
       created_at: NOW - 2_400_000,
       updated_at: NOW - 2_400_000,
       expires_at: NOW - 1_800_000,
+    }),
+  );
+  await insertRow(
+    "pairings",
+    pairingRow({
+      pairing_id: deadlinePairingId,
+      state: "expired",
+      created_at: NOW - 1_200_000,
+      updated_at: NOW - 1_200_000,
+      expires_at: NOW - 600_000,
     }),
   );
   await insertRow(
@@ -710,7 +1175,16 @@ it("cleans only expired pairings, snapshots, candidates, and challenges", async 
       grant_id: b64url(bytes(0x11, 16)),
       pairing_id: expiredPairingId,
       created_at: NOW - 2_400_000,
-      expires_at: NOW - 1_800_000,
+      expires_at: NOW - 1_200_000,
+    }),
+  );
+  await insertRow(
+    "pairing_grant_snapshots",
+    snapshotRow({
+      grant_id: b64url(bytes(0x1e, 16)),
+      pairing_id: deadlinePairingId,
+      created_at: NOW - 1_200_000,
+      expires_at: NOW,
     }),
   );
   await insertRow(
@@ -728,7 +1202,7 @@ it("cleans only expired pairings, snapshots, candidates, and challenges", async 
       grant_id: b64url(bytes(0x13, 16)),
       pairing_id: windowPairingId,
       created_at: NOW - 900_000,
-      expires_at: NOW - 1,
+      expires_at: NOW + 300_000,
     }),
   );
   await insertRow(
@@ -759,6 +1233,22 @@ it("cleans only expired pairings, snapshots, candidates, and challenges", async 
       expires_at: NOW + 300_000,
     }),
   );
+  await insertRow(
+    "device_credential_operations",
+    credentialOperationRow({
+      operation_id: b64url(bytes(0x16, 16)),
+      created_at: NOW - 1_200_001,
+      expires_at: NOW - 1,
+    }),
+  );
+  await insertRow(
+    "device_credential_operations",
+    credentialOperationRow({
+      operation_id: b64url(bytes(0x17, 16)),
+      created_at: NOW,
+      expires_at: NOW + 1_200_000,
+    }),
+  );
 
   const protectedBefore = {
     changes: await countRows("changes"),
@@ -772,9 +1262,10 @@ it("cleans only expired pairings, snapshots, candidates, and challenges", async 
   const result = await repository.cleanupExpired();
   expect(result).toEqual({
     grantSnapshots: 2,
-    pairings: 1,
+    pairings: 2,
     credentialCandidates: 1,
     recoveryChallenges: 1,
+    credentialOperations: 1,
   });
   expect(
     (
@@ -789,9 +1280,10 @@ it("cleans only expired pairings, snapshots, candidates, and challenges", async 
         "SELECT pairing_id FROM pairing_grant_snapshots ORDER BY pairing_id",
       ).all()
     ).results.map((row) => row.pairing_id),
-  ).toEqual([livePairingId]);
+  ).toEqual([livePairingId, windowPairingId].toSorted());
   expect(await countRows("device_credential_candidates")).toBe(1);
   expect(await countRows("device_recovery_challenges")).toBe(1);
+  expect(await countRows("device_credential_operations")).toBe(1);
   for (const [table, count] of Object.entries(protectedBefore)) {
     const actual = await countRows(
       {

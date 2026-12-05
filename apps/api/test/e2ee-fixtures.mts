@@ -538,6 +538,52 @@ export function candidateRow(overrides = {}) {
   };
 }
 
+export function terminalRejectRow(overrides = {}) {
+  return {
+    pairing_id: pairingId,
+    reject_id: b64url(bytes(0x57, 16)),
+    created_at: NOW,
+    ...overrides,
+  };
+}
+
+export function roundResetRow(overrides = {}) {
+  return {
+    pairing_id: pairingId,
+    from_round: 1,
+    to_round: 2,
+    reject_id: b64url(bytes(0x58, 16)),
+    created_at: NOW,
+    ...overrides,
+  };
+}
+
+export function credentialOperationRow(overrides = {}) {
+  return {
+    device_id: deviceA.device_id,
+    purpose: "renewal",
+    operation_id: b64url(bytes(0x59, 16)),
+    credential_digest: bytes(9, 32),
+    credential_revision: 0,
+    recovery_key_revision: 0,
+    created_at: NOW,
+    expires_at: NOW + 1_200_000,
+    ...overrides,
+  };
+}
+
+export function sessionNonceRow(overrides = {}) {
+  return {
+    document_id: documentId,
+    key_version: 1,
+    nonce: bytes(0x5a, 12),
+    change_id:
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    created_at: NOW,
+    ...overrides,
+  };
+}
+
 export function recoveryChallengeRow(overrides = {}) {
   return {
     challenge_id: b64url(bytes(0x55, 16)),

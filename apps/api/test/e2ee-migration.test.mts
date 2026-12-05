@@ -7,6 +7,7 @@ import {
   bytes,
   candidateRow,
   confirmationRow,
+  credentialOperationRow,
   createDevice,
   deviceA,
   deviceB,
@@ -16,6 +17,7 @@ import {
   envelopeRow,
   epochRow,
   fixture,
+  foreignDocumentId,
   foreignOwnerId,
   insertRow,
   keyStateRow,
@@ -24,9 +26,12 @@ import {
   pairingId,
   pairingRow,
   recoveryChallengeRow,
+  roundResetRow,
   seedAccount,
   seedDocument,
+  sessionNonceRow,
   snapshotRow,
+  terminalRejectRow,
   transitionRow,
 } from "./e2ee-fixtures.mts";
 
@@ -165,6 +170,7 @@ it("migrates a populated Phase 5 database forward without rewriting rows", async
     { name: "changes" },
     { name: "credentials" },
     { name: "device_credential_candidates" },
+    { name: "device_credential_operations" },
     { name: "device_key_envelopes" },
     { name: "device_memberships" },
     { name: "device_recovery_challenges" },
@@ -177,7 +183,9 @@ it("migrates a populated Phase 5 database forward without rewriting rows", async
     { name: "key_confirmations" },
     { name: "pairing_grant_snapshots" },
     { name: "pairing_round_resets" },
+    { name: "pairing_terminal_rejects" },
     { name: "pairings" },
+    { name: "session_change_nonces" },
     { name: "sessions" },
     { name: "users" },
   ]);
@@ -239,6 +247,66 @@ it("migrates a populated Phase 5 database forward without rewriting rows", async
       .bind("33333333-3333-4333-8333-333333333333", ownerId, NOW)
       .run(),
   ).rejects.toThrow(/UNIQUE constraint failed: documents\.owner_id/u);
+});
+
+it("applies 0004 over a Phase 5 log that already reuses an AES nonce", async () => {
+  await reset();
+  await applyD1Migrations(
+    env.DB,
+    migrationsNamed(
+      "0001_sync.sql",
+      "0002_auth_storage.sql",
+      "0003_auth_rate_limits.sql",
+    ),
+  );
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO users (id, created_at) VALUES (?1, ?2)").bind(
+      ownerId,
+      NOW,
+    ),
+    env.DB.prepare(
+      "INSERT INTO documents (id, owner_id, last_seq, created_at) VALUES (?1, ?2, 2, ?3)",
+    ).bind(documentId, ownerId, NOW),
+  ]);
+  const insertAes = env.DB.prepare(
+    "INSERT INTO changes (document_id, seq, change_id, payload, envelope_version, crypto_alg, key_version, nonce, envelope, created_at) VALUES (?1, ?2, ?3, ?4, 1, 'AES-256-GCM', 1, ?5, ?6, ?7)",
+  );
+  await insertAes
+    .bind(
+      documentId,
+      1,
+      "a".repeat(64),
+      bytes(1, 17),
+      bytes(0x40, 12),
+      new TextEncoder().encode("first"),
+      NOW,
+    )
+    .run();
+  await insertAes
+    .bind(
+      documentId,
+      2,
+      "b".repeat(64),
+      bytes(2, 17),
+      bytes(0x40, 12),
+      new TextEncoder().encode("second"),
+      NOW,
+    )
+    .run();
+  await applyD1Migrations(env.DB, migrationsNamed("0004_e2ee_storage.sql"));
+  expect(
+    await queryAll("SELECT seq, change_id, nonce FROM changes ORDER BY seq"),
+  ).toEqual([
+    { seq: 1, change_id: "a".repeat(64), nonce: Array.from(bytes(0x40, 12)) },
+    { seq: 2, change_id: "b".repeat(64), nonce: Array.from(bytes(0x40, 12)) },
+  ]);
+  expect(
+    await queryFirst("SELECT COUNT(*) AS count FROM session_change_nonces"),
+  ).toEqual({ count: 0 });
+  const indexes = await queryAll(
+    "SELECT name FROM sqlite_schema WHERE type = 'index' AND name = 'changes_aes_nonce_unique'",
+  );
+  expect(indexes).toEqual([]);
 });
 
 it("creates the accepted Phase 6 column sets", async () => {
@@ -322,7 +390,9 @@ it("creates the accepted Phase 6 column sets", async () => {
     "pairings",
     "pairing_round_resets",
     "pairing_grant_snapshots",
+    "pairing_terminal_rejects",
     "device_credential_candidates",
+    "device_credential_operations",
     "device_recovery_challenges",
     "device_recovery_key_operations",
   ]) {
@@ -335,9 +405,10 @@ it("creates the accepted Phase 6 column sets", async () => {
     )
   ).map((row) => row.name);
   for (const index of [
-    "changes_aes_nonce_unique",
     "document_epochs_one_open",
     "pairings_one_live",
+    "pairings_scope",
+    "session_change_nonces_change",
   ]) {
     expect(indexes).toContain(index);
   }
@@ -574,10 +645,29 @@ it("enforces epoch uniqueness, the single open epoch, and range checks", async (
   ).rejects.toThrow(/epoch_closed_at_range/u);
 
   await env.DB.prepare(
+    "UPDATE document_epochs SET share_count = 1 WHERE key_version = 1",
+  ).run();
+  await expect(
+    env.DB.prepare(
+      "UPDATE document_epochs SET share_count = 0 WHERE key_version = 1",
+    ).run(),
+  ).rejects.toThrow(/share_count_decreased/u);
+  await env.DB.prepare(
     "UPDATE document_epochs SET closed_at = ?1 WHERE key_version = 1",
   )
     .bind(NOW)
     .run();
+  for (const column of [
+    "change_count = 1",
+    "share_count = 2",
+    "roster_hash = NULL",
+  ]) {
+    await expect(
+      env.DB.prepare(
+        `UPDATE document_epochs SET ${column} WHERE key_version = 1`,
+      ).run(),
+    ).rejects.toThrow(/epoch_closed_immutable/u);
+  }
   await insertRow("document_epochs", epochRow({ key_version: 2 }));
   await expect(
     insertRow("document_epochs", epochRow({ key_version: 3 })),
@@ -796,10 +886,29 @@ it("enforces membership, confirmation, and transition constraints", async () => 
   ).rejects.toThrow(/confirmation_mac_shape/u);
 
   await env.DB.prepare(
+    "UPDATE document_epochs SET share_count = 1 WHERE key_version = 1",
+  ).run();
+  await expect(
+    env.DB.prepare(
+      "UPDATE document_epochs SET share_count = 0 WHERE key_version = 1",
+    ).run(),
+  ).rejects.toThrow(/share_count_decreased/u);
+  await env.DB.prepare(
     "UPDATE document_epochs SET closed_at = ?1 WHERE key_version = 1",
   )
     .bind(NOW)
     .run();
+  for (const column of [
+    "change_count = 1",
+    "share_count = 2",
+    "roster_hash = NULL",
+  ]) {
+    await expect(
+      env.DB.prepare(
+        `UPDATE document_epochs SET ${column} WHERE key_version = 1`,
+      ).run(),
+    ).rejects.toThrow(/epoch_closed_immutable/u);
+  }
   await insertRow("document_epochs", epochRow({ key_version: 2 }));
   await insertRow("epoch_transitions", transitionRow());
   await expect(insertRow("epoch_transitions", transitionRow())).rejects.toThrow(
@@ -825,8 +934,10 @@ it("enforces membership, confirmation, and transition constraints", async () => 
   ).rejects.toThrow(/FOREIGN KEY constraint failed/u);
 });
 
-it("enforces pairing, snapshot, candidate, and recovery-challenge constraints", async () => {
+it("enforces pairing, terminal, snapshot, candidate, challenge, and credential-ledger constraints", async () => {
   await seedE2eeBase({ epoch: true });
+  await seedAccount(foreignOwnerId);
+  await seedDocument({ owner: foreignOwnerId, document: foreignDocumentId });
 
   await insertRow("pairings", pairingRow());
   await expect(insertRow("pairings", pairingRow())).rejects.toThrow(
@@ -870,6 +981,26 @@ it("enforces pairing, snapshot, candidate, and recovery-challenge constraints", 
     insertRow(
       "pairings",
       pairingRow({
+        pairing_id: b64url(bytes(0x73, 16)),
+        new_device_id: deviceC.device_id,
+        round: 1.5,
+      }),
+    ),
+  ).rejects.toThrow(/pairing_round_range/u);
+  await expect(
+    insertRow(
+      "pairings",
+      pairingRow({
+        pairing_id: b64url(bytes(0x74, 16)),
+        new_device_id: deviceC.device_id,
+        attempts: 0.5,
+      }),
+    ),
+  ).rejects.toThrow(/pairing_attempts_range/u);
+  await expect(
+    insertRow(
+      "pairings",
+      pairingRow({
         pairing_id: b64url(bytes(0x65, 16)),
         new_device_id: deviceC.device_id,
         round: 1,
@@ -903,6 +1034,28 @@ it("enforces pairing, snapshot, candidate, and recovery-challenge constraints", 
     insertRow(
       "pairings",
       pairingRow({
+        pairing_id: b64url(bytes(0x75, 16)),
+        new_device_id: deviceC.device_id,
+        state: "reserved",
+        round: 3,
+        attempts: 3,
+      }),
+    ),
+  ).rejects.toThrow(/pairing_terminal_attempts/u);
+  await insertRow(
+    "pairings",
+    pairingRow({
+      pairing_id: b64url(bytes(0x72, 16)),
+      new_device_id: deviceC.device_id,
+      state: "failed_attempts",
+      round: 3,
+      attempts: 3,
+    }),
+  );
+  await expect(
+    insertRow(
+      "pairings",
+      pairingRow({
         pairing_id: b64url(bytes(0x68, 16)),
         new_device_id: deviceC.device_id,
         expires_at: NOW + 1,
@@ -919,6 +1072,94 @@ it("enforces pairing, snapshot, candidate, and recovery-challenge constraints", 
       }),
     ),
   ).rejects.toThrow(/pairing_distinct_participants/u);
+  await expect(
+    insertRow(
+      "pairings",
+      pairingRow({
+        pairing_id: b64url(bytes(0x76, 16)),
+        new_device_id: deviceC.device_id,
+        cancel_reason: "other",
+      }),
+    ),
+  ).rejects.toThrow(/pairing_cancel_reason/u);
+  await expect(
+    insertRow(
+      "pairings",
+      pairingRow({
+        pairing_id: b64url(bytes(0x77, 16)),
+        new_device_id: deviceC.device_id,
+        updated_at: NOW - 1,
+      }),
+    ),
+  ).rejects.toThrow(/pairing_updated_at_range/u);
+
+  await insertRow("pairing_round_resets", roundResetRow());
+  await expect(
+    insertRow("pairing_round_resets", roundResetRow()),
+  ).rejects.toThrow(/UNIQUE constraint failed: pairing_round_resets/u);
+  await expect(
+    insertRow(
+      "pairing_round_resets",
+      roundResetRow({
+        pairing_id: b64url(bytes(0x72, 16)),
+        from_round: 1,
+        to_round: 3,
+      }),
+    ),
+  ).rejects.toThrow(/pairing_reset_round_step/u);
+  await expect(
+    insertRow(
+      "pairing_round_resets",
+      roundResetRow({
+        pairing_id: b64url(bytes(0x6c, 16)),
+        reject_id: b64url(bytes(0x78, 16)),
+      }),
+    ),
+  ).rejects.toThrow(/FOREIGN KEY constraint failed/u);
+  await expect(
+    insertRow(
+      "pairing_round_resets",
+      roundResetRow({
+        pairing_id: b64url(bytes(0x72, 16)),
+        from_round: 2,
+        to_round: 3,
+        reject_id: "!",
+      }),
+    ),
+  ).rejects.toThrow(/pairing_reset_reject_id_shape/u);
+  await expect(
+    insertRow(
+      "pairing_round_resets",
+      roundResetRow({
+        pairing_id: b64url(bytes(0x72, 16)),
+        from_round: 1.5,
+        to_round: 2.5,
+      }),
+    ),
+  ).rejects.toThrow(/pairing_reset_from_round_range/u);
+
+  await insertRow("pairing_terminal_rejects", terminalRejectRow());
+  await expect(
+    insertRow("pairing_terminal_rejects", terminalRejectRow()),
+  ).rejects.toThrow(/UNIQUE constraint failed: pairing_terminal_rejects/u);
+  await expect(
+    insertRow(
+      "pairing_terminal_rejects",
+      terminalRejectRow({
+        pairing_id: b64url(bytes(0x6c, 16)),
+        reject_id: b64url(bytes(0x79, 16)),
+      }),
+    ),
+  ).rejects.toThrow(/FOREIGN KEY constraint failed/u);
+  await expect(
+    insertRow(
+      "pairing_terminal_rejects",
+      terminalRejectRow({
+        pairing_id: b64url(bytes(0x72, 16)),
+        reject_id: "!",
+      }),
+    ),
+  ).rejects.toThrow(/pairing_terminal_reject_id_shape/u);
 
   await insertRow("pairing_grant_snapshots", snapshotRow());
   await expect(
@@ -939,14 +1180,31 @@ it("enforces pairing, snapshot, candidate, and recovery-challenge constraints", 
   await expect(
     insertRow(
       "pairing_grant_snapshots",
+      snapshotRow({
+        grant_id: b64url(bytes(0x6e, 16)),
+        pairing_id: b64url(bytes(0x72, 16)),
+        document_id: foreignDocumentId,
+      }),
+    ),
+  ).rejects.toThrow(/FOREIGN KEY constraint failed/u);
+  await expect(
+    insertRow(
+      "pairing_grant_snapshots",
       snapshotRow({ grant_id: b64url(bytes(0x6d, 16)), expires_at: NOW }),
     ),
-  ).rejects.toThrow(/grant_readback_window/u);
+  ).rejects.toThrow(/grant_expiry_mismatch/u);
+  await expect(
+    env.DB.prepare(
+      "UPDATE pairing_grant_snapshots SET expires_at = expires_at + 1 WHERE pairing_id = ?1",
+    )
+      .bind(pairingId)
+      .run(),
+  ).rejects.toThrow(/grant_expiry_mismatch/u);
   await expect(
     insertRow(
       "pairing_grant_snapshots",
       snapshotRow({
-        grant_id: b64url(bytes(0x6e, 16)),
+        grant_id: b64url(bytes(0x6f, 16)),
         manifest: new Uint8Array(),
       }),
     ),
@@ -1009,9 +1267,155 @@ it("enforces pairing, snapshot, candidate, and recovery-challenge constraints", 
     "device_recovery_challenges",
     recoveryChallengeRow({ challenge_id: b64url(bytes(0xf0, 16)) }),
   );
+
+  await insertRow("device_recovery_key_operations", {
+    operation_id: b64url(bytes(0x7a, 16)),
+    device_id: deviceA.device_id,
+    recovery_public_key_crv: "P-256",
+    recovery_public_key_x: deviceC.public_key.x,
+    recovery_public_key_y: deviceC.public_key.y,
+    credential_revision: 0,
+    created_at: NOW,
+  });
+  await expect(
+    insertRow("device_recovery_key_operations", {
+      operation_id: b64url(bytes(0x7a, 16)),
+      device_id: deviceA.device_id,
+      recovery_public_key_crv: "P-256",
+      recovery_public_key_x: deviceC.public_key.x,
+      recovery_public_key_y: deviceC.public_key.y,
+      credential_revision: 0,
+      created_at: NOW,
+    }),
+  ).rejects.toThrow(
+    /UNIQUE constraint failed: device_recovery_key_operations/u,
+  );
+  await expect(
+    insertRow("device_recovery_key_operations", {
+      operation_id: b64url(bytes(0x7b, 16)),
+      device_id: b64url(bytes(0x7c, 32)),
+      recovery_public_key_crv: "P-256",
+      recovery_public_key_x: deviceC.public_key.x,
+      recovery_public_key_y: deviceC.public_key.y,
+      credential_revision: 0,
+      created_at: NOW,
+    }),
+  ).rejects.toThrow(/FOREIGN KEY constraint failed/u);
+  await expect(
+    insertRow("device_recovery_key_operations", {
+      operation_id: "short",
+      device_id: deviceA.device_id,
+      recovery_public_key_crv: "P-256",
+      recovery_public_key_x: deviceC.public_key.x,
+      recovery_public_key_y: deviceC.public_key.y,
+      credential_revision: 0,
+      created_at: NOW,
+    }),
+  ).rejects.toThrow(/recovery_key_operation_identifier_shape/u);
+  await expect(
+    insertRow("device_recovery_key_operations", {
+      operation_id: b64url(bytes(0x7d, 16)),
+      device_id: deviceA.device_id,
+      recovery_public_key_crv: "P-256",
+      recovery_public_key_x: "short",
+      recovery_public_key_y: deviceC.public_key.y,
+      credential_revision: 0,
+      created_at: NOW,
+    }),
+  ).rejects.toThrow(/recovery_key_operation_x_shape/u);
+  await expect(
+    insertRow("device_recovery_key_operations", {
+      operation_id: b64url(bytes(0x7e, 16)),
+      device_id: deviceA.device_id,
+      recovery_public_key_crv: "P-256",
+      recovery_public_key_x: deviceC.public_key.x,
+      recovery_public_key_y: deviceC.public_key.y,
+      credential_revision: -1,
+      created_at: NOW,
+    }),
+  ).rejects.toThrow(/recovery_key_operation_revision_range/u);
+
+  await insertRow("device_credential_operations", credentialOperationRow());
+  await expect(
+    insertRow("device_credential_operations", credentialOperationRow()),
+  ).rejects.toThrow(/UNIQUE constraint failed: device_credential_operations/u);
+  await expect(
+    insertRow(
+      "device_credential_operations",
+      credentialOperationRow({
+        operation_id: b64url(bytes(0x7f, 16)),
+        device_id: b64url(bytes(0x80, 32)),
+      }),
+    ),
+  ).rejects.toThrow(/FOREIGN KEY constraint failed/u);
+  await expect(
+    insertRow(
+      "device_credential_operations",
+      credentialOperationRow({
+        operation_id: b64url(bytes(0x81, 16)),
+        purpose: "other",
+      }),
+    ),
+  ).rejects.toThrow(/credential_operation_purpose/u);
+  await expect(
+    insertRow(
+      "device_credential_operations",
+      credentialOperationRow({
+        operation_id: b64url(bytes(0x82, 16)),
+        credential_digest: bytes(1, 31),
+      }),
+    ),
+  ).rejects.toThrow(/credential_operation_digest_shape/u);
+  await expect(
+    insertRow(
+      "device_credential_operations",
+      credentialOperationRow({
+        operation_id: b64url(bytes(0x83, 16)),
+        credential_revision: -1,
+      }),
+    ),
+  ).rejects.toThrow(/credential_operation_revision_range/u);
+  await expect(
+    insertRow(
+      "device_credential_operations",
+      credentialOperationRow({
+        operation_id: b64url(bytes(0x84, 16)),
+        created_at: NOW,
+        expires_at: NOW,
+      }),
+    ),
+  ).rejects.toThrow(/credential_operation_lifetime/u);
+
+  await env.DB.prepare("DELETE FROM pairings WHERE pairing_id = ?1")
+    .bind(pairingId)
+    .run();
+  expect(
+    await env.DB.prepare(
+      "SELECT COUNT(*) AS count FROM pairing_round_resets WHERE pairing_id = ?1",
+    )
+      .bind(pairingId)
+      .first(),
+  ).toEqual({ count: 0 });
+  expect(
+    await env.DB.prepare(
+      "SELECT COUNT(*) AS count FROM pairing_grant_snapshots WHERE pairing_id = ?1",
+    )
+      .bind(pairingId)
+      .first(),
+  ).toEqual({ count: 0 });
+  expect(
+    await env.DB.prepare(
+      "SELECT COUNT(*) AS count FROM pairing_terminal_rejects WHERE pairing_id = ?1",
+    )
+      .bind(pairingId)
+      .first(),
+  ).toEqual({ count: 0 });
+  await env.DB.prepare("DELETE FROM pairings WHERE pairing_id = ?1")
+    .bind(b64url(bytes(0x72, 16)))
+    .run();
 });
 
-it("enforces the partial AES nonce uniqueness index and leaves none rows alone", async () => {
+it("permits repeated AES nonces in the change log and enforces the session ledger", async () => {
   await seedAccount();
   await seedDocument({ lastSeq: 0 });
   const insertAes = env.DB.prepare(
@@ -1029,29 +1433,14 @@ it("enforces the partial AES nonce uniqueness index and leaves none rows alone",
       NOW,
     )
     .run();
-  await expect(
-    insertAes
-      .bind(
-        documentId,
-        2,
-        "b".repeat(64),
-        bytes(1, 17),
-        1,
-        bytes(0x40, 12),
-        bytes(1, 3),
-        NOW,
-      )
-      .run(),
-  ).rejects.toThrow(
-    /UNIQUE constraint failed: changes\.document_id, changes\.key_version, changes\.nonce/u,
-  );
+  // A Phase 5 or dev-bearer log may already contain this exact tuple.
   await insertAes
     .bind(
       documentId,
       2,
       "b".repeat(64),
       bytes(1, 17),
-      2,
+      1,
       bytes(0x40, 12),
       bytes(1, 3),
       NOW,
@@ -1072,4 +1461,61 @@ it("enforces the partial AES nonce uniqueness index and leaves none rows alone",
   expect(await queryFirst("SELECT COUNT(*) AS count FROM changes")).toEqual({
     count: 3,
   });
+
+  await insertRow(
+    "session_change_nonces",
+    sessionNonceRow({ change_id: "a".repeat(64) }),
+  );
+  await expect(
+    insertRow(
+      "session_change_nonces",
+      sessionNonceRow({ change_id: "b".repeat(64) }),
+    ),
+  ).rejects.toThrow(/UNIQUE constraint failed: session_change_nonces/u);
+  await expect(
+    insertRow(
+      "session_change_nonces",
+      sessionNonceRow({
+        document_id: "22222222-2222-4222-8222-222222222222",
+        change_id: "a".repeat(64),
+      }),
+    ),
+  ).rejects.toThrow(/FOREIGN KEY constraint failed/u);
+  await expect(
+    insertRow(
+      "session_change_nonces",
+      sessionNonceRow({
+        nonce: bytes(0x41, 12),
+        change_id: "f".repeat(64),
+      }),
+    ),
+  ).rejects.toThrow(/FOREIGN KEY constraint failed/u);
+  await expect(
+    insertRow(
+      "session_change_nonces",
+      sessionNonceRow({
+        nonce: bytes(0x42, 11),
+        change_id: "a".repeat(64),
+      }),
+    ),
+  ).rejects.toThrow(/session_nonce_shape/u);
+  await expect(
+    insertRow(
+      "session_change_nonces",
+      sessionNonceRow({
+        key_version: 0,
+        nonce: bytes(0x43, 12),
+        change_id: "a".repeat(64),
+      }),
+    ),
+  ).rejects.toThrow(/session_nonce_key_version_range/u);
+  await expect(
+    insertRow(
+      "session_change_nonces",
+      sessionNonceRow({
+        nonce: bytes(0x44, 12),
+        change_id: "not-a-change-id",
+      }),
+    ),
+  ).rejects.toThrow(/session_nonce_change_id_shape/u);
 });

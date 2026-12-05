@@ -58,6 +58,22 @@ function snapshotRecord(row) {
   };
 }
 
+function assertDevicePublicKey(device, publicKey) {
+  if (
+    device.public_key_x !== publicKey.x ||
+    device.public_key_y !== publicKey.y
+  )
+    throw new SyncError("device_key_conflict");
+}
+
+function sameBytes(left, right) {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
 export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
   async function ownedDocument(ownerId, documentId) {
     if (typeof ownerId !== "string" || ownerId.length === 0)
@@ -73,7 +89,9 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
   async function requireOwnedDevice(ownerId, deviceId) {
     requireDeviceId(deviceId);
     const row = await db
-      .prepare("SELECT owner_id, state FROM devices WHERE device_id = ?1")
+      .prepare(
+        "SELECT owner_id, state, public_key_x, public_key_y FROM devices WHERE device_id = ?1",
+      )
       .bind(deviceId)
       .first();
     if (!row || row.owner_id !== ownerId) throw new SyncError("not_found");
@@ -106,7 +124,9 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       if (record.document_id !== documentId)
         throw new SyncError("malformed_request");
       requireEpoch(record.key_version);
-      await requireOwnedDevice(ownerId, record.device_id);
+      const device = await requireOwnedDevice(ownerId, record.device_id);
+      const key = requirePublicKey(record.public_key);
+      assertDevicePublicKey(device, key);
       if (!(await epochExists(documentId, record.key_version)))
         throw new SyncError("epoch_unknown");
       const existing = await db
@@ -123,13 +143,20 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
           return membershipWire(existing);
         throw new SyncError("key_state_conflict");
       }
-      const key = requirePublicKey(record.public_key);
+      if (record.role !== "self") {
+        const approver = await requireOwnedDevice(
+          ownerId,
+          record.approver_device_id,
+        );
+        if (approver.state === "revoked") throw new SyncError("device_revoked");
+        if (approver.state !== "active") throw new SyncError("device_pending");
+      }
       const createdAt = requireTimestamp(now());
       let result;
       try {
         result = await db
           .prepare(
-            "INSERT INTO device_memberships (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, role, approver_device_id, pairing_id, mac, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 WHERE EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2)",
+            "INSERT INTO device_memberships (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, role, approver_device_id, pairing_id, mac, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 WHERE EXISTS (SELECT 1 FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = ?2 AND d.owner_id = ?12) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?12 AND v.public_key_x = ?5 AND v.public_key_y = ?6 AND v.state <> 'revoked') AND (?7 = 'self' OR EXISTS (SELECT 1 FROM devices a WHERE a.device_id = ?8 AND a.owner_id = ?12 AND a.state = 'active'))",
           )
           .bind(
             documentId,
@@ -143,6 +170,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
             record.pairing_id,
             requireDigestBytes(record.mac, "membership_mac"),
             createdAt,
+            ownerId,
           )
           .run();
       } catch (error) {
@@ -175,13 +203,20 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       return rows.results.map(membershipWire);
     },
 
-    async putConfirmation(ownerId, documentId, record) {
+    async putConfirmation(
+      ownerId,
+      documentId,
+      record,
+      { replace = false } = {},
+    ) {
       await ownedDocument(ownerId, documentId);
       requireConfirmation(record);
       if (record.document_id !== documentId)
         throw new SyncError("malformed_request");
       requireEpoch(record.key_version);
-      await requireOwnedDevice(ownerId, record.device_id);
+      const device = await requireOwnedDevice(ownerId, record.device_id);
+      const key = requirePublicKey(record.public_key);
+      assertDevicePublicKey(device, key);
       if (!(await epochExists(documentId, record.key_version)))
         throw new SyncError("epoch_unknown");
       const existing = await db
@@ -196,15 +231,42 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
           confirmationIdentity(record)
         )
           return confirmationWire(existing);
-        throw new SyncError("key_state_conflict");
+        if (!replace) throw new SyncError("key_state_conflict");
+        const replacedAt = requireTimestamp(now());
+        const replaced = await db
+          .prepare(
+            "UPDATE key_confirmations SET context = ?4, roster_hash = ?5, plaintext_cutoff_seq = ?6, plaintext_prefix_digest = ?7, mac = ?8, created_at = ?9 WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?10) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?10 AND v.public_key_x = ?11 AND v.public_key_y = ?12)",
+          )
+          .bind(
+            documentId,
+            record.key_version,
+            record.device_id,
+            record.context,
+            requireDigestBytes(record.roster_hash),
+            requireCount(record.plaintext_cutoff_seq),
+            requireDigestBytes(record.plaintext_prefix_digest),
+            requireDigestBytes(record.mac, "confirmation_mac"),
+            replacedAt,
+            ownerId,
+            key.x,
+            key.y,
+          )
+          .run();
+        if (replaced.meta.changes !== 1) throw new SyncError("not_found");
+        const stored = await db
+          .prepare(
+            `SELECT ${confirmationColumns} FROM key_confirmations WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3`,
+          )
+          .bind(documentId, record.key_version, record.device_id)
+          .first();
+        return confirmationWire(stored);
       }
-      const key = requirePublicKey(record.public_key);
       const createdAt = requireTimestamp(now());
       let result;
       try {
         result = await db
           .prepare(
-            "INSERT INTO key_confirmations (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, context, roster_hash, plaintext_cutoff_seq, plaintext_prefix_digest, mac, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2)",
+            "INSERT INTO key_confirmations (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, context, roster_hash, plaintext_cutoff_seq, plaintext_prefix_digest, mac, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND e.key_version = ?2 AND d.owner_id = ?13) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?3 AND v.owner_id = ?13 AND v.public_key_x = ?5 AND v.public_key_y = ?6 AND v.state <> 'revoked')",
           )
           .bind(
             documentId,
@@ -219,6 +281,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
             requireDigestBytes(record.plaintext_prefix_digest),
             requireDigestBytes(record.mac, "confirmation_mac"),
             createdAt,
+            ownerId,
           )
           .run();
       } catch (error) {
@@ -364,6 +427,11 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         results = await db.batch([
           db
             .prepare(
+              "UPDATE pairings SET state = 'expired', updated_at = ?4 WHERE document_id = ?1 AND new_device_id = ?2 AND state IN ('reserved', 'new_committed', 'trusted_committed', 'revealed', 'approved') AND expires_at <= ?4 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?3)",
+            )
+            .bind(documentId, newDeviceId, ownerId, current),
+          db
+            .prepare(
               "INSERT INTO pairings (pairing_id, document_id, owner_id, new_device_id, trusted_device_id, state, round, attempts, created_at, updated_at, expires_at) SELECT ?1, ?2, ?3, ?4, ?5, 'reserved', 1, 0, ?6, ?6, ?7 WHERE EXISTS (SELECT 1 FROM documents d WHERE d.id = ?2 AND d.owner_id = ?3) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?4 AND v.owner_id = ?3 AND v.state = 'pending')",
             )
             .bind(
@@ -387,7 +455,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
           throw new SyncError("pairing_replayed");
         throw storageError(error);
       }
-      if (results[0].meta.changes !== 1) {
+      if (results[1].meta.changes !== 1) {
         const existing = await db
           .prepare(
             "SELECT 1 AS found FROM pairings WHERE document_id = ?1 AND new_device_id = ?2 AND state IN ('reserved', 'new_committed', 'trusted_committed', 'revealed', 'approved')",
@@ -397,7 +465,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         if (existing) throw new SyncError("pairing_replayed");
         throw new SyncError("not_found");
       }
-      return pairingRecord(results[1].results[0]);
+      return pairingRecord(results[2].results[0]);
     },
 
     async readPairing(ownerId, documentId, pairingId) {
@@ -450,6 +518,29 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       const current = requireTimestamp(now());
       const expiresAt =
         pairing.expires_at + E2EE_STORAGE_LIMITS.pairingReadBackWindowMs;
+      const baseRosterBytes = requireDigestBytes(baseRosterHash);
+      const proposedRosterHashBytes = requireDigestBytes(proposedRosterHash);
+      const manifestMacBytes = requireDigestBytes(manifestMac, "manifest_mac");
+      const matches = (row) =>
+        row.grant_id === grantId &&
+        row.base_key_version === baseKeyVersion &&
+        row.base_rotation_id === baseRotationId &&
+        sameBytes(row.base_roster_hash, baseRosterBytes) &&
+        sameBytes(row.proposed_roster_hash, proposedRosterHashBytes) &&
+        sameBytes(row.manifest, manifestBytes) &&
+        sameBytes(row.manifest_mac, manifestMacBytes) &&
+        sameBytes(row.proposed_roster, rosterBytes) &&
+        row.expires_at === expiresAt;
+      const existing = await db
+        .prepare(
+          `SELECT ${snapshotColumns} FROM pairing_grant_snapshots WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3`,
+        )
+        .bind(pairingId, documentId, ownerId)
+        .first();
+      if (existing) {
+        if (matches(existing)) return snapshotRecord(existing);
+        throw new SyncError("key_state_conflict");
+      }
       let results;
       try {
         results = await db.batch([
@@ -464,10 +555,10 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
               ownerId,
               baseKeyVersion,
               baseRotationId,
-              requireDigestBytes(baseRosterHash),
-              requireDigestBytes(proposedRosterHash),
+              baseRosterBytes,
+              proposedRosterHashBytes,
               manifestBytes,
-              requireDigestBytes(manifestMac, "manifest_mac"),
+              manifestMacBytes,
               rosterBytes,
               current,
               expiresAt,
@@ -481,9 +572,20 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       } catch (error) {
         const detail = `${error?.message ?? ""} ${error?.cause?.message ?? ""}`;
         if (
-          detail.includes("UNIQUE constraint failed: pairing_grant_snapshots")
-        )
+          detail.includes(
+            "UNIQUE constraint failed: pairing_grant_snapshots",
+          ) ||
+          detail.includes("grant_expiry_mismatch")
+        ) {
+          const raced = await db
+            .prepare(
+              `SELECT ${snapshotColumns} FROM pairing_grant_snapshots WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3`,
+            )
+            .bind(pairingId, documentId, ownerId)
+            .first();
+          if (raced && matches(raced)) return snapshotRecord(raced);
           throw new SyncError("key_state_conflict");
+        }
         throw storageError(error);
       }
       if (results[0].meta.changes !== 1) throw new SyncError("not_found");
@@ -517,9 +619,13 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         results = await db.batch([
           db
             .prepare(
-              "DELETE FROM pairing_grant_snapshots WHERE rowid IN (SELECT rowid FROM pairing_grant_snapshots WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
+              "DELETE FROM pairing_grant_snapshots WHERE rowid IN (SELECT s.rowid FROM pairing_grant_snapshots s WHERE s.expires_at <= ?1 AND EXISTS (SELECT 1 FROM pairings p WHERE p.pairing_id = s.pairing_id AND p.expires_at + ?3 <= ?1) ORDER BY s.expires_at LIMIT ?2)",
             )
-            .bind(current, checkedLimit),
+            .bind(
+              current,
+              checkedLimit,
+              E2EE_STORAGE_LIMITS.pairingReadBackWindowMs,
+            ),
           db
             .prepare(
               "DELETE FROM pairings WHERE rowid IN (SELECT rowid FROM pairings WHERE expires_at + ?3 <= ?1 ORDER BY expires_at LIMIT ?2)",
@@ -539,6 +645,11 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
               "DELETE FROM device_recovery_challenges WHERE rowid IN (SELECT rowid FROM device_recovery_challenges WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
             )
             .bind(current, checkedLimit),
+          db
+            .prepare(
+              "DELETE FROM device_credential_operations WHERE rowid IN (SELECT rowid FROM device_credential_operations WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
+            )
+            .bind(current, checkedLimit),
         ]);
       } catch (error) {
         throw storageError(error);
@@ -548,6 +659,7 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
         pairings: results[1].meta.changes,
         credentialCandidates: results[2].meta.changes,
         recoveryChallenges: results[3].meta.changes,
+        credentialOperations: results[4].meta.changes,
       };
     },
   };

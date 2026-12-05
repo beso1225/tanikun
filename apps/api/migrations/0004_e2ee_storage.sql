@@ -424,6 +424,17 @@ BEGIN
   SELECT RAISE(ABORT, 'epoch_closed_immutable');
 END;
 
+-- Active-epoch shares are durable. A share is reserved before a usable wrap is
+-- readable and is never reclaimed, so an open epoch's share_count may only grow.
+-- The closed-epoch trigger above rejects every later change, including a change
+-- to the fixed final count.
+CREATE TRIGGER document_epochs_share_count_monotonic
+BEFORE UPDATE OF share_count ON document_epochs
+WHEN OLD.closed_at IS NULL AND NEW.share_count < OLD.share_count
+BEGIN
+  SELECT RAISE(ABORT, 'share_count_decreased');
+END;
+
 -- One AES-256-GCM key envelope per (document, epoch, device). The stored fields
 -- are the complete canonical wrap context: the wrap AAD is rebuilt from them.
 -- A foreign or missing device fails the device foreign key; the same envelope
@@ -751,9 +762,13 @@ CREATE TABLE pairings (
       )
     ),
   round INTEGER NOT NULL DEFAULT 1
-    CONSTRAINT pairing_round_range CHECK (round BETWEEN 1 AND 3),
+    CONSTRAINT pairing_round_range CHECK (
+      typeof(round) = 'integer' AND round BETWEEN 1 AND 3
+    ),
   attempts INTEGER NOT NULL DEFAULT 0
-    CONSTRAINT pairing_attempts_range CHECK (attempts BETWEEN 0 AND 3),
+    CONSTRAINT pairing_attempts_range CHECK (
+      typeof(attempts) = 'integer' AND attempts BETWEEN 0 AND 3
+    ),
   new_commitment BLOB
     CONSTRAINT pairing_new_commitment_shape CHECK (
       new_commitment IS NULL
@@ -806,8 +821,9 @@ CREATE TABLE pairings (
     ),
   CONSTRAINT pairing_lifetime CHECK (expires_at = created_at + 600000),
   CONSTRAINT pairing_attempts_within_rounds CHECK (attempts <= round),
+  -- Three human rejections are terminal and only three rejections are terminal.
   CONSTRAINT pairing_terminal_attempts CHECK (
-    state <> 'failed_attempts' OR attempts = 3
+    (attempts = 3) = (state = 'failed_attempts')
   ),
   CONSTRAINT pairing_distinct_participants CHECK (
     trusted_device_id IS NULL OR trusted_device_id <> new_device_id
@@ -823,6 +839,8 @@ CREATE UNIQUE INDEX pairings_one_live
     'revealed',
     'approved'
   );
+CREATE UNIQUE INDEX pairings_scope
+  ON pairings(pairing_id, document_id, owner_id);
 CREATE INDEX pairings_expiry ON pairings(expires_at);
 CREATE INDEX pairings_owner ON pairings(owner_id, created_at);
 CREATE INDEX pairings_new_device ON pairings(new_device_id, state);
@@ -833,11 +851,11 @@ CREATE TABLE pairing_round_resets (
   pairing_id TEXT NOT NULL REFERENCES pairings(pairing_id) ON DELETE CASCADE,
   from_round INTEGER NOT NULL
     CONSTRAINT pairing_reset_from_round_range CHECK (
-      from_round BETWEEN 1 AND 2
+      typeof(from_round) = 'integer' AND from_round BETWEEN 1 AND 2
     ),
   to_round INTEGER NOT NULL
     CONSTRAINT pairing_reset_to_round_range CHECK (
-      to_round BETWEEN 2 AND 3
+      typeof(to_round) = 'integer' AND to_round BETWEEN 2 AND 3
     ),
   reject_id TEXT NOT NULL
     CONSTRAINT pairing_reset_reject_id_shape CHECK (
@@ -853,6 +871,24 @@ CREATE TABLE pairing_round_resets (
   CONSTRAINT pairing_reset_round_step CHECK (to_round = from_round + 1)
 );
 
+-- Durable identity of the terminal third human reject. An exact retry of that
+-- reject by reject_id returns the recorded terminal result even though no
+-- further round exists.
+CREATE TABLE pairing_terminal_rejects (
+  pairing_id TEXT PRIMARY KEY NOT NULL
+    REFERENCES pairings(pairing_id) ON DELETE CASCADE,
+  reject_id TEXT NOT NULL
+    CONSTRAINT pairing_terminal_reject_id_shape CHECK (
+      length(reject_id) BETWEEN 1 AND 64
+      AND reject_id NOT GLOB '*[^A-Za-z0-9_-]*'
+    ),
+  created_at INTEGER NOT NULL
+    CONSTRAINT pairing_terminal_reject_created_range CHECK (
+      typeof(created_at) = 'integer'
+      AND created_at BETWEEN 0 AND 9007199254740991
+    )
+);
+
 -- Immutable approved grant snapshot. Approval stores this copy instead of live
 -- wraps, memberships, or confirmations; activation reads it and writes the live
 -- rows. The snapshot is retained for the pairing expiry plus ten minutes for
@@ -864,8 +900,7 @@ CREATE TABLE pairing_grant_snapshots (
       length(grant_id) = 22
       AND grant_id NOT GLOB '*[^A-Za-z0-9_-]*'
     ),
-  pairing_id TEXT NOT NULL UNIQUE
-    REFERENCES pairings(pairing_id) ON DELETE CASCADE,
+  pairing_id TEXT NOT NULL UNIQUE,
   document_id TEXT NOT NULL REFERENCES documents(id),
   owner_id TEXT NOT NULL REFERENCES users(id),
   base_key_version INTEGER NOT NULL
@@ -915,19 +950,114 @@ CREATE TABLE pairing_grant_snapshots (
       typeof(expires_at) = 'integer'
       AND expires_at BETWEEN 0 AND 9007199254740991
     ),
-  CONSTRAINT grant_readback_window CHECK (expires_at > created_at)
+  CONSTRAINT grant_readback_window CHECK (expires_at > created_at),
+  -- The snapshot belongs to exactly the pairing's document and owner. The
+  -- composite parent key is pairings_scope above.
+  FOREIGN KEY (pairing_id, document_id, owner_id)
+    REFERENCES pairings(pairing_id, document_id, owner_id) ON DELETE CASCADE
 );
+
+-- The snapshot's read-back deadline is exactly the pairing expiry plus the
+-- ten-minute window. SQLite cannot express a cross-table CHECK, so triggers
+-- fence both insert and update.
+CREATE TRIGGER pairing_grant_snapshots_expiry_insert
+BEFORE INSERT ON pairing_grant_snapshots
+WHEN NEW.expires_at <> (
+  SELECT expires_at + 600000 FROM pairings WHERE pairing_id = NEW.pairing_id
+)
+BEGIN
+  SELECT RAISE(ABORT, 'grant_expiry_mismatch');
+END;
+
+CREATE TRIGGER pairing_grant_snapshots_expiry_update
+BEFORE UPDATE ON pairing_grant_snapshots
+WHEN NEW.expires_at <> (
+  SELECT expires_at + 600000 FROM pairings WHERE pairing_id = NEW.pairing_id
+)
+BEGIN
+  SELECT RAISE(ABORT, 'grant_expiry_mismatch');
+END;
 
 CREATE INDEX pairing_grant_snapshots_expiry
   ON pairing_grant_snapshots(expires_at);
 CREATE INDEX pairing_grant_snapshots_document
   ON pairing_grant_snapshots(document_id, owner_id);
 
--- A distinct AES change may not reuse a stored (document, key_version, nonce).
--- The partial index covers AES rows only: a dev-bearer none row has no nonce.
--- A Phase 5 database with two AES rows already sharing an epoch and nonce would
--- fail this migration; Phase 5 clients use fresh random 12-byte nonces, so no
--- conforming database can contain such a pair.
-CREATE UNIQUE INDEX changes_aes_nonce_unique
-  ON changes(document_id, key_version, nonce)
-  WHERE crypto_alg = 'AES-256-GCM';
+-- Committed renewal/recovery operation identity. The pending candidate slot may
+-- be replaced or expire, so this durable ledger keeps the exact installed
+-- operation id bound to the installed credential revision and purpose for the
+-- read-back lifetime. Credential lifecycle transactions belong to issue #207.
+CREATE TABLE device_credential_operations (
+  device_id TEXT NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+  purpose TEXT NOT NULL
+    CONSTRAINT credential_operation_purpose CHECK (
+      purpose IN ('renewal', 'recovery')
+    ),
+  operation_id TEXT NOT NULL
+    CONSTRAINT credential_operation_id_shape CHECK (
+      length(operation_id) = 22
+      AND operation_id NOT GLOB '*[^A-Za-z0-9_-]*'
+    ),
+  credential_digest BLOB NOT NULL
+    CONSTRAINT credential_operation_digest_shape CHECK (
+      typeof(credential_digest) = 'blob' AND length(credential_digest) = 32
+    ),
+  credential_revision INTEGER NOT NULL
+    CONSTRAINT credential_operation_revision_range CHECK (
+      typeof(credential_revision) = 'integer'
+      AND credential_revision BETWEEN 0 AND 9007199254740991
+    ),
+  recovery_key_revision INTEGER NOT NULL
+    CONSTRAINT credential_operation_key_revision_range CHECK (
+      typeof(recovery_key_revision) = 'integer'
+      AND recovery_key_revision BETWEEN 0 AND 9007199254740991
+    ),
+  created_at INTEGER NOT NULL
+    CONSTRAINT credential_operation_created_range CHECK (
+      typeof(created_at) = 'integer'
+      AND created_at BETWEEN 0 AND 9007199254740991
+    ),
+  expires_at INTEGER NOT NULL
+    CONSTRAINT credential_operation_expiry_range CHECK (
+      typeof(expires_at) = 'integer'
+      AND expires_at BETWEEN 0 AND 9007199254740991
+    ),
+  CONSTRAINT credential_operation_lifetime CHECK (expires_at > created_at),
+  PRIMARY KEY (device_id, purpose, operation_id)
+);
+
+CREATE INDEX device_credential_operations_expiry
+  ON device_credential_operations(expires_at);
+
+-- Session-only nonce ledger. The change log itself stays mode-blind and may
+-- contain repeated AES nonces from Phase 5 or dev-bearer history. A session
+-- AES write inserts one ledger row atomically with its change; the primary key
+-- is the session-side nonce uniqueness rule. Dev-bearer never writes here.
+CREATE TABLE session_change_nonces (
+  document_id TEXT NOT NULL REFERENCES documents(id),
+  key_version INTEGER NOT NULL
+    CONSTRAINT session_nonce_key_version_range CHECK (
+      typeof(key_version) = 'integer'
+      AND key_version BETWEEN 1 AND 9007199254740991
+    ),
+  nonce BLOB NOT NULL
+    CONSTRAINT session_nonce_shape CHECK (
+      typeof(nonce) = 'blob' AND length(nonce) = 12
+    ),
+  change_id TEXT NOT NULL
+    CONSTRAINT session_nonce_change_id_shape CHECK (
+      length(change_id) = 64
+      AND change_id NOT GLOB '*[^0-9a-f]*'
+    ),
+  created_at INTEGER NOT NULL
+    CONSTRAINT session_nonce_created_range CHECK (
+      typeof(created_at) = 'integer'
+      AND created_at BETWEEN 0 AND 9007199254740991
+    ),
+  PRIMARY KEY (document_id, key_version, nonce),
+  FOREIGN KEY (document_id, change_id)
+    REFERENCES changes(document_id, change_id)
+);
+
+CREATE INDEX session_change_nonces_change
+  ON session_change_nonces(document_id, change_id);

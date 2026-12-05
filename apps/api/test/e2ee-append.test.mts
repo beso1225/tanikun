@@ -16,6 +16,7 @@ import {
   deviceA,
   documentId,
   fixture,
+  foreignOwnerId,
   hexId,
   initializeEpochOne,
   noneEnvelope,
@@ -118,6 +119,7 @@ it("accepts AES changes, treats exact retries as duplicates, and conflicts on a 
   const retry = await repository.append(ownerId, documentId, [change]);
   expect(retry).toEqual(first);
   expect(await epochCounter(1)).toBe(1);
+  expect(await countRows("session_change_nonces")).toBe(1);
   expect(await changeCount()).toBe(4);
   await expect(
     repository.append(ownerId, documentId, [
@@ -180,6 +182,7 @@ it("rejects a new retired-epoch change while accepting its committed duplicate",
   ]);
   expect(await epochCounter(2)).toBe(1);
   expect(await epochCounter(1)).toBe(1);
+  expect(await countRows("session_change_nonces")).toBe(2);
 });
 
 it("rejects a distinct change that reuses a stored nonce, and serializes concurrent reuse", async () => {
@@ -188,12 +191,14 @@ it("rejects a distinct change that reuses a stored nonce, and serializes concurr
   const nonceFill = 5;
   const first = aesEnvelope({ changeId: "1".repeat(64), nonceFill });
   await repository.append(ownerId, documentId, [first]);
+  expect(await countRows("session_change_nonces")).toBe(1);
   await expect(
     repository.append(ownerId, documentId, [
       aesEnvelope({ changeId: "2".repeat(64), nonceFill }),
     ]),
   ).rejects.toMatchObject({ code: "nonce_reuse" });
   expect(await documentCursor()).toBe(4);
+  expect(await countRows("session_change_nonces")).toBe(1);
 
   const results = await Promise.allSettled([
     repository.append(ownerId, documentId, [
@@ -210,6 +215,77 @@ it("rejects a distinct change that reuses a stored nonce, and serializes concurr
     results.find((result) => result.status === "rejected").reason,
   ).toMatchObject({ code: "nonce_reuse" });
   expect(await documentCursor()).toBe(5);
+  expect(await countRows("session_change_nonces")).toBe(2);
+});
+
+it("ranks a batch-wide conflict ahead of an earlier budget or policy error", async () => {
+  await seededSession();
+  const repository = sessionRepository();
+  const existing = aesEnvelope({ changeId: "e".repeat(64), nonceFill: 20 });
+  await repository.append(ownerId, documentId, [existing]);
+  await env.DB.prepare(
+    "UPDATE document_epochs SET change_count = 1073741824 WHERE document_id = ?1 AND key_version = 1",
+  )
+    .bind(documentId)
+    .run();
+  const conflict = { ...existing, payload: btoa("different ciphertext") };
+  const budgetNew = aesEnvelope({ changeId: "1".repeat(64), nonceFill: 21 });
+  const plaintextNew = noneEnvelope({ changeId: "2".repeat(64) });
+  for (const batch of [
+    [budgetNew, conflict],
+    [conflict, budgetNew],
+    [plaintextNew, conflict],
+    [conflict, plaintextNew],
+  ]) {
+    await expect(
+      repository.append(ownerId, documentId, batch),
+    ).rejects.toMatchObject({ code: "change_conflict" });
+    expect(await documentCursor()).toBe(4);
+    expect(await changeCount()).toBe(4);
+    expect(await countRows("session_change_nonces")).toBe(1);
+  }
+  expect(await epochCounter(1)).toBe(1073741824);
+});
+
+it("rejects one request that carries two envelopes for one change id", async () => {
+  await seededSession();
+  const repository = sessionRepository();
+  const change = aesEnvelope({ changeId: "3".repeat(64), nonceFill: 22 });
+  await expect(
+    repository.append(ownerId, documentId, [
+      change,
+      { ...change, payload: btoa("another ciphertext") },
+    ]),
+  ).rejects.toMatchObject({ code: "change_conflict" });
+  expect(await documentCursor()).toBe(3);
+  expect(await changeCount()).toBe(3);
+  expect(await countRows("session_change_nonces")).toBe(0);
+});
+
+it("keeps the session append owner fence inside the batch", async () => {
+  await seededSession();
+  await seedAccount(foreignOwnerId);
+  const database = {
+    prepare: (sql) => env.DB.prepare(sql),
+    batch: async (statements) => {
+      await env.DB.prepare("UPDATE documents SET owner_id = ?2 WHERE id = ?1")
+        .bind(documentId, foreignOwnerId)
+        .run();
+      return env.DB.batch(statements);
+    },
+  };
+  const repository = createSessionChangeRepository(database, {
+    now: () => 1_767_225_600_100,
+  });
+  await expect(
+    repository.append(ownerId, documentId, [
+      aesEnvelope({ changeId: "4".repeat(64), nonceFill: 23 }),
+    ]),
+  ).rejects.toMatchObject({ code: "not_found" });
+  expect(await documentCursor()).toBe(3);
+  expect(await changeCount()).toBe(3);
+  expect(await countRows("session_change_nonces")).toBe(0);
+  expect(await epochCounter(1)).toBe(0);
 });
 
 it("pauses new rows but still recovers exact duplicates", async () => {
@@ -374,4 +450,21 @@ it("keeps dev-bearer append completely outside Phase 6 policy", async () => {
   });
   expect(await epochCounter(1)).toBe(0);
   expect(await countRows("document_key_state")).toBe(1);
+});
+
+it("accepts a dev-bearer AES nonce collision without touching the session ledger", async () => {
+  await seedAccount();
+  await seedDocument({ noneRows: 0, lastSeq: 0 });
+  const repository = devRepository();
+  const first = aesEnvelope({ changeId: "a".repeat(64), nonceFill: 24 });
+  const second = aesEnvelope({ changeId: "b".repeat(64), nonceFill: 24 });
+  expect(await repository.append(ownerId, documentId, [first])).toMatchObject({
+    cursor: 1,
+  });
+  expect(await repository.append(ownerId, documentId, [second])).toMatchObject({
+    cursor: 2,
+  });
+  expect(await changeCount()).toBe(2);
+  expect(await countRows("session_change_nonces")).toBe(0);
+  expect(await countRows("document_key_state")).toBe(0);
 });
