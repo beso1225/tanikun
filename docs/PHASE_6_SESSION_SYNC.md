@@ -195,7 +195,7 @@ Every command ran inside `nix develop` on branch
 | ---------------------------------------------------------------------------------- | --------------------------------------------------------- |
 | `just test`                                                                        | 186 passed, 0 failed                                      |
 | `just test-d1`                                                                     | 536 passed, 0 failed                                      |
-| `just test-browser`                                                                | 159 passed, 0 failed                                      |
+| `just test-browser`                                                                | 158 passed, 0 failed                                      |
 | `just test-sync`                                                                   | 49 passed, 1 skipped (packaged-only case), 0 failed       |
 | `just test-session-proof`                                                          | 17 passed, 3 skipped (packaged-only cases), 0 failed      |
 | `just lint`                                                                        | passed                                                    |
@@ -207,6 +207,6 @@ Every command ran inside `nix develop` on branch
 
 The packaged-only session cases are skipped when `TANIKUN_WEB_DIST` and
 `TANIKUN_API_DIST` are unset; the same suite passes with both Nix outputs set.
-These counts were recorded after the round 7 review revisions; the earlier row
+These counts were recorded after the round 8 review revisions; the earlier row
 for `just test-d1` was stale because the review branch had added cases after that
 table was written.
