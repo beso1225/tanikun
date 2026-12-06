@@ -31,6 +31,30 @@ const STATUS_LABELS = Object.freeze({
   history_mismatch: "履歴が一致しません",
   stale_account: "アカウントが切り替わりました",
   paused: "アカウント切り替え中",
+  key_not_initialized: "暗号化キーの初期化が必要です",
+  key_not_confirmed: "暗号化キーの確認が必要です",
+  device_pending: "端末の承認待ちです",
+  device_missing: "端末の登録が必要です",
+  device_revoked: "端末が失効しています",
+  device_session_invalid: "端末の資格情報が無効です",
+  recent_auth_required: "再認証が必要です",
+  nonce_reuse: "暗号化キーの更新が必要です",
+  nonce_counter_lost: "暗号化状態が失われました",
+  epoch_share_exhausted: "暗号化キーの更新が必要です",
+  key_state_conflict: "暗号化キーの状態が競合しました",
+  cutoff_conflict: "同期履歴が更新されました",
+  plaintext_prefix_mismatch: "同期履歴が一致しません",
+  decrypt_failed: "暗号化データを復号できません",
+  payload_truncated: "暗号化データが破損しています",
+  crypto_unavailable: "この環境では暗号化を利用できません",
+  epoch_unknown: "暗号化キーの世代が不明です",
+  epoch_superseded: "暗号化キーの世代が古いです",
+  write_paused: "同期が一時停止中です",
+  membership_unverified: "端末の登録情報を確認できません",
+  roster_mismatch: "端末の登録情報が一致しません",
+  payload_too_large: "大きすぎる変更を保留中です（他は同期済み）",
+  aborted: "同期を中止しました",
+  unauthorized: "再認証が必要です",
 });
 
 let current = {
@@ -77,6 +101,12 @@ const RETRYABLE_CODES = new Set([
   "temporarily_unavailable",
   "sync_failed",
   "rate_limited",
+  "key_not_initialized",
+  "key_not_confirmed",
+  "recent_auth_required",
+  "device_session_invalid",
+  "device_missing",
+  "payload_too_large",
 ]);
 
 function retryIsSafe(state, code) {
@@ -344,18 +374,43 @@ function createCoordinator(config, storage, statusClient, auth) {
         documentId,
         getCsrfToken: () => statusClient?.csrfToken ?? "",
       });
+      const setCredential = (credential) => {
+        keyStateTransport.setCredential(credential);
+        deviceTransport.setCredential(credential);
+      };
+      const maintainCredential = async () => {
+        const result = await deviceStore.renewDeviceFlow(scope, {
+          transport: deviceTransport,
+          fence,
+          sessionToken: statusClient?.csrfToken ?? "",
+        });
+        if (result.status !== "installed")
+          throw Object.assign(
+            new Error(result.reason ?? "device_session_invalid"),
+            { code: result.reason ?? "device_session_invalid" },
+          );
+        const installed = await deviceStore.readCredential(scope);
+        if (installed === null)
+          throw Object.assign(new Error("device_missing"), {
+            code: "device_missing",
+          });
+        setCredential(installed.credential);
+        return installed;
+      };
       return createE2eeSession({
         scope,
         deviceStore,
         keyState: keyStateTransport,
         transport,
         verifySession,
+        refreshDevice: maintainCredential,
         ensureDevice: async ({ documentId: id }) => {
           const deviceScope = { ...scope, documentId: id };
-          const existing = await deviceStore.readCredential(deviceScope);
+          let existing = await deviceStore.readCredential(deviceScope);
+          if (existing !== null && existing.expiresAt <= Date.now())
+            existing = await maintainCredential();
           if (existing !== null) {
-            keyStateTransport.setCredential(existing.credential);
-            deviceTransport.setCredential(existing.credential);
+            setCredential(existing.credential);
             return;
           }
           const result = await deviceStore.registerDeviceFlow(deviceScope, {
@@ -371,8 +426,7 @@ function createCoordinator(config, storage, statusClient, auth) {
             throw Object.assign(new Error("device_missing"), {
               code: "device_missing",
             });
-          keyStateTransport.setCredential(installed.credential);
-          deviceTransport.setCredential(installed.credential);
+          setCredential(installed.credential);
         },
         deviceState: ({ deviceId }) =>
           deviceTransport.state(documentId, deviceId),
@@ -410,6 +464,7 @@ function createCoordinator(config, storage, statusClient, auth) {
         (code === "unauthorized" || code === "reauth_required")
       ) {
         sessionClient?.clear();
+        coordinator?.abort?.();
         coordinator = null;
         notifyAuth({ code: "reauth_required" });
         setStatus("reauth_required");
@@ -419,6 +474,7 @@ function createCoordinator(config, storage, statusClient, auth) {
         CONFIG?.mode === M.SESSION &&
         (code === "stale_account" || code === "account_changed")
       ) {
+        coordinator?.abort?.();
         coordinator = null;
         notifyAuth({ code });
         setStatus("error", code);
