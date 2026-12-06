@@ -3533,6 +3533,7 @@ test("real coordinator and prepare retain a real AES backlog on counter rollback
           transport,
           documentId: scope.documentId,
           apiOrigin: scope.apiOrigin,
+          accountHandle: scope.accountHandle,
           syncStore,
           metadataStore: {
             async read() {
