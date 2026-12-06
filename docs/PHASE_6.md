@@ -1775,7 +1775,17 @@ for malformed syntax or type, `401 unauthorized`, `403 origin_forbidden`,
 `403 csrf_forbidden`, `403 recent_auth_required`, `404 not_found` for a missing
 or foreign document, device, or pairing, `405 method_not_allowed`,
 `415 unsupported_media_type`, and `503 temporarily_unavailable`. A closed
-deployment gate is also an indistinguishable `404 not_found`.
+deployment gate is also an indistinguishable not-found response on the active
+mode's ordinary unknown-route path.
+
+> Amendment (#207, round 1, 2026-12-06): a renewal options call outside the
+> thirty-day renewal window returns `409 credential_rotation_stale`. The table
+> above defines that code for confirm; #207 reuses it for the pre-window
+> refusal until a dedicated code is added. The implementation also makes the
+> closed device gate indistinguishable from any unknown route of the active
+> mode, including its Origin and CORS handling, rather than a synthetic
+> pre-Origin `404`. See
+> [docs/PHASE_6_DEVICE_ROUTES.md](PHASE_6_DEVICE_ROUTES.md).
 
 ### Caps and rate limits
 

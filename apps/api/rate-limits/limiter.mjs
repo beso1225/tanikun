@@ -67,9 +67,14 @@ function requirePolicy(policy) {
     !policy ||
     typeof policy.id !== "string" ||
     policy.id.length === 0 ||
-    !["address", "binding", "credential", "session", "account"].includes(
-      policy.scope,
-    ) ||
+    ![
+      "address",
+      "binding",
+      "credential",
+      "session",
+      "account",
+      "device",
+    ].includes(policy.scope) ||
     !Number.isSafeInteger(policy.limit) ||
     policy.limit < 1 ||
     !Number.isSafeInteger(policy.windowMs) ||

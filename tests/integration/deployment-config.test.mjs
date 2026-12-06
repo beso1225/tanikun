@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
+import { readPhase6DeviceConfig } from "../../apps/api/http/devices.mjs";
 import {
   assertDeploymentConfig,
   deploymentConfigErrors,
@@ -36,6 +37,7 @@ test("dev, session, and public plaintext settings are rejected", () => {
     AUTH_ORIGIN: "https://localhost:4300",
     RP_ID: "localhost",
     AUTH_RATE_LIMIT_KEY: "A".repeat(43),
+    PHASE6_DEVICE_GATE: "enabled",
     TEST_NEW_DOCUMENT_ID: "11111111-1111-4111-8111-111111111111",
     ALLOW_PUBLIC_SYNC: "true",
     SYNC_PUBLIC: "true",
@@ -54,17 +56,54 @@ test("dev, session, and public plaintext settings are rejected", () => {
   );
 });
 
+const sessionEnv = (overrides = {}) => ({
+  AUTH_MODE: "session",
+  APP_ENV: "test",
+  AUTH_ORIGIN: "https://localhost:4300",
+  RP_ID: "localhost",
+  AUTH_RATE_LIMIT_KEY: "A".repeat(43),
+  PHASE6_DEVICE_GATE: "enabled",
+  ...overrides,
+});
+
+test("the Phase 6 device gate is fail-closed outside an explicit local or test enable", () => {
+  for (const env of [
+    {},
+    sessionEnv({ PHASE6_DEVICE_GATE: undefined }),
+    sessionEnv({ PHASE6_DEVICE_GATE: "on" }),
+    sessionEnv({ APP_ENV: "production" }),
+    sessionEnv({ APP_ENV: "preview" }),
+    sessionEnv({ APP_ENV: "local", DEV_AUTH: "true" }),
+    sessionEnv({ AUTH_MODE: "dev_bearer" }),
+  ]) {
+    assert.equal(readPhase6DeviceConfig(env), null);
+  }
+  const open = readPhase6DeviceConfig(sessionEnv({ APP_ENV: "local" }));
+  assert.ok(open);
+  assert.equal(open.mode, "session");
+  assert.equal(open.deviceRoutes, true);
+  assert.equal(
+    readPhase6DeviceConfig(sessionEnv({ PHASE6_DEVICE_GATE: "true" })),
+    null,
+  );
+});
+
 test("environment-scoped production vars are checked too", () => {
   for (const environment of ["production", "preview"]) {
     const config = {
       env: {
         [environment]: {
-          vars: { APP_ENV: environment, AUTH_MODE: "dev_bearer" },
+          vars: {
+            APP_ENV: environment,
+            AUTH_MODE: "dev_bearer",
+            PHASE6_DEVICE_GATE: "enabled",
+          },
         },
       },
     };
     assert.deepEqual(deploymentConfigErrors(config), [
       `env.${environment}.vars.AUTH_MODE`,
+      `env.${environment}.vars.PHASE6_DEVICE_GATE`,
     ]);
   }
   assert.deepEqual(deploymentConfigErrors({ vars: { APP_ENV: "local" } }), [

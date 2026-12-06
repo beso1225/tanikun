@@ -335,9 +335,10 @@ only ADR-0013's shared structural, gap, duplicate, conflict, sequence, and batch
 steps; it never runs session key-state, pause, epoch, nonce, share, or budget
 policy. `none` remains
 local dev-bearer only. Every device, key-state, pairing, rotation, and revocation
-route is closed unless its gate is on, and a closed gate is an indistinguishable
-`404`. Default, preview, and production reject plaintext sync and unapproved key
-endpoints. PRF stays deferred with the Phase 5 physical evidence, and no Phase 6
+route is closed unless its gate is on, and a closed gate is indistinguishable
+from the active mode's unknown route (amended by #207): session mode keeps its
+Origin and CORS behavior, and default mode returns the same empty `404`. Default, preview, and
+production reject plaintext sync and unapproved key endpoints. PRF stays deferred with the Phase 5 physical evidence, and no Phase 6
 flow requests, requires, or stores PRF output. The threat model outline in
 `docs/PHASE_6.md` is approved here; issue #212 publishes it with separate
 honest-relay, active-relay, and compromised-client classes before storage and

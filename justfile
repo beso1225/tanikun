@@ -99,7 +99,12 @@ test-browser: build-web
 
 # Test existing browser assets without requiring the source build tools.
 test-browser-built:
-    node --test --test-timeout=60000 tests/integration/browser-display.test.mjs tests/integration/browser.test.mjs tests/integration/browser-phase2.test.mjs tests/integration/browser-persistence.test.mjs tests/integration/browser-persistence-convergence.test.mjs tests/integration/browser-sync-status.test.mjs tests/integration/auth-stale-status.test.mjs tests/integration/auth-rate-status.test.mjs tests/integration/auth-stale-logout.test.mjs tests/integration/auth-credentials.test.mjs tests/integration/auth-credential-faults.test.mjs
+    node --test --test-timeout=60000 tests/integration/browser-display.test.mjs tests/integration/browser.test.mjs tests/integration/browser-phase2.test.mjs tests/integration/browser-persistence.test.mjs tests/integration/browser-persistence-convergence.test.mjs tests/integration/browser-sync-status.test.mjs tests/integration/auth-stale-status.test.mjs tests/integration/auth-rate-status.test.mjs tests/integration/auth-stale-logout.test.mjs tests/integration/auth-credentials.test.mjs tests/integration/auth-credential-faults.test.mjs tests/integration/device-keys-browser.test.mjs
+
+# Verify the Phase 6 device key and E2EE IndexedDB store in Chromium. This
+# reads the source modules and needs no built page, Worker, or D1.
+test-device-keys:
+    node --test --test-timeout=120000 tests/integration/device-keys-browser.test.mjs
 
 # Build both source artifacts unless both packaged roots are supplied.
 _sync-artifacts:

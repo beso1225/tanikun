@@ -1649,6 +1649,18 @@ it("binds committed credential operations to the candidate installation", async 
   const sessionDigest = bytes(0x9a, 32);
   const sessionDigestTwo = bytes(0x9b, 32);
   const readBackExpiresAt = NOW + 1_000;
+  for (const digest of [sessionDigest, sessionDigestTwo]) {
+    await insertRow("sessions", {
+      digest,
+      user_id: ownerId,
+      csrf_digest: bytes(0x9c, 32),
+      created_at: NOW,
+      last_seen_at: NOW,
+      expires_at: NOW + 43_200_000,
+      idle_expires_at: NOW + 1_800_000,
+      recent_auth_at: NOW,
+    });
+  }
 
   await expect(
     repository.recordCommittedCredentialOperation({
