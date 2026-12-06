@@ -21,6 +21,7 @@
  */
 
 import {
+  CREDENTIAL_RENEWAL_MARGIN_MS,
   CREDENTIAL_RENEWAL_WINDOW_MS,
   E2EE_DEVICE_DATABASE,
   E2EE_DEVICE_STORES,
@@ -398,14 +399,6 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     // handle presence without a counter is a lost counter.
     if (existingKeys !== undefined && existingCounter === undefined)
       fail("nonce_counter_lost");
-    keys.put(
-      {
-        version: SESSION_RECORD_VERSION,
-        ...record,
-        createdAt: existingKeys?.createdAt ?? now(),
-      },
-      keysKey,
-    );
     if (existingCounter === undefined) {
       // Only an authenticated first installation may create the claim. A
       // surviving wrap, or any other installation evidence, means the epoch was
@@ -424,6 +417,14 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
         counterKey,
       );
     }
+    keys.put(
+      {
+        version: SESSION_RECORD_VERSION,
+        ...record,
+        createdAt: existingKeys?.createdAt ?? now(),
+      },
+      keysKey,
+    );
     await transactionDone(transaction);
   }
 
@@ -1035,6 +1036,18 @@ export function createDeviceHttpTransport({
   const path = (id) =>
     new URL(`/api/v1/sync/documents/${id}/devices`, base.origin).href;
 
+  // oxlint-disable-next-line unicorn/consistent-function-scoping
+  async function parseJson(response) {
+    try {
+      return await response.json();
+    } catch (error) {
+      if (error?.name === "AbortError") throw error;
+      throw new E2eeSessionError("malformed_response", {
+        status: response.status,
+      });
+    }
+  }
+
   async function send(id, body) {
     const target = id ?? documentId;
     if (typeof target !== "string") throw new E2eeSessionError("invalid_scope");
@@ -1070,7 +1083,7 @@ export function createDeviceHttpTransport({
           status: response.status,
         });
       }
-      return await response.json();
+      return await parseJson(response);
     } catch (error) {
       if (error instanceof E2eeSessionError) throw error;
       throw transportFailure(error);
@@ -1097,7 +1110,7 @@ export function createDeviceHttpTransport({
           status: response.status,
         });
       }
-      const body = await response.json();
+      const body = await parseJson(response);
       const row = (body.devices ?? []).find(
         (candidate) => candidate.device_id === deviceId,
       );
@@ -1143,7 +1156,7 @@ export function createDeviceHttpTransport({
           status: response.status,
         });
       }
-      return await response.json();
+      return await parseJson(response);
     } catch (error) {
       if (error instanceof E2eeSessionError) throw error;
       throw transportFailure(error);
@@ -1190,6 +1203,23 @@ export function createDeviceHttpTransport({
 // ---------------------------------------------------------------------------
 // Session controller
 // ---------------------------------------------------------------------------
+
+const ADMISSION_RETRY_CODES = new Set([
+  "rate_limited",
+  "recent_auth_required",
+  "unauthorized",
+  "csrf_forbidden",
+  "temporarily_unavailable",
+]);
+
+function isAdmissionRetryFailure(failure) {
+  return (
+    ADMISSION_RETRY_CODES.has(failure.code) ||
+    failure.status === 429 ||
+    failure.status === 401 ||
+    failure.status === 403
+  );
+}
 
 function isAmbiguousFailure(failure) {
   // The server may have committed whenever no definitive response was
@@ -1309,7 +1339,7 @@ export function createE2eeSession({
     if (
       device?.credential !== credential.credential &&
       typeof refreshDevice === "function" &&
-      remaining <= CREDENTIAL_RENEWAL_WINDOW_MS + 60 * 60 * 1000
+      remaining <= CREDENTIAL_RENEWAL_WINDOW_MS - CREDENTIAL_RENEWAL_MARGIN_MS
     ) {
       await refreshDevice({
         documentId: scope.documentId,
@@ -1361,11 +1391,13 @@ export function createE2eeSession({
     "network",
     "rate_limited",
     "temporarily_unavailable",
+    "server_error",
+    "recent_auth_required",
   ]);
 
   function isRetryablePreparationFailure(error) {
-    if (!(error instanceof E2eeSessionError)) return false;
-    if (error.status >= 500) return true;
+    if (!error || typeof error !== "object") return false;
+    if (Number.isInteger(error.status) && error.status >= 500) return true;
     return RETRYABLE_PREPARATION_CODES.has(error.code);
   }
 
@@ -1486,15 +1518,17 @@ export function createE2eeSession({
         }
         await recheck();
         guard(generation, signal);
-        const failureCode = result?.code ?? result?.kind;
-        fail(
-          failureCode === "payload_truncated" ||
-            failureCode === "plaintext_not_allowed"
-            ? failureCode
-            : failureCode === "rollback"
-              ? "rollback"
-              : "plaintext_prefix_mismatch",
-        );
+        let failureCode = result?.code ?? result?.kind ?? "malformed_response";
+        if (
+          failureCode === "malformed_response" ||
+          failureCode === "inconsistent_cursor" ||
+          failureCode === "invalid_response"
+        )
+          failureCode = "plaintext_prefix_mismatch";
+        throw new E2eeSessionError(failureCode, {
+          status: result?.status,
+          retryAfter: result?.retryAfter,
+        });
       }
       if (
         !Number.isSafeInteger(result.cursor) ||
@@ -1515,8 +1549,7 @@ export function createE2eeSession({
         record.cutoff = result.cursor;
       }
       cutoff = record.cutoff;
-      if (cutoff > 0 && result.cursor < record.observedHighWater)
-        fail("plaintext_prefix_mismatch");
+      if (result.cursor < record.observedHighWater) fail("rollback");
       // Persist the high-water evidence before validating this page or
       // rechecking the session.
       await withIdentityMutation(generation, signal, () =>
@@ -1557,8 +1590,19 @@ export function createE2eeSession({
       cutoff,
       changeIds: record.changeIds,
     });
-    if (digest !== undefined && digest !== computed)
+    if (digest !== undefined && digest !== computed) {
+      // The candidate map is incompatible with the authenticated digest. Keep
+      // the observed high-water, but discard the cursor and candidates so the
+      // next attempt restages from sequence zero.
+      record.changeIds = [];
+      record.cursor = 0;
+      record.complete = false;
+      record.digest = null;
+      await withIdentityMutation(generation, signal, () =>
+        store.writePrefix(scope, { ...record }),
+      );
       fail("plaintext_prefix_mismatch");
+    }
     guard(generation, signal);
     record.complete = true;
     record.digest = computed;
@@ -1623,6 +1667,13 @@ export function createE2eeSession({
     // The claim and its compromise stop are independent of the handle row.
     const counter = await store.readCounter(scope, keyVersion);
     if (counter === null) fail("nonce_counter_lost");
+    if (
+      !Number.isSafeInteger(counter.counter) ||
+      !Number.isSafeInteger(counter.highWater) ||
+      counter.counter < counter.highWater ||
+      counter.claim !== true
+    )
+      fail("nonce_counter_lost");
     if (counter.compromised === true) fail("nonce_reuse");
     if (keys.compromised === true) fail("nonce_reuse");
 
@@ -1828,10 +1879,18 @@ export function createE2eeSession({
         );
       } catch (error) {
         guard(generation, signal);
+        await recheck();
+        guard(generation, signal);
         const failure = transportFailure(error);
         if (isAmbiguousFailure(failure)) {
           pending = true;
           fail("key_not_initialized", { status: failure.status });
+        }
+        if (isAdmissionRetryFailure(failure)) {
+          // A lost POST success may be waiting behind 429/403/401 admission.
+          // Keep the exact body so a later retry can read it back.
+          pending = true;
+          throw failure;
         }
         if (failure.code === "cutoff_conflict") {
           await withIdentityMutation(generation, signal, () =>
@@ -1920,6 +1979,8 @@ export function createE2eeSession({
         });
       } catch (error) {
         guard(generation, signal);
+        await recheck();
+        guard(generation, signal);
         const failure = transportFailure(error);
         if (failure.code === "cutoff_conflict") {
           await withIdentityMutation(generation, signal, () =>
@@ -1948,6 +2009,10 @@ export function createE2eeSession({
           // Keep the exact pending body. A later sync retries the read-back.
           pending = true;
           fail("key_not_initialized", { status: failure.status });
+        }
+        if (isAdmissionRetryFailure(failure)) {
+          pending = true;
+          throw failure;
         }
         await withIdentityMutation(generation, signal, () =>
           store.clearPendingInit(scope),
@@ -2168,6 +2233,8 @@ export function createE2eeSession({
             state = await readState(signal, generation);
           } catch (error) {
             guard(generation, signal);
+            await recheck();
+            guard(generation, signal);
             if (
               error instanceof E2eeSessionError &&
               error.code === "device_session_invalid" &&
@@ -2217,6 +2284,8 @@ export function createE2eeSession({
           state = await readState(signal, generation);
         } catch (error) {
           guard(generation, signal);
+          await recheck();
+          guard(generation, signal);
           if (
             error instanceof E2eeSessionError &&
             error.code === "device_session_invalid" &&
@@ -2234,10 +2303,7 @@ export function createE2eeSession({
       } catch (error) {
         // A definitive server rejection invalidates the previous encryption
         // handle; legitimate offline failures leave it usable.
-        if (
-          error instanceof E2eeSessionError &&
-          !isRetryablePreparationFailure(error)
-        ) {
+        if (!isRetryablePreparationFailure(error)) {
           // A definitive rejection invalidates every in-flight encryption, not
           // only future calls to the cleared slot.
           operationGeneration += 1;

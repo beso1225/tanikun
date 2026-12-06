@@ -874,8 +874,9 @@ test("binds the sealed prefix and rejects a bad later page while keeping high-wa
     assert.equal(result.mismatch, "plaintext_prefix_mismatch");
     const prefix = result.stored.find((row) => row.complete === false);
     assert.equal(prefix.observedHighWater, 3);
-    assert.equal(prefix.changeIds.length, 3);
-    assert.equal(result.regression, "plaintext_prefix_mismatch");
+    // The bad candidate map is invalidated; the next attempt restages from 0.
+    assert.equal(prefix.changeIds.length, 0);
+    assert.equal(result.regression, "rollback");
   });
 });
 
@@ -2059,10 +2060,12 @@ test("resumes an interrupted multi-page sealed-prefix staging", async () => {
         }
         if (cursorAfter === 2 && !failed) {
           failed = true;
-          throw Object.assign(new Error("rate_limited"), {
+          return {
+            kind: "rate_limited",
             code: "rate_limited",
-            status: 429,
-          });
+            retryable: true,
+            retryAfter: 3,
+          };
         }
         if (cursorAfter === 2) {
           return {
@@ -2086,11 +2089,13 @@ test("resumes an interrupted multi-page sealed-prefix staging", async () => {
         transport: worker.transport,
       });
       let code;
+      let retryAfter;
       try {
         await first.prepare({ syncTransport: worker.transport });
         code = "no_error";
       } catch (error) {
         code = error.code;
+        retryAfter = error.retryAfter;
       }
       pulls.length = 0;
       const third = harness.createE2eeSession({
@@ -2100,9 +2105,10 @@ test("resumes an interrupted multi-page sealed-prefix staging", async () => {
         transport: worker.transport,
       });
       const ready = await third.prepare({ syncTransport: worker.transport });
-      return { code, ready: ready.kind, pulls };
+      return { code, retryAfter, ready: ready.kind, pulls };
     });
     assert.equal(result.code, "rate_limited");
+    assert.equal(result.retryAfter, 3);
     assert.ok(["initialized", "ready"].includes(result.ready));
     assert.equal(result.pulls[0], 2);
   });
@@ -2547,5 +2553,489 @@ test("authenticates the roster before persisting an adopted own wrap", async () 
     });
     assert.equal(result.code, "membership_unverified");
     assert.equal(result.epochs, 0);
+  });
+});
+
+test("keeps a pending init through a 429 and completes the exact read-back", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker();
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+        deviceState: async () => "pending",
+      });
+      worker.state.lossNext = true;
+      let first;
+      try {
+        await session.prepare({ syncTransport: worker.transport });
+        first = "no_error";
+      } catch (error) {
+        first = error.code;
+      }
+      const original = worker.keyState.initialize.bind(worker.keyState);
+      worker.keyState.initialize = async () => {
+        throw Object.assign(new Error("rate_limited"), {
+          status: 429,
+          code: "rate_limited",
+          retryAfter: 2,
+        });
+      };
+      let second;
+      try {
+        await session.prepare({ syncTransport: worker.transport });
+        second = "no_error";
+      } catch (error) {
+        second = error.code;
+      }
+      const pending = await new Promise((done, fail) => {
+        const request = indexedDB.open("tanikun-e2ee", 1);
+        request.onsuccess = () => {
+          const database = request.result;
+          const tx = database.transaction("grants", "readonly");
+          const all = tx.objectStore("grants").getAllKeys();
+          all.onsuccess = () => {
+            database.close();
+            done(
+              all.result.filter((key) => String(key).includes("init")).length,
+            );
+          };
+          all.onerror = () => fail(all.error);
+        };
+        request.onerror = () => fail(request.error);
+      });
+      worker.keyState.initialize = original;
+      const ready = await session.prepare({ syncTransport: worker.transport });
+      return { first, second, pending, ready: ready.kind };
+    });
+    assert.equal(result.first, "key_not_initialized");
+    assert.equal(result.second, "rate_limited");
+    assert.equal(result.pending, 1);
+    assert.equal(result.ready, "initialized");
+  });
+});
+test("keeps a pending init through a 403 recent-auth and completes the exact read-back", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker();
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+        deviceState: async () => "pending",
+      });
+      worker.state.lossNext = true;
+      let first;
+      try {
+        await session.prepare({ syncTransport: worker.transport });
+        first = "no_error";
+      } catch (error) {
+        first = error.code;
+      }
+      const original = worker.keyState.initialize.bind(worker.keyState);
+      worker.keyState.initialize = async () => {
+        throw Object.assign(new Error("recent_auth_required"), {
+          status: 403,
+          code: "recent_auth_required",
+        });
+      };
+      let second;
+      try {
+        await session.prepare({ syncTransport: worker.transport });
+        second = "no_error";
+      } catch (error) {
+        second = error.code;
+      }
+      const pending = await new Promise((done, fail) => {
+        const request = indexedDB.open("tanikun-e2ee", 1);
+        request.onsuccess = () => {
+          const database = request.result;
+          const tx = database.transaction("grants", "readonly");
+          const all = tx.objectStore("grants").getAllKeys();
+          all.onsuccess = () => {
+            database.close();
+            done(
+              all.result.filter((key) => String(key).includes("init")).length,
+            );
+          };
+          all.onerror = () => fail(all.error);
+        };
+        request.onerror = () => fail(request.error);
+      });
+      worker.keyState.initialize = original;
+      const ready = await session.prepare({ syncTransport: worker.transport });
+      return { first, second, pending, ready: ready.kind };
+    });
+    assert.equal(result.first, "key_not_initialized");
+    assert.equal(result.second, "recent_auth_required");
+    assert.equal(result.pending, 1);
+    assert.equal(result.ready, "initialized");
+  });
+});
+
+test("prepare rejects a rolled-back counter before uploading a queued backlog", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker();
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+      });
+      await session.prepare({ syncTransport: worker.transport });
+      // Simulate a pre-encrypted outbox backlog.
+      await session.envelopeFor(harness.encoder.encode("queued"), {
+        changeId: "a".repeat(64),
+      });
+      await new Promise((done, fail) => {
+        const request = indexedDB.open("tanikun-e2ee", 1);
+        request.onsuccess = () => {
+          const database = request.result;
+          const tx = database.transaction("counters", "readwrite");
+          const store = tx.objectStore("counters");
+          const all = store.getAll();
+          const keys = store.getAllKeys();
+          let ready = 0;
+          const apply = () => {
+            ready += 1;
+            if (ready !== 2) return;
+            store.put(
+              { ...all.result[0], counter: 0, highWater: 1 },
+              keys.result[0],
+            );
+          };
+          all.onsuccess = apply;
+          keys.onsuccess = apply;
+          tx.oncomplete = () => {
+            database.close();
+            done();
+          };
+          tx.onerror = () => fail(tx.error);
+        };
+        request.onerror = () => fail(request.error);
+      });
+      const retried = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+      });
+      let code;
+      try {
+        await retried.prepare({ syncTransport: worker.transport });
+        code = "no_error";
+      } catch (error) {
+        code = error.code;
+      }
+      return { code, pulls: worker.state.pullOverride ? 1 : 0 };
+    });
+    assert.equal(result.code, "nonce_counter_lost");
+  });
+});
+
+test("a plain definitive maintenance error aborts an in-flight envelope", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker();
+      let release;
+      const gate = new Promise((resolveGate) => {
+        release = resolveGate;
+      });
+      let entered;
+      const started = new Promise((resolveStarted) => {
+        entered = resolveStarted;
+      });
+      const cryptoProxy = {
+        getRandomValues: (array) => crypto.getRandomValues(array),
+        subtle: new Proxy(crypto.subtle, {
+          get(target, property) {
+            if (property === "encrypt")
+              return async (...args) => {
+                entered();
+                await gate;
+                return target.encrypt(...args);
+              };
+            const value = target[property];
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        }),
+      };
+      let sabotage = false;
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+        crypto: cryptoProxy,
+        verifySession: async () => {
+          if (sabotage)
+            throw Object.assign(new Error("device_revoked"), {
+              code: "device_revoked",
+            });
+        },
+      });
+      await session.prepare({ syncTransport: worker.transport });
+      const inflight = session.envelopeFor(harness.encoder.encode("queued"), {
+        changeId: "b".repeat(64),
+      });
+      await started;
+      sabotage = true;
+      worker.keyState.get = async () => {
+        throw Object.assign(new Error("device_revoked"), {
+          status: 403,
+          code: "device_revoked",
+        });
+      };
+      let prepareCode;
+      try {
+        await session.prepare({ syncTransport: worker.transport });
+        prepareCode = "no_error";
+      } catch (error) {
+        prepareCode = error.code;
+      }
+      release();
+      let envelopeCode;
+      try {
+        await inflight;
+        envelopeCode = "no_error";
+      } catch (error) {
+        envelopeCode = error.code;
+      }
+      return { prepareCode, envelopeCode };
+    });
+    assert.equal(result.prepareCode, "device_revoked");
+    assert.equal(result.envelopeCode, "aborted");
+  });
+});
+
+test("installs a pending epoch-1 read-back reissued as enrollment", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker({ prefix: 3 });
+      const device = await deviceStore.readDevice(scope);
+      const epoch = await harness.createEpochRecords(crypto, {
+        documentId: scope.documentId,
+        device: { deviceId: device.deviceId, publicKey: device.publicKey },
+      });
+      const { sealedPrefixDigest } = await import("/e2ee-sync.js");
+      const digest = await sealedPrefixDigest(crypto, {
+        documentId: scope.documentId,
+        cutoff: 3,
+        changeIds: worker.state.changeIds,
+      });
+      worker.state.callerState = "active";
+      worker.state.keyState = {
+        document_id: scope.documentId,
+        active_key_version: 1,
+        roster_hash: epoch.rosterHash,
+        plaintext_cutoff_seq: 3,
+        plaintext_prefix_digest: digest,
+        write_paused: false,
+        pending_cutover: false,
+        rotation_id: "",
+        updated_at: Date.now(),
+      };
+      worker.state.epoch = {
+        document_id: scope.documentId,
+        key_version: 1,
+        created_at: Date.now(),
+        closed_at: null,
+        change_count: 0,
+        roster_hash: epoch.rosterHash,
+        share_count: 1,
+      };
+      worker.state.wrap = epoch.wrap;
+      worker.state.membership = epoch.membership;
+      worker.state.confirmation = await harness.sealConfirmation(crypto, {
+        confirmationKey: epoch.confirmationKey,
+        record: {
+          ...epoch.confirmation,
+          context: "enrollment",
+          plaintext_cutoff_seq: 3,
+          plaintext_prefix_digest: digest,
+        },
+      });
+      const store = harness.createE2eeStore({ indexedDB, crypto });
+      await store.writePendingInit(scope, {
+        version: 1,
+        body: {
+          roster_hash: epoch.rosterHash,
+          plaintext_prefix_digest: digest,
+          expected_cutoff: 3,
+          wrap: epoch.wrap,
+          membership: epoch.membership,
+          confirmation: epoch.confirmation,
+        },
+        createdAt: Date.now(),
+      });
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+      });
+      const ready = await session.prepare({ syncTransport: worker.transport });
+      return { ready: ready.kind, posts: worker.state.initCalls.length };
+    });
+    assert.equal(result.ready, "initialized");
+    assert.equal(result.posts, 1);
+  });
+});
+
+test("a fence rejection at the durable write boundary stops prepare", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker();
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+        fence: async () => {
+          throw Object.assign(new Error("stale_account"), {
+            code: "stale_account",
+          });
+        },
+      });
+      let code;
+      try {
+        await session.prepare({ syncTransport: worker.transport });
+        code = "no_error";
+      } catch (error) {
+        code = error.code;
+      }
+      const counts = await new Promise((done, fail) => {
+        const request = indexedDB.open("tanikun-e2ee", 1);
+        request.onsuccess = () => {
+          const database = request.result;
+          const tx = database.transaction(["keys", "counters"], "readonly");
+          const keys = tx.objectStore("keys").getAllKeys();
+          const counters = tx.objectStore("counters").getAllKeys();
+          let ready = 0;
+          const finish = () => {
+            ready += 1;
+            if (ready !== 2) return;
+            database.close();
+            done({
+              keys: keys.result.length,
+              counters: counters.result.length,
+            });
+          };
+          keys.onsuccess = finish;
+          counters.onsuccess = finish;
+        };
+        request.onerror = () => fail(request.error);
+      });
+      return { code, counts };
+    });
+    assert.equal(result.code, "stale_account");
+    assert.ok(result.counts.keys <= 1);
+    assert.equal(result.counts.counters, 0);
+  });
+});
+
+test("a failed GET completes the bound-session check before repair", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker();
+      worker.keyState.get = async () => {
+        throw Object.assign(new Error("device_session_invalid"), {
+          status: 403,
+          code: "device_session_invalid",
+        });
+      };
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+        deviceState: async () => "active",
+        verifySession: async () => {
+          throw Object.assign(new Error("account_changed"), {
+            code: "account_changed",
+          });
+        },
+      });
+      let code;
+      try {
+        await session.prepare({ syncTransport: worker.transport });
+        code = "no_error";
+      } catch (error) {
+        code = error.code;
+      }
+      return { code };
+    });
+    assert.equal(result.code, "account_changed");
+  });
+});
+
+test("a failed pending POST checks the bound session before deleting it", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker();
+      let sabotage = false;
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+        deviceState: async () => "pending",
+        verifySession: async () => {
+          if (sabotage)
+            throw Object.assign(new Error("account_changed"), {
+              code: "account_changed",
+            });
+        },
+      });
+      worker.state.lossNext = true;
+      try {
+        await session.prepare({ syncTransport: worker.transport });
+      } catch {}
+      worker.keyState.initialize = async () => {
+        throw Object.assign(new Error("device_session_invalid"), {
+          status: 403,
+          code: "device_session_invalid",
+        });
+      };
+      sabotage = true;
+      let code;
+      try {
+        await session.prepare({ syncTransport: worker.transport });
+        code = "no_error";
+      } catch (error) {
+        code = error.code;
+      }
+      const pending = await new Promise((done, fail) => {
+        const request = indexedDB.open("tanikun-e2ee", 1);
+        request.onsuccess = () => {
+          const database = request.result;
+          const tx = database.transaction("grants", "readonly");
+          const all = tx.objectStore("grants").getAllKeys();
+          all.onsuccess = () => {
+            database.close();
+            done(
+              all.result.filter((key) => String(key).includes("init")).length,
+            );
+          };
+          all.onerror = () => fail(all.error);
+        };
+        request.onerror = () => fail(request.error);
+      });
+      return { code, pending };
+    });
+    assert.equal(result.code, "account_changed");
+    assert.equal(result.pending, 1);
   });
 });
