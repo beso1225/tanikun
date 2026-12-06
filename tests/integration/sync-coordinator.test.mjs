@@ -8,7 +8,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as Automerge from "@automerge/automerge";
 import { IDBFactory } from "fake-indexeddb";
 
-import { SYNC_LIMITS } from "../../packages/sync-contract/contract.mjs";
+import {
+  SYNC_LIMITS,
+  validateEnvelope,
+} from "../../packages/sync-contract/contract.mjs";
 import { buildSyncContract } from "../../scripts/build-sync-contract.mjs";
 
 const root = resolvePath(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -1819,9 +1822,17 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
           envelope_version: 1,
           document_id: documentId,
           change_id: entry.change_id,
+          payload_encoding: "base64",
           key_version: 1,
           crypto_algorithm: "AES-256-GCM",
           nonce: Buffer.from(iv).toString("base64"),
+          aad: {
+            api_version: 1,
+            document_id: documentId,
+            change_id: entry.change_id,
+            envelope_version: 1,
+            key_version: 1,
+          },
           payload: Buffer.from(cipher).toString("base64"),
         });
         reencoded += 1;
@@ -1835,17 +1846,18 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
       };
     },
   });
-  // First: fail the real metadataStore.applyPage transaction and verify both
-  // the nonzero merged cursor and the legacy outbox stay intact.
-  let failApply = true;
-  const flakyMetadata = {
-    ...context.metadataStore,
-    async applyPage(...args) {
-      if (failApply) {
-        failApply = false;
-        throw new Error("applyPage rejected");
+  // First: trigger the real metadataStore.applyPage transaction validation
+  // failure via validateText returning false, and verify both the nonzero
+  // merged cursor and the legacy outbox stay intact.
+  let failValidation = true;
+  const validatingStorage = {
+    ...context.storage,
+    validateText(text) {
+      if (failValidation) {
+        failValidation = false;
+        return false;
       }
-      return context.metadataStore.applyPage(...args);
+      return context.storage.validateText(text);
     },
   };
   let failAck = true;
@@ -1860,7 +1872,7 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
     },
   };
   const firstRun = await coordinatorWith(context, e2ee, {
-    metadataStore: flakyMetadata,
+    storage: validatingStorage,
     syncStore: flakyStore,
   }).sync();
   assert.equal(firstRun.kind, "error");
@@ -1869,10 +1881,10 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
     (await context.metadataStore.read(metadataKey())).mergedCursor,
     remotes.length,
   );
-  // Second: applyPage succeeds and commits the recovered planner, then
+  // Second: real applyPage succeeds and commits the recovered planner, then
   // acknowledge fails before the legacy row is removed.
   const secondRun = await coordinatorWith(context, e2ee, {
-    metadataStore: flakyMetadata,
+    storage: validatingStorage,
     syncStore: flakyStore,
   }).sync();
   assert.equal(secondRun.kind, "error");
@@ -1883,10 +1895,15 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
   await context.storage.save(
     JSON.stringify({ ...source, next_custom_course_number: 2 }),
   );
-  const localEligible = context.storage
+  const localEligibleBytes = context.storage
     .changes()
-    .map((bytes) => Automerge.decodeChange(bytes).hash)
-    .find((hash) => !remotes.some((remote) => remote.change_id === hash));
+    .find(
+      (bytes) =>
+        !remotes.some(
+          (remote) => remote.change_id === Automerge.decodeChange(bytes).hash,
+        ),
+    );
+  const localEligible = Automerge.decodeChange(localEligibleBytes).hash;
   // Replace the second legacy row's ID with the freshly saved local change's
   // real hash while keeping the recovered remote row queued for durable cleanup.
   await context.syncStore.acknowledge(syncScope, [eligibleId]);
@@ -1907,10 +1924,33 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
   assert.equal(reconciliation.localChanges, remotes.length + 1);
   assert.deepEqual(reconciliation.ids, [localEligible]);
   assert.equal(pushedEnvelopes.length, 1);
-  assert.equal(pushedEnvelopes[0].change_id, localEligible);
-  assert.equal(pushedEnvelopes[0].crypto_algorithm, "AES-256-GCM");
-  assert.equal(Buffer.from(pushedEnvelopes[0].nonce, "base64").length, 12);
-  assert.ok(Buffer.from(pushedEnvelopes[0].payload, "base64").length > 16);
+  const pushed = pushedEnvelopes[0];
+  const validated = validateEnvelope(pushed, documentId);
+  assert.equal(validated.wire.change_id, localEligible);
+  assert.equal(validated.nonce.length, 12);
+  assert.equal(pushed.change_id, localEligible);
+  assert.equal(pushed.crypto_algorithm, "AES-256-GCM");
+  assert.deepEqual(pushed.aad, {
+    api_version: 1,
+    document_id: documentId,
+    change_id: localEligible,
+    envelope_version: 1,
+    key_version: 1,
+  });
+  const decrypted = new Uint8Array(
+    await crypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv: Buffer.from(pushed.nonce, "base64"),
+        additionalData: new TextEncoder().encode(
+          JSON.stringify([1, documentId, localEligible, 1, 1]),
+        ),
+      },
+      dek,
+      Buffer.from(pushed.payload, "base64"),
+    ),
+  );
+  assert.equal(Buffer.compare(decrypted, localEligibleBytes), 0);
   assert.equal(
     (await context.metadataStore.read(metadataKey())).mergedCursor,
     remotes.length,
@@ -2228,6 +2268,26 @@ test("a stale seen marker from a failed recovery commit goes through reconciliat
   );
   const missingId = remotes.at(-1).change_id;
   await context.storage.discard();
+  // Seed the nonzero mergedCursor before the recovery attempt so the real
+  // nonzero-cursor recovery transaction runs and writes seenHashes before
+  // failing its planner validation.
+  const preDb = await openPlannerDatabase(context.factory);
+  await new Promise((done, fail) => {
+    const tx = preDb.transaction("documents", "readwrite");
+    tx.objectStore("documents").put(
+      {
+        syncVersion: 1,
+        mergedCursor: remotes.length,
+        observedHighWater: remotes.length,
+      },
+      metadataKey(),
+    );
+    tx.oncomplete = () => {
+      preDb.close();
+      done();
+    };
+    tx.onerror = () => fail(tx.error);
+  });
   await context.syncStore.enqueue(syncScope, [
     {
       change_id: missingId,
@@ -2271,17 +2331,25 @@ test("a stale seen marker from a failed recovery commit goes through reconciliat
       };
     },
   });
-  // Fail the recovery applyPage after the coordinator writes seenHashes.
-  const failingMetadata = {
-    ...context.metadataStore,
-    async applyPage() {
-      throw new Error("recovery commit failed");
-    },
+  // Fail the real nonzero-cursor metadataStore.applyPage transaction via
+  // validateText returning false after the coordinator writes seenHashes.
+  const failingStorage = {
+    ...context.storage,
+    validateText: () => false,
   };
   const failed = await coordinatorWith(context, e2ee, {
-    metadataStore: failingMetadata,
+    storage: failingStorage,
   }).sync();
   assert.equal(failed.kind, "error");
+  assert.equal(
+    (await context.metadataStore.read(metadataKey())).mergedCursor,
+    remotes.length,
+  );
+  assert.equal(
+    (await context.syncStore.seenHashes(syncScope)).has(missingId),
+    true,
+  );
+  assert.equal((await context.syncStore.listOutbox(syncScope)).length, 1);
   // Restore an earlier same-root planner that does NOT contain missingId, with
   // the cursor already at remotes.length.
   const database = await openPlannerDatabase(context.factory);
