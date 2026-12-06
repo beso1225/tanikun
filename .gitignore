@@ -10,6 +10,7 @@ output/playwright/
 /apps/web/public/automerge.js
 /apps/web/public/automerge.LICENSE.txt
 /apps/web/public/sync-contract.mjs
+/apps/web/public/sync-contract-e2ee.mjs
 
 /result
 /result-*
