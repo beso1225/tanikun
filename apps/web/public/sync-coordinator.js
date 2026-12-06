@@ -107,6 +107,7 @@ const retryable = (result) =>
     plannerKey = "planner",
     fence = null,
     verifySession = null,
+    e2eeFactory = null,
     syncLockName = null,
     authLock = null,
     onStatus = () => {},
@@ -129,6 +130,8 @@ const retryable = (result) =>
     let epoch = 0;
     let discarding = false;
     let aborted = false;
+    let e2ee = null;
+    const retainedTooLarge = new Set();
     const controller = new AbortController();
     const pendingEnqueues = new Set();
     let origin;
@@ -234,6 +237,20 @@ const retryable = (result) =>
       return run();
     };
 
+    const requireE2ee = () => {
+      if (!e2ee && e2eeFactory && documentId) e2ee = e2eeFactory(documentId);
+      return e2ee;
+    };
+
+    const makeEnvelope = async (change, changeId) => {
+      const session = requireE2ee();
+      if (!session) return envelopeFor(change, documentId);
+      return session.envelopeFor(change, {
+        changeId,
+        signal: controller.signal,
+      });
+    };
+
     const ensureDocument = async () => {
       await checkFence();
       if (documentId) return;
@@ -260,6 +277,7 @@ const retryable = (result) =>
 
     const enqueueChange = async (change, expectedEpoch = epoch) => {
       if (discarding || !documentId || epoch !== expectedEpoch) return false;
+      if (e2eeFactory && !e2ee) return false;
       const changeId = decodeHash(change);
       const seen = await syncStore.seenHashes(syncScope());
       if (seen.has(changeId)) return false;
@@ -270,11 +288,21 @@ const retryable = (result) =>
         .changes()
         .findIndex((candidate) => decodeHash(candidate) === changeId);
       if (discarding || epoch !== expectedEpoch) return false;
+      let envelope;
+      try {
+        envelope = await makeEnvelope(change, changeId);
+      } catch (error) {
+        if (error?.code === "payload_too_large") {
+          retainedTooLarge.add(changeId);
+          return false;
+        }
+        throw error;
+      }
       await withAuthMutation(() =>
         syncStore.enqueue(syncScope(), [
           {
             change_id: changeId,
-            envelope: envelopeFor(change, documentId),
+            envelope,
             order: index < 0 ? Number.MAX_SAFE_INTEGER : index,
           },
         ]),
@@ -301,9 +329,20 @@ const retryable = (result) =>
       for (const [index, change] of changes.entries()) {
         const changeId = decodeHash(change);
         if (seen.has(changeId) || outbox.has(changeId)) continue;
+        let envelope;
+        try {
+          envelope = await makeEnvelope(change, changeId);
+        } catch (error) {
+          if (error?.code === "payload_too_large") {
+            retainedTooLarge.add(changeId);
+            continue;
+          }
+          throw error;
+        }
+        retainedTooLarge.delete(changeId);
         entries.push({
           change_id: changeId,
-          envelope: envelopeFor(change, documentId),
+          envelope,
           order: index,
         });
       }
@@ -333,6 +372,7 @@ const retryable = (result) =>
       }
       if (result.kind !== "pushed") {
         await checkFence();
+        await e2ee?.noteAppendResult(result);
         if (Number.isSafeInteger(result.cursor))
           await metadataStore.observe(
             metadataKey(),
@@ -358,8 +398,43 @@ const retryable = (result) =>
       while (true) {
         const entries = await syncStore.listOutbox(syncScope());
         if (entries.length === 0) return;
+        if (e2ee) e2ee.assertUploadable(entries);
         await pushBatch(entries.slice(0, maxBatch));
       }
+    };
+
+    // Legacy plaintext outbox entries are reconciled only from the verified
+    // sealed-prefix map. Entries already inside the merged prefix are dropped
+    // after the planner commit; a change that no longer exists locally is
+    // dropped with a count; anything else is re-encoded under the active epoch.
+    const reconcileOutbox = async () => {
+      if (!e2ee) return null;
+      const entries = await syncStore.listOutbox(syncScope());
+      if (entries.length === 0) return null;
+      const metadata = await metadataStore.read(metadataKey());
+      const outcome = await e2ee.reconcileOutbox({
+        entries: entries.map((entry) => ({
+          ...entry,
+          replace: (envelope) =>
+            withAuthMutation(() =>
+              syncStore.enqueue(syncScope(), [
+                {
+                  change_id: entry.change_id,
+                  envelope,
+                  order: entry.order,
+                },
+              ]),
+            ),
+        })),
+        localChanges: storage.changes(),
+        mergedCursor: metadata.mergedCursor,
+        signal: controller.signal,
+      });
+      if (outcome.dropped.length > 0)
+        await withAuthMutation(() =>
+          syncStore.acknowledge(syncScope(), outcome.dropped),
+        );
+      return outcome;
     };
 
     const pullPages = async (maxPageSize) => {
@@ -464,14 +539,36 @@ const retryable = (result) =>
           bytes: change,
           decoded: globalThis.Automerge.decodeChange(change),
         }));
-        const page = result.changes.map((envelope) => {
-          const bytes = base64ToBytes(envelope.payload);
-          return {
-            envelope,
-            bytes,
-            decoded: globalThis.Automerge.decodeChange(bytes),
-          };
-        });
+        let page;
+        if (e2ee) {
+          let decoded;
+          try {
+            decoded = await e2ee.decodePage({
+              changes: result.changes,
+              after,
+              cursor: result.cursor,
+            });
+          } catch (error) {
+            throw new SyncCoordinatorError(
+              error?.code ?? "decrypt_failed",
+              error,
+            );
+          }
+          page = decoded.map((entry) => ({
+            envelope: { change_id: entry.change_id },
+            bytes: entry.bytes,
+            decoded: globalThis.Automerge.decodeChange(entry.bytes),
+          }));
+        } else {
+          page = result.changes.map((envelope) => {
+            const bytes = base64ToBytes(envelope.payload);
+            return {
+              envelope,
+              bytes,
+              decoded: globalThis.Automerge.decodeChange(bytes),
+            };
+          });
+        }
         const localRoots = new Set(
           local
             .filter((entry) => entry.decoded.deps.length === 0)
@@ -527,22 +624,40 @@ const retryable = (result) =>
 
     const runSync = async ({ maxBatchChanges, maxPageChanges }) => {
       await checkFence();
+      requireE2ee();
+      if (e2ee) {
+        try {
+          await e2ee.prepare({
+            syncTransport: transport,
+            signal: controller.signal,
+          });
+        } catch (error) {
+          throw new SyncCoordinatorError(
+            error?.code ?? "e2ee_unavailable",
+            error,
+          );
+        }
+        await checkFence();
+      }
       // Pull first: a fresh client must obtain the server history before it
       // uploads local history. The first page root check rejects independent
       // Automerge roots instead of silently merging two histories.
       await pullPages(maxPageChanges);
+      await reconcileOutbox();
       await scanLocalChanges();
       await pushOutbox(maxBatchChanges);
       const metadata = await metadataStore.read(metadataKey());
       emit("synced", {
         cursor: metadata.mergedCursor,
         pending: (await syncStore.listOutbox(syncScope())).length,
+        retained: retainedTooLarge.size,
       });
       return {
         kind: "synced",
         document_id: documentId,
         cursor: metadata.mergedCursor,
         observed_high_water: metadata.observedHighWater,
+        retained_too_large: retainedTooLarge.size,
       };
     };
 
@@ -580,6 +695,7 @@ const retryable = (result) =>
 
     const discard = async () => {
       discarding = true;
+      e2ee?.clear();
       try {
         if (running) await running;
         epoch += 1;
@@ -603,6 +719,7 @@ const retryable = (result) =>
     const abort = () => {
       aborted = true;
       epoch += 1;
+      e2ee?.clear();
       controller.abort();
     };
 

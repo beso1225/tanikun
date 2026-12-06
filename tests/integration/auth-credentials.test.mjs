@@ -78,6 +78,12 @@ async function installFakeApi(page, origin) {
   let removed = false;
   let challengeSequence = 0;
   const calls = [];
+  const deviceCredential = Buffer.alloc(32, 9).toString("base64url");
+  let keyState = null;
+  let keyEpoch = null;
+  let keyWrap = null;
+  let keyMembership = null;
+  let keyConfirmation = null;
   const state = {
     get recentAuth() {
       return recentAuth;
@@ -207,6 +213,74 @@ async function installFakeApi(page, origin) {
       }
       return;
     }
+    if (url.pathname.endsWith("/devices") && request.method() === "POST") {
+      assert.equal(headers["x-csrf-token"], CSRF);
+      await route.fulfill(
+        json(200, {
+          device: {
+            device_id: body.device_id,
+            created_at: 1,
+            state: "pending",
+            activated_at: null,
+            revoked_at: null,
+            credential_expires_at: Date.now() + 86_400_000,
+          },
+          credential: deviceCredential,
+          credential_revision: 0,
+        }),
+      );
+      return;
+    }
+    if (url.pathname.endsWith("/key-state")) {
+      const parsed = request.postData() ? JSON.parse(request.postData()) : null;
+      if (request.method() === "POST" && keyState === null) {
+        assert.equal(headers["x-csrf-token"], CSRF);
+        keyWrap = parsed.wrap;
+        keyMembership = parsed.membership;
+        keyConfirmation = parsed.confirmation;
+        keyState = {
+          document_id: parsed.wrap.document_id,
+          active_key_version: 1,
+          roster_hash: parsed.roster_hash,
+          plaintext_cutoff_seq: parsed.expected_cutoff,
+          plaintext_prefix_digest: parsed.plaintext_prefix_digest,
+          write_paused: false,
+          pending_cutover: false,
+          rotation_id: "",
+          updated_at: 1,
+        };
+        keyEpoch = {
+          document_id: parsed.wrap.document_id,
+          key_version: 1,
+          created_at: 1,
+          closed_at: null,
+          change_count: 0,
+          roster_hash: parsed.roster_hash,
+          share_count: 1,
+        };
+      }
+      await route.fulfill(
+        json(200, {
+          status: request.method() === "POST" ? "initialized" : undefined,
+          key_state: keyState,
+          cursor: 0,
+          caller: {
+            device_id: keyWrap?.device_id ?? null,
+            state: "active",
+          },
+          epochs: keyEpoch === null ? [] : [keyEpoch],
+          wraps: keyWrap === null ? [] : [keyWrap],
+          memberships: keyMembership === null ? [] : [keyMembership],
+          confirmations: keyConfirmation === null ? [] : [keyConfirmation],
+          transitions: [],
+          epoch: keyEpoch,
+          wrap: keyWrap,
+          membership: keyMembership,
+          confirmation: keyConfirmation,
+        }),
+      );
+      return;
+    }
     if (
       url.pathname === `/api/v1/auth/credentials/${FIRST_ID}/remove` &&
       request.method() === "POST"
@@ -237,7 +311,10 @@ test(
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("console", (message) => {
-      if (message.type() === "error") errors.push(message.text());
+      if (message.type() === "error")
+        errors.push(
+          `${message.text()} @ ${message.location()?.url ?? "unknown"}`,
+        );
     });
     await page.addInitScript(() => {
       globalThis["__TANIKUN_SYNC_CONFIG__"] = { mode: "session", maxRetry: 0 };

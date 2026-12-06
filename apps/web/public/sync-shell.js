@@ -1,3 +1,9 @@
+import { createDeviceKeyStore } from "./device-keys.js";
+import {
+  createDeviceHttpTransport,
+  createE2eeSession,
+  createKeyStateTransport,
+} from "./e2ee-sync.js";
 import { createSessionStatusClient } from "./sync-session.js";
 import { createSyncTransport, SYNC_TRANSPORT_MODES } from "./sync-transport.js";
 
@@ -311,6 +317,68 @@ function createCoordinator(config, storage, statusClient, auth) {
           );
         }
       : null;
+  let deviceStore = null;
+  let keyStateTransport = null;
+  let e2eeFactory = null;
+  if (config.mode === M.SESSION) {
+    deviceStore = createDeviceKeyStore({
+      profileId: "default",
+      fence,
+      authLock: "tanikun-auth-v1",
+    });
+    keyStateTransport = createKeyStateTransport({
+      fetch: callFetch,
+      baseUrl: apiOrigin,
+      getCsrfToken: () => statusClient?.csrfToken ?? "",
+    });
+    e2eeFactory = (documentId) => {
+      const scope = {
+        accountHandle,
+        apiOrigin,
+        documentId,
+        profileId: "default",
+      };
+      const deviceTransport = createDeviceHttpTransport({
+        fetch: callFetch,
+        baseUrl: apiOrigin,
+        documentId,
+        getCsrfToken: () => statusClient?.csrfToken ?? "",
+      });
+      return createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: keyStateTransport,
+        transport,
+        verifySession,
+        ensureDevice: async ({ documentId: id }) => {
+          const deviceScope = { ...scope, documentId: id };
+          const existing = await deviceStore.readCredential(deviceScope);
+          if (existing !== null) {
+            keyStateTransport.setCredential(existing.credential);
+            deviceTransport.setCredential(existing.credential);
+            return;
+          }
+          const result = await deviceStore.registerDeviceFlow(deviceScope, {
+            transport: deviceTransport,
+            fence,
+          });
+          if (result.status !== "installed")
+            throw Object.assign(new Error(result.reason ?? "device_pending"), {
+              code: result.reason ?? "device_pending",
+            });
+          const installed = await deviceStore.readCredential(deviceScope);
+          if (installed === null)
+            throw Object.assign(new Error("device_missing"), {
+              code: "device_missing",
+            });
+          keyStateTransport.setCredential(installed.credential);
+          deviceTransport.setCredential(installed.credential);
+        },
+        deviceState: ({ deviceId }) =>
+          deviceTransport.state(documentId, deviceId),
+      });
+    };
+  }
   return globalThis.tanikunSyncCoordinator.createSyncCoordinator({
     storage,
     transport,
@@ -322,6 +390,7 @@ function createCoordinator(config, storage, statusClient, auth) {
     plannerKey,
     fence,
     verifySession,
+    e2eeFactory,
     authLock: config.mode === M.SESSION ? "tanikun-auth-v1" : null,
     syncLockName:
       config.mode === M.SESSION
@@ -357,6 +426,27 @@ function createCoordinator(config, storage, statusClient, auth) {
       }
       if (CONFIG?.mode === M.SESSION && code === "history_mismatch") {
         notifyAuth({ code });
+        setStatus("error", code);
+        return;
+      }
+      if (
+        CONFIG?.mode === M.SESSION &&
+        (code === "key_not_initialized" ||
+          code === "key_not_confirmed" ||
+          code === "device_pending" ||
+          code === "device_missing" ||
+          code === "device_revoked" ||
+          code === "device_session_invalid" ||
+          code === "recent_auth_required" ||
+          code === "key_state_conflict" ||
+          code === "nonce_reuse" ||
+          code === "nonce_counter_lost" ||
+          code === "decrypt_failed" ||
+          code === "plaintext_prefix_mismatch" ||
+          code === "plaintext_not_allowed" ||
+          code === "payload_truncated" ||
+          code === "crypto_unavailable")
+      ) {
         setStatus("error", code);
         return;
       }

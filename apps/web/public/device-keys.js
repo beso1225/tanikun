@@ -882,6 +882,24 @@ export function createDeviceKeyStore({
     return record === null ? null : publicIdentity(record);
   }
 
+  // #208 payload encryption needs the non-extractable device private key for
+  // one ECDH unwrap of the device's own epoch wrap. The handle stays in memory
+  // only: it is never serialized, returned as JSON, logged, or placed in a URL.
+  // Callers drop the reference on sign-out, account switch, or generation
+  // change; JavaScript cannot guarantee zeroization.
+  async function readDeviceKeyMaterial(scopeInput) {
+    const scope = requireScope(scopeInput, profileId);
+    const record = await readKeyRecord(scope);
+    if (record === null) return null;
+    return {
+      deviceId: record.deviceId,
+      publicKey: { ...record.publicKey },
+      recoveryPublicKey: { ...record.recoveryPublicKey },
+      devicePrivateKey: record.devicePrivateKey,
+      recoveryPrivateKey: record.recoveryPrivateKey,
+    };
+  }
+
   async function readKeyRecordOrThrow(scope) {
     const record = await readKeyRecord(scope);
     if (record === null) throw new DeviceKeyError("device_missing");
@@ -1930,6 +1948,7 @@ export function createDeviceKeyStore({
     ensureDevice,
     withDeviceFlow,
     readDevice,
+    readDeviceKeyMaterial,
     deriveDeviceId: (publicKey) =>
       deriveDeviceId(cryptoProvider, requirePublicKey(publicKey)),
     signRecoveryChallenge,

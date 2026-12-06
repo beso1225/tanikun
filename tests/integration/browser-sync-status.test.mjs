@@ -232,6 +232,7 @@ async function installFakeApi(page, origin) {
 async function installFakeSessionApi(page, origin) {
   const handle = "S".repeat(43);
   const csrf = "C".repeat(43);
+  const deviceCredential = Buffer.alloc(32, 0x44).toString("base64url");
   const changes = [];
   const bootstrapCalls = [];
   const pushBodies = [];
@@ -242,6 +243,12 @@ async function installFakeSessionApi(page, origin) {
   let authorizationSeen = null;
   let bootstrapBody = null;
   let bootstrapUrl = null;
+  let keyState = null;
+  let epoch = null;
+  let wrap = null;
+  let membership = null;
+  let confirmation = null;
+  let deviceId = null;
 
   const recordPush = (envelopes) =>
     envelopes.map((envelope) => {
@@ -283,6 +290,146 @@ async function installFakeSessionApi(page, origin) {
     }
     if (unauthorized) {
       await route.fulfill(syncJson(401, { error: { code: "unauthorized" } }));
+      return;
+    }
+    // The Phase 6 session pipeline registers one device and initializes epoch 1
+    // before it appends. These in-memory routes echo the client's own canonical
+    // records; they never verify crypto, exactly like the real Worker.
+    if (
+      url.pathname === `/api/v1/sync/documents/${documentId}/devices` &&
+      request.method() === "POST"
+    ) {
+      const body = JSON.parse(request.postData() ?? "{}");
+      if (headers["x-csrf-token"] !== csrf) {
+        await route.fulfill(
+          syncJson(403, { error: { code: "csrf_forbidden" } }),
+        );
+        return;
+      }
+      deviceId = body.device_id;
+      await route.fulfill(
+        syncJson(200, {
+          device: {
+            device_id: deviceId,
+            created_at: 1,
+            state: "pending",
+            activated_at: null,
+            revoked_at: null,
+            credential_expires_at: Date.now() + 86_400_000,
+          },
+          credential: deviceCredential,
+          credential_revision: 0,
+        }),
+      );
+      return;
+    }
+    if (
+      url.pathname === `/api/v1/sync/documents/${documentId}/devices` &&
+      request.method() === "GET"
+    ) {
+      await route.fulfill(
+        syncJson(200, {
+          devices: [
+            {
+              device_id: deviceId,
+              created_at: 1,
+              state: "active",
+              activated_at: 2,
+              revoked_at: null,
+              credential_expires_at: Date.now() + 86_400_000,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (
+      url.pathname === `/api/v1/sync/documents/${documentId}/key-state` &&
+      request.method() === "POST"
+    ) {
+      if (headers["x-csrf-token"] !== csrf) {
+        await route.fulfill(
+          syncJson(403, { error: { code: "csrf_forbidden" } }),
+        );
+        return;
+      }
+      const body = JSON.parse(request.postData() ?? "{}");
+      if (keyState !== null) {
+        const same =
+          JSON.stringify(body.wrap) === JSON.stringify(wrap) &&
+          JSON.stringify(body.membership) === JSON.stringify(membership);
+        if (!same) {
+          await route.fulfill(
+            syncJson(409, {
+              error: { code: "key_state_conflict" },
+              key_state: keyState,
+            }),
+          );
+          return;
+        }
+        await route.fulfill(
+          syncJson(200, {
+            status: "read_back",
+            key_state: keyState,
+            epoch,
+            wrap,
+            membership,
+            confirmation,
+          }),
+        );
+        return;
+      }
+      wrap = body.wrap;
+      membership = body.membership;
+      confirmation = body.confirmation;
+      keyState = {
+        document_id: documentId,
+        active_key_version: 1,
+        roster_hash: body.roster_hash,
+        plaintext_cutoff_seq: body.expected_cutoff,
+        plaintext_prefix_digest: body.plaintext_prefix_digest,
+        write_paused: false,
+        pending_cutover: false,
+        rotation_id: "",
+        updated_at: 1,
+      };
+      epoch = {
+        document_id: documentId,
+        key_version: 1,
+        created_at: 1,
+        closed_at: null,
+        change_count: 0,
+        roster_hash: body.roster_hash,
+        share_count: 1,
+      };
+      await route.fulfill(
+        syncJson(200, {
+          status: "initialized",
+          key_state: keyState,
+          epoch,
+          wrap,
+          membership,
+          confirmation,
+        }),
+      );
+      return;
+    }
+    if (
+      url.pathname === `/api/v1/sync/documents/${documentId}/key-state` &&
+      request.method() === "GET"
+    ) {
+      await route.fulfill(
+        syncJson(200, {
+          key_state: keyState,
+          cursor: changes.length,
+          caller: { device_id: deviceId, state: "active" },
+          epochs: epoch === null ? [] : [epoch],
+          wraps: wrap === null ? [] : [wrap],
+          memberships: membership === null ? [] : [membership],
+          confirmations: confirmation === null ? [] : [confirmation],
+          transitions: [],
+        }),
+      );
       return;
     }
     if (
