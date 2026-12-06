@@ -234,7 +234,7 @@ async function installFakeApi(page, origin) {
 }
 
 async function installFakeSessionApi(page, origin) {
-  const handle = "S".repeat(43);
+  const handle = Buffer.alloc(32, 0x10).toString("base64url");
   const csrf = Buffer.alloc(32, 0x43).toString("base64url");
   const deviceCredential = Buffer.alloc(32, 0x44).toString("base64url");
   const changes = [];
@@ -252,6 +252,14 @@ async function installFakeSessionApi(page, origin) {
   let keyStateRateLimit = false;
   let renewOptionsCalls = 0;
   let renewConfirmCalls = 0;
+  let recoveryOptionsCalls = 0;
+  let recoveryConfirmCalls = 0;
+  let currentCredential = deviceCredential;
+  let candidateCredential = null;
+  let candidateRotationId = null;
+  let credentialExpiresAt = Date.now() + 90 * 24 * 60 * 60 * 1000;
+  const renewPair = { header: null, body: null };
+  const recoveryCredential = Buffer.alloc(32, 0x46).toString("base64url");
   let epoch = null;
   let wrap = null;
   let membership = null;
@@ -308,11 +316,29 @@ async function installFakeSessionApi(page, origin) {
       request.method() === "POST"
     ) {
       renewOptionsCalls += 1;
+      const now = Date.now();
+      if (
+        (headers["x-tanikun-device"] ?? "") !== currentCredential ||
+        credentialExpiresAt <= now
+      ) {
+        await route.fulfill(
+          syncJson(403, { error: { code: "device_session_invalid" } }),
+        );
+        return;
+      }
+      if (credentialExpiresAt - now > 31 * 24 * 60 * 60 * 1000) {
+        await route.fulfill(
+          syncJson(409, { error: { code: "credential_rotation_stale" } }),
+        );
+        return;
+      }
+      candidateCredential = Buffer.alloc(32, 0x45).toString("base64url");
+      candidateRotationId = Buffer.alloc(16, 7).toString("base64url");
       await route.fulfill(
         syncJson(200, {
-          rotation_id: Buffer.alloc(16, 7).toString("base64url"),
-          credential: deviceCredential,
-          expires_at: Date.now() + 600_000,
+          rotation_id: candidateRotationId,
+          credential: candidateCredential,
+          expires_at: now + 600_000,
         }),
       );
       return;
@@ -322,6 +348,22 @@ async function installFakeSessionApi(page, origin) {
       request.method() === "POST"
     ) {
       renewConfirmCalls += 1;
+      const body = JSON.parse(request.postData() ?? "{}");
+      renewPair.header = headers["x-tanikun-device"] ?? null;
+      renewPair.body = body.credential ?? null;
+      if (
+        renewPair.header !== currentCredential ||
+        body.credential !== candidateCredential ||
+        body.rotation_id !== candidateRotationId ||
+        renewPair.header === renewPair.body
+      ) {
+        await route.fulfill(
+          syncJson(409, { error: { code: "credential_rotation_stale" } }),
+        );
+        return;
+      }
+      currentCredential = candidateCredential;
+      credentialExpiresAt = Date.now() + 90 * 24 * 60 * 60 * 1000;
       await route.fulfill(
         syncJson(200, {
           device: {
@@ -330,10 +372,60 @@ async function installFakeSessionApi(page, origin) {
             state: "active",
             activated_at: 2,
             revoked_at: null,
-            credential_expires_at: Date.now() + 86_400_000,
+            credential_expires_at: credentialExpiresAt,
           },
           grace_expires_at: Date.now() + 600_000,
           credential_revision: 1,
+        }),
+      );
+      return;
+    }
+    if (
+      /\/devices\/[^/]+\/recovery\/options$/u.test(url.pathname) &&
+      request.method() === "POST"
+    ) {
+      recoveryOptionsCalls += 1;
+      await route.fulfill(
+        syncJson(200, {
+          challenge_id: Buffer.alloc(16, 0x10).toString("base64url"),
+          challenge: Buffer.alloc(32, 0x10).toString("base64url"),
+          expires_at: Date.now() + 600_000,
+        }),
+      );
+      return;
+    }
+    if (
+      /\/devices\/[^/]+\/recovery\/verify$/u.test(url.pathname) &&
+      request.method() === "POST"
+    ) {
+      await route.fulfill(
+        syncJson(200, {
+          recovery_id: Buffer.alloc(16, 0x10).toString("base64url"),
+          credential: recoveryCredential,
+          expires_at: Date.now() + 600_000,
+        }),
+      );
+      return;
+    }
+    if (
+      /\/devices\/[^/]+\/recovery\/confirm$/u.test(url.pathname) &&
+      request.method() === "POST"
+    ) {
+      recoveryConfirmCalls += 1;
+      currentCredential = recoveryCredential;
+      credentialExpiresAt = Date.now() + 90 * 24 * 60 * 60 * 1000;
+      await route.fulfill(
+        syncJson(200, {
+          device: {
+            device_id: deviceId,
+            created_at: 1,
+            state: "active",
+            activated_at: 2,
+            revoked_at: null,
+            credential_expires_at: credentialExpiresAt,
+          },
+          grace_expires_at: Date.now() + 600_000,
+          credential_revision: 2,
         }),
       );
       return;
@@ -358,7 +450,7 @@ async function installFakeSessionApi(page, origin) {
             state: "pending",
             activated_at: null,
             revoked_at: null,
-            credential_expires_at: Date.now() + 86_400_000,
+            credential_expires_at: credentialExpiresAt,
           },
           credential: deviceCredential,
           credential_revision: 0,
@@ -379,7 +471,7 @@ async function installFakeSessionApi(page, origin) {
               state: "active",
               activated_at: 2,
               revoked_at: null,
-              credential_expires_at: Date.now() + 86_400_000,
+              credential_expires_at: credentialExpiresAt,
             },
           ],
         }),
@@ -596,6 +688,18 @@ async function installFakeSessionApi(page, origin) {
     },
     get renewConfirmCalls() {
       return renewConfirmCalls;
+    },
+    get recoveryOptionsCalls() {
+      return recoveryOptionsCalls;
+    },
+    get recoveryConfirmCalls() {
+      return recoveryConfirmCalls;
+    },
+    get renewPair() {
+      return { ...renewPair };
+    },
+    set credentialExpiry(value) {
+      credentialExpiresAt = value;
     },
     get unauthorized() {
       return unauthorized;
@@ -1441,45 +1545,86 @@ test(
   },
 );
 
+async function setCredentialExpiry(page, api, expiresAt) {
+  api.credentialExpiry = expiresAt;
+  await page.evaluate(async (target) => {
+    const request = indexedDB.open("tanikun-e2ee", 1);
+    const database = await new Promise((done, fail) => {
+      request.onsuccess = () => done(request.result);
+      request.onerror = () => fail(request.error);
+    });
+    const transaction = database.transaction("credentials", "readwrite");
+    const store = transaction.objectStore("credentials");
+    const keys = store.getAllKeys();
+    const values = store.getAll();
+    await new Promise((done, fail) => {
+      let ready = 0;
+      const apply = () => {
+        ready += 1;
+        if (ready !== 2) return;
+        for (const [index, value] of values.result.entries())
+          store.put({ ...value, expiresAt: target }, keys.result[index]);
+      };
+      keys.onsuccess = apply;
+      values.onsuccess = apply;
+      transaction.oncomplete = () => {
+        database.close();
+        done();
+      };
+      transaction.onerror = () => fail(transaction.error);
+    });
+  }, expiresAt);
+}
+
 test(
-  "refreshes an expired active device credential through the #207 lifecycle",
+  "proactively renews a credential inside the 30-day window",
   { timeout: 60_000 },
   async (t) => {
     const { page, api } = await openPage(t, undefined, { mode: "session" });
     await waitForSync(page, "同期済み");
-    await page.evaluate(async () => {
-      const request = indexedDB.open("tanikun-e2ee", 1);
-      const database = await new Promise((done, fail) => {
-        request.onsuccess = () => done(request.result);
-        request.onerror = () => fail(request.error);
-      });
-      const transaction = database.transaction("credentials", "readwrite");
-      const store = transaction.objectStore("credentials");
-      const keys = store.getAllKeys();
-      const values = store.getAll();
-      await new Promise((done, fail) => {
-        let ready = 0;
-        const apply = () => {
-          ready += 1;
-          if (ready !== 2) return;
-          for (const [index, value] of values.result.entries())
-            store.put(
-              { ...value, expiresAt: Date.now() - 1 },
-              keys.result[index],
-            );
-        };
-        keys.onsuccess = apply;
-        values.onsuccess = apply;
-        transaction.oncomplete = () => {
-          database.close();
-          done();
-        };
-        transaction.onerror = () => fail(transaction.error);
-      });
-    });
+    await setCredentialExpiry(page, api, Date.now() + 24 * 60 * 60 * 1000);
     await addOffering(page);
     await waitForSync(page, "同期済み");
     assert.ok(api.renewOptionsCalls >= 1);
     assert.ok(api.renewConfirmCalls >= 1);
+    assert.notEqual(api.renewPair.header, api.renewPair.body);
+    assert.equal(api.recoveryOptionsCalls, 0);
+  },
+);
+
+test(
+  "routes an expired credential through ECDSA recovery",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    await setCredentialExpiry(page, api, Date.now() - 1);
+    await addOffering(page);
+    await waitForSync(page, "同期済み");
+    assert.ok(api.recoveryOptionsCalls >= 1);
+    assert.ok(api.recoveryConfirmCalls >= 1);
+    assert.equal(api.renewOptionsCalls, 0);
+  },
+);
+
+test(
+  "invokes the recent-auth continuation for a session E2EE requirement",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    await page.evaluate(() => {
+      globalThis.recentAuthCalls = 0;
+      globalThis.tanikunAuthController.ensureRecentAuth = async () => {
+        globalThis.recentAuthCalls += 1;
+        throw Object.assign(new Error("recent_auth_required"), {
+          code: "recent_auth_required",
+        });
+      };
+    });
+    api.pushError = { status: 403, code: "recent_auth_required" };
+    await addOffering(page);
+    await waitForSync(page, "再認証が必要");
+    assert.equal(await page.evaluate(() => globalThis.recentAuthCalls), 1);
   },
 );

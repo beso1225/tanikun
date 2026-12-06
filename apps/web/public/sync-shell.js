@@ -115,17 +115,29 @@ function retryIsSafe(state, code) {
   );
 }
 
-function setStatus(state, code = null, retryAfter) {
+function setStatus(state, code = null, retryAfter, detail = {}) {
   clearTimeout(retryTimer);
   retryNotBefore =
     code === "rate_limited" ? Date.now() + (retryAfter ?? 1) * 1000 : 0;
   if (retryNotBefore > Date.now())
     retryTimer = setTimeout(render, retryNotBefore - Date.now());
+  let text = labelFor(state, code);
+  if (detail.retained > 0 && code === "payload_too_large")
+    text = `${text}（${detail.retained}件）`;
   current = {
     state,
-    text: labelFor(state, code),
+    text,
     retry: retryIsSafe(state, code),
     code,
+    ...(Number.isSafeInteger(detail.retained)
+      ? { retained: detail.retained }
+      : {}),
+    ...(Number.isSafeInteger(detail.missing)
+      ? { missing: detail.missing }
+      : {}),
+    ...(Number.isSafeInteger(detail.reencoded)
+      ? { reencoded: detail.reencoded }
+      : {}),
   };
   history.push({ ...current });
   if (history.length > 100) history.shift();
@@ -378,12 +390,19 @@ function createCoordinator(config, storage, statusClient, auth) {
         keyStateTransport.setCredential(credential);
         deviceTransport.setCredential(credential);
       };
-      const maintainCredential = async () => {
-        const result = await deviceStore.renewDeviceFlow(scope, {
-          transport: deviceTransport,
-          fence,
-          sessionToken: statusClient?.csrfToken ?? "",
-        });
+      const maintainCredential = async ({ expired = false } = {}) => {
+        const flow = expired
+          ? deviceStore.recoverDeviceFlow(scope, {
+              transport: deviceTransport,
+              fence,
+              sessionToken: statusClient?.csrfToken ?? "",
+            })
+          : deviceStore.renewDeviceFlow(scope, {
+              transport: deviceTransport,
+              fence,
+              sessionToken: statusClient?.csrfToken ?? "",
+            });
+        const result = await flow;
         if (result.status !== "installed")
           throw Object.assign(
             new Error(result.reason ?? "device_session_invalid"),
@@ -407,8 +426,14 @@ function createCoordinator(config, storage, statusClient, auth) {
         ensureDevice: async ({ documentId: id }) => {
           const deviceScope = { ...scope, documentId: id };
           let existing = await deviceStore.readCredential(deviceScope);
-          if (existing !== null && existing.expiresAt <= Date.now())
-            existing = await maintainCredential();
+          if (
+            existing !== null &&
+            existing.expiresAt - Date.now() <=
+              30 * 24 * 60 * 60 * 1000 + 60 * 60 * 1000
+          )
+            existing = await maintainCredential({
+              expired: existing.expiresAt <= Date.now(),
+            });
           if (existing !== null) {
             setCredential(existing.credential);
             return;
@@ -458,7 +483,16 @@ function createCoordinator(config, storage, statusClient, auth) {
     maxRetry: Number.isSafeInteger(config.maxRetry)
       ? config.maxRetry
       : undefined,
-    onStatus: ({ state, code, pending, retry_after }) => {
+    onStatus: ({
+      state,
+      code,
+      pending,
+      retry_after,
+      retained,
+      missing,
+      reencoded,
+    }) => {
+      const detail = { retained, missing, reencoded };
       if (
         CONFIG?.mode === M.SESSION &&
         (code === "unauthorized" || code === "reauth_required")
@@ -503,10 +537,20 @@ function createCoordinator(config, storage, statusClient, auth) {
           code === "payload_truncated" ||
           code === "crypto_unavailable")
       ) {
-        setStatus("error", code);
+        if (code === "recent_auth_required") {
+          setStatus("error", code, undefined, detail);
+          const reauth = globalThis.tanikunAuthController?.ensureRecentAuth;
+          if (typeof reauth === "function") {
+            void reauth()
+              .then(() => triggerSync())
+              .catch(() => setStatus("reauth_required"));
+          }
+          return;
+        }
+        setStatus("error", code, undefined, detail);
         return;
       }
-      setStatus(state, code, retry_after);
+      setStatus(state, code, retry_after, detail);
       if (state === "synced" && pending > 0) queueSync();
     },
   });

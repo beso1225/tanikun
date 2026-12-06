@@ -2255,6 +2255,8 @@ function boot() {
     },
     refresh,
     open: openDialog,
+    ensureRecentAuth: async (expected) =>
+      ensureRecentAuth(expected ?? scopeOf(state.auth)),
     onSyncStatus: handleSyncStatus,
   };
   globalThis.tanikunAuthController = controller;
