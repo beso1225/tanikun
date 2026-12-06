@@ -367,12 +367,13 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
         return readBack;
       }
       if (readBack?.keyState) {
-        if (readBack.deviceState === "revoked" || device.state === "revoked")
+        if (readBack.deviceState === "revoked")
           throw new SyncError("device_revoked");
         throw conflict("key_state_conflict", readBack.keyState);
       }
 
-      if (device.state === "revoked") throw new SyncError("device_revoked");
+      if (readBack?.deviceState === "revoked")
+        throw new SyncError("device_revoked");
       if (device.state === "active") {
         // Another exact call may have committed between the first state read and
         // this device read. Re-run the owner-scoped read-back before declaring a
@@ -389,11 +390,8 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
             throw new SyncError("device_revoked");
           return overlap;
         }
-        if (overlap?.keyState) {
-          if (overlap.deviceState === "revoked")
-            throw new SyncError("device_revoked");
+        if (overlap?.keyState)
           throw conflict("key_state_conflict", overlap.keyState);
-        }
         throw new SyncError("key_state_conflict");
       }
       if (document.last_seq !== cutoff) {
