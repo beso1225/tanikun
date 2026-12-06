@@ -1212,13 +1212,44 @@ const ADMISSION_RETRY_CODES = new Set([
   "temporarily_unavailable",
 ]);
 
+const DEFINITIVE_PREPARATION_CODES = new Set([
+  "device_revoked",
+  "key_state_conflict",
+  "cutoff_conflict",
+  "device_pending",
+  "device_session_invalid",
+  "device_key_conflict",
+  "write_paused",
+  "nonce_reuse",
+  "nonce_counter_lost",
+  "decrypt_failed",
+  "plaintext_prefix_mismatch",
+  "plaintext_not_allowed",
+  "payload_truncated",
+]);
+
 function isAdmissionRetryFailure(failure) {
+  if (DEFINITIVE_PREPARATION_CODES.has(failure.code)) return false;
   return (
     ADMISSION_RETRY_CODES.has(failure.code) ||
     failure.status === 429 ||
     failure.status === 401 ||
     failure.status === 403
   );
+}
+
+function requireCounterIntegrity(counter) {
+  if (counter === null) fail("nonce_counter_lost");
+  if (
+    !Number.isSafeInteger(counter.counter) ||
+    !Number.isSafeInteger(counter.highWater) ||
+    counter.counter < 0 ||
+    counter.highWater < 0 ||
+    counter.counter < counter.highWater ||
+    counter.claim !== true
+  )
+    fail("nonce_counter_lost");
+  if (counter.compromised === true) fail("nonce_reuse");
 }
 
 function isAmbiguousFailure(failure) {
@@ -1314,6 +1345,10 @@ export function createE2eeSession({
       response = await keyState.get(scope.documentId, { signal });
     } catch (error) {
       guard(generation, signal);
+      // The shared continuation covers both the first GET and any retry after
+      // credential repair.
+      await recheck();
+      guard(generation, signal);
       throw transportFailure(error);
     }
     guard(generation, signal);
@@ -1393,11 +1428,19 @@ export function createE2eeSession({
     "temporarily_unavailable",
     "server_error",
     "recent_auth_required",
+    "unauthorized",
+    "csrf_forbidden",
   ]);
 
   function isRetryablePreparationFailure(error) {
     if (!error || typeof error !== "object") return false;
+    if (error.status === 429) return true;
     if (Number.isInteger(error.status) && error.status >= 500) return true;
+    if (
+      (error.status === 401 || error.status === 403) &&
+      RETRYABLE_PREPARATION_CODES.has(error.code)
+    )
+      return true;
     return RETRYABLE_PREPARATION_CODES.has(error.code);
   }
 
@@ -1507,6 +1550,7 @@ export function createE2eeSession({
             ? result.cursor
             : null;
         if (observed !== null) {
+          if (observed < record.observedHighWater) fail("rollback");
           record.observedHighWater = Math.max(
             record.observedHighWater,
             observed,
@@ -1527,7 +1571,7 @@ export function createE2eeSession({
           failureCode = "plaintext_prefix_mismatch";
         throw new E2eeSessionError(failureCode, {
           status: result?.status,
-          retryAfter: result?.retryAfter,
+          retryAfter: result?.retry_after ?? result?.retryAfter,
         });
       }
       if (
@@ -1666,15 +1710,7 @@ export function createE2eeSession({
     }
     // The claim and its compromise stop are independent of the handle row.
     const counter = await store.readCounter(scope, keyVersion);
-    if (counter === null) fail("nonce_counter_lost");
-    if (
-      !Number.isSafeInteger(counter.counter) ||
-      !Number.isSafeInteger(counter.highWater) ||
-      counter.counter < counter.highWater ||
-      counter.claim !== true
-    )
-      fail("nonce_counter_lost");
-    if (counter.compromised === true) fail("nonce_reuse");
+    requireCounterIntegrity(counter);
     if (keys.compromised === true) fail("nonce_reuse");
 
     const memberships = (state.memberships ?? []).filter(
@@ -2132,8 +2168,9 @@ export function createE2eeSession({
     const survivingWrap = await store.readWrap(scope, keyVersion);
     const survivingCounter = await store.readCounter(scope, keyVersion);
     guard(generation, signal);
-    if (survivingCounter === null && survivingWrap !== null)
-      fail("nonce_counter_lost");
+    if (survivingCounter !== null) requireCounterIntegrity(survivingCounter);
+    else if (survivingWrap !== null) fail("nonce_counter_lost");
+    if (keys.compromised === true) fail("nonce_reuse");
     await withIdentityMutation(generation, signal, async () => {
       guard(generation, signal);
       await store.persistEpoch(
