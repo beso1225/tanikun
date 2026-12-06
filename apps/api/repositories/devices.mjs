@@ -1089,6 +1089,27 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       return row ? deviceRecord(row) : null;
     },
 
+    // #208 key-state routes authenticate the device with the account-scoped
+    // `X-Tanikun-Device` credential, not a path identifier. Only the current,
+    // unexpired digest authenticates an ordinary key-state request; the
+    // ten-minute grace predecessor is reserved for its exact renewal read-back.
+    async findDeviceByCredentialDigest(ownerId, credentialDigest, current) {
+      const digest = requireDigestBytes(credentialDigest, "credential_digest");
+      const at = requireTimestamp(current ?? now());
+      let row;
+      try {
+        row = await db
+          .prepare(
+            `SELECT ${deviceColumns} FROM devices WHERE owner_id = ?1 AND credential_digest = ?2 AND credential_expires_at > ?3`,
+          )
+          .bind(ownerId, digest, at)
+          .first();
+      } catch (error) {
+        throw storageError(error);
+      }
+      return row ? deviceCredentialRecord(row) : null;
+    },
+
     async listDevices(ownerId) {
       try {
         const rows = await db

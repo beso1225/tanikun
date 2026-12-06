@@ -5,6 +5,12 @@ import fixture from "../../../docs/contracts/sync-v1.json";
 import worker from "../bridges/worker.mjs";
 import { base64Url, bytes, countRows, queryFirst } from "./auth-fixtures.mts";
 import {
+  base64 as envelopeBase64,
+  createDevice,
+  deviceA,
+  initializeEpochOne,
+} from "./e2ee-fixtures.mts";
+import {
   buildRegistrationResponse,
   createCredential,
 } from "./webauthn-ceremony-fixtures.mjs";
@@ -128,6 +134,7 @@ async function register(accountEnv, { idFill = 1, displayName } = {}) {
     session,
     csrf: verifyBody.session.csrf_token,
     handle: verifyBody.session.account.handle,
+    userId: await userIdFor(verifyBody.session.account.handle),
     cookie: `${SESSION}=${session}; ${BINDING}=${binding}`,
   };
 }
@@ -154,6 +161,35 @@ const envelopeFor = (documentId, envelope = fixture.envelope) => ({
   document_id: documentId,
   aad: { ...envelope.aad, document_id: documentId },
 });
+
+// Phase 6 migration: a session log accepts only AES envelopes above the sealed
+// prefix. These helpers give one account a committed epoch-1 key state and
+// build structurally valid AES envelopes; the Worker never decrypts them.
+const aesEnvelopeFor = (documentId, changeId, nonceFill) => {
+  const nonce = envelopeBase64(bytes(12, nonceFill));
+  return {
+    ...fixture.encrypted_envelope,
+    document_id: documentId,
+    change_id: changeId,
+    nonce,
+    aad: {
+      api_version: 1,
+      document_id: documentId,
+      change_id: changeId,
+      envelope_version: 1,
+      key_version: 1,
+    },
+  };
+};
+
+async function seedEpochOne(account, documentId, cutoff = 0) {
+  await createDevice({ owner: account.userId, device: deviceA });
+  await initializeEpochOne({
+    owner: account.userId,
+    document: documentId,
+    cutoff,
+  });
+}
 
 function append(account, documentId, changes) {
   return worker.fetch(
@@ -371,8 +407,9 @@ describe("session principal sync authorization", () => {
     }
     expect(await countRows("changes")).toBe(before);
 
+    await seedEpochOne(bob, bobDocument.document_id);
     const own = await append(bob, bobDocument.document_id, [
-      envelopeFor(bobDocument.document_id),
+      aesEnvelopeFor(bobDocument.document_id, "f".repeat(64), 0x40),
     ]);
     expect(own.status).toBe(200);
     const unchanged = await pull(alice, aliceDocument.document_id);
@@ -543,12 +580,9 @@ describe("session principal sync authorization", () => {
   it("preserves append idempotency, conflicts, cursor semantics, and page replay", async () => {
     const alice = await register(sessionEnv(), { idFill: 7 });
     const { document_id: documentId } = await bootstrap(alice);
-    const first = envelopeFor(documentId);
-    const second = {
-      ...fixture.second_envelope,
-      document_id: documentId,
-      aad: { ...fixture.second_envelope.aad, document_id: documentId },
-    };
+    await seedEpochOne(alice, documentId);
+    const first = aesEnvelopeFor(documentId, "a".repeat(64), 0x41);
+    const second = aesEnvelopeFor(documentId, "b".repeat(64), 0x42);
 
     const uploaded = await append(alice, documentId, [first, second]);
     expect(uploaded.status).toBe(200);
@@ -566,7 +600,7 @@ describe("session principal sync authorization", () => {
     expect(await duplicate.json()).toEqual(uploadedBody);
 
     const conflict = await append(alice, documentId, [
-      { ...first, payload: "BQY=" },
+      { ...first, payload: envelopeBase64(bytes(0x77, 32)) },
     ]);
     expect(conflict.status).toBe(409);
     expect(await conflict.json()).toEqual({
@@ -601,9 +635,16 @@ describe("session principal sync authorization", () => {
       cursor: 2,
     });
 
-    await env.DB.prepare("DELETE FROM changes WHERE document_id = ?1")
-      .bind(documentId)
-      .run();
+    // The Phase 6 nonce ledger references the encrypted rows, so a simulated
+    // corrupt log removes both; the gap guard still runs first.
+    await env.DB.batch([
+      env.DB.prepare(
+        "DELETE FROM session_change_nonces WHERE document_id = ?1",
+      ).bind(documentId),
+      env.DB.prepare("DELETE FROM changes WHERE document_id = ?1").bind(
+        documentId,
+      ),
+    ]);
     const gap = await pull(alice, documentId);
     expect(gap.status).toBe(409);
     expect(await gap.json()).toEqual({ error: { code: "log_gap" }, cursor: 2 });

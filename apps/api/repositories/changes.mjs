@@ -482,7 +482,7 @@ export function createChangeRepository(
       )
         throw new SyncError("malformed_request");
       try {
-        const results = await db.batch([
+        const statements = [
           db
             .prepare(
               "SELECT last_seq FROM documents WHERE id = ?1 AND owner_id = ?2",
@@ -519,7 +519,16 @@ export function createChangeRepository(
               limit + 1,
               SYNC_LIMITS.maxResponseBytes,
             ),
-        ]);
+        ];
+        if (sessionPolicy)
+          statements.push(
+            db
+              .prepare(
+                "SELECT plaintext_cutoff_seq FROM document_key_state WHERE document_id = ?1 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?1 AND d.owner_id = ?2)",
+              )
+              .bind(documentId, ownerId),
+          );
+        const results = await db.batch(statements);
         const document = results[0].results[0];
         if (!document) throw new SyncError("not_found");
         const cursor = document.last_seq;
@@ -528,6 +537,22 @@ export function createChangeRepository(
           throw new SyncError("log_gap", cursor);
         if (after > cursor) throw new SyncError("cursor_ahead", cursor);
         const rows = results[2].results;
+        // A session-mode page never returns a post-cutoff plaintext row. The
+        // Worker refuses the whole page instead of skipping the row, because a
+        // skip would create a false gap. Before key state exists the log stays
+        // read-only and the first device must still see the retained prefix.
+        if (sessionPolicy) {
+          const keyState = results[3].results[0];
+          if (keyState) {
+            for (const row of rows) {
+              if (
+                row.crypto_alg === "none" &&
+                row.seq > keyState.plaintext_cutoff_seq
+              )
+                throw new SyncError("plaintext_not_allowed");
+            }
+          }
+        }
         const response = {
           document_id: documentId,
           changes: [],
