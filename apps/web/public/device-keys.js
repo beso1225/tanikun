@@ -561,6 +561,9 @@ const DEFINITIVE_FLOW_CODES = new Set([
   "device_session_invalid",
   "device_recovery_failed",
   "device_pending",
+  "device_limit_exceeded",
+  "device_key_conflict",
+  "malformed_request",
   "challenge_expired",
   "challenge_replayed",
   "invalid_signature",
@@ -594,6 +597,10 @@ function flowFailure(error) {
 // candidate. Only the route's definitive candidate/proof dispositions may
 // discard the slot.
 function isUnconfirmed(failure) {
+  // A definitive code wins over the HTTP class: `401 device_recovery_failed`
+  // is a rejected ECDSA proof, while `401 unauthorized` is a session admission
+  // failure that must preserve any staged state.
+  if (DEFINITIVE_FLOW_CODES.has(failure.code)) return false;
   if (
     failure.status === 0 ||
     failure.status === 401 ||
@@ -604,7 +611,6 @@ function isUnconfirmed(failure) {
   )
     return true;
   if (RETRYABLE_FLOW_CODES.has(failure.code)) return true;
-  if (DEFINITIVE_FLOW_CODES.has(failure.code)) return false;
   return failure.status >= 400;
 }
 
@@ -1664,6 +1670,16 @@ export function createDeviceKeyStore({
         return pendingResult(failure, {
           deviceId,
           phase: "renew_options",
+        });
+      // The candidate and predecessor read-backs were definitively rejected,
+      // and the predecessor can no longer start a renewal. The ECDSA recovery
+      // key is now the only proof; dispatch the recovery branch under the same
+      // flow lock instead of leaving maintenance idle.
+      if (failure.code === "device_session_invalid")
+        return recoverDeviceFlowLocked(scope, {
+          fence,
+          transport,
+          discriminator,
         });
       throw flowError(failure);
     }

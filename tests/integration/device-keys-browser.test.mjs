@@ -2867,3 +2867,343 @@ test("dispatches a lost renewal proof to the recovery branch", async () => {
     await context.close();
   }
 });
+
+test("routes a definitively rejected renewal predecessor to recovery", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const current = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xaa));
+    const candidate = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xab));
+    const recovered = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xac));
+    const rotationId = e2ee.encodeBase64Url(new Uint8Array(16).fill(0xad));
+    const recoveryId = e2ee.encodeBase64Url(new Uint8Array(16).fill(0xae));
+    const challenge = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xaf));
+    const sessionToken = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xb0));
+    const prepared = await page.evaluate(
+      (value) => store.prepareRegistration(value),
+      scope,
+    );
+    await page.evaluate(
+      ({ value, deviceId, credential, expiry }) =>
+        store.completeRegistration(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+          credentialRevision: 0,
+        }),
+      {
+        value: scope,
+        deviceId: prepared.deviceId,
+        credential: current,
+        expiry: 1_800_000_000_000,
+      },
+    );
+    const result = await page.evaluate(
+      async ({
+        value,
+        deviceId,
+        currentValue,
+        candidateValue,
+        recoveredValue,
+        rotationValue,
+        recoveryIdValue,
+        challengeValue,
+        session,
+      }) => {
+        const discriminator = await store.sessionDiscriminator(session);
+        // A normal staged slot: the predecessor is still current locally, so
+        // the plan is complete_pending until the server rejects it.
+        await store.writeCredential(value, {
+          version: 1,
+          deviceId,
+          credential: currentValue,
+          expiresAt: 1_800_000_000_000,
+          revision: 0,
+          rotationId: rotationValue,
+          candidate: candidateValue,
+          candidateExpiresAt: Date.now() + 600_000,
+          candidateSessionDigest: discriminator,
+          candidatePredecessor: currentValue,
+        });
+        let renewConfirmCalls = 0;
+        let renewOptionsCalled = false;
+        let recoveryOptionsCalled = false;
+        const transport = {
+          async register() {},
+          async renewConfirm() {
+            renewConfirmCalls += 1;
+            throw Object.assign(new Error("stale"), {
+              status: 409,
+              code: "credential_rotation_stale",
+            });
+          },
+          async renewOptions() {
+            renewOptionsCalled = true;
+            throw Object.assign(new Error("expired"), {
+              status: 403,
+              code: "device_session_invalid",
+            });
+          },
+          async recoveryOptions() {
+            recoveryOptionsCalled = true;
+            return {
+              challenge_id: "AAAAAAAAAAAAAAAAAAAAAA",
+              challenge: challengeValue,
+              expires_at: Date.now() + 300_000,
+            };
+          },
+          async recoveryVerify() {
+            return {
+              recovery_id: recoveryIdValue,
+              credential: recoveredValue,
+              expires_at: Date.now() + 600_000,
+            };
+          },
+          async recoveryConfirm() {
+            return {
+              device: { credential_expires_at: 1_820_000_000_000 },
+              grace_expires_at: 1_810_000_600_000,
+              credential_revision: 1,
+            };
+          },
+        };
+        const flow = await store.maintainDeviceFlow(value, {
+          transport,
+          sessionToken: session,
+        });
+        return {
+          flow,
+          renewConfirmCalls,
+          renewOptionsCalled,
+          recoveryOptionsCalled,
+          renewalSlot: await store.readRenewalCandidate(value),
+          stored: await store.readCredential(value),
+        };
+      },
+      {
+        value: scope,
+        deviceId: prepared.deviceId,
+        currentValue: current,
+        candidateValue: candidate,
+        recoveredValue: recovered,
+        rotationValue: rotationId,
+        recoveryIdValue: recoveryId,
+        challengeValue: challenge,
+        session: sessionToken,
+      },
+    );
+    assert.equal(result.flow.status, "installed");
+    assert.equal(result.flow.credential, recovered);
+    assert.equal(result.renewConfirmCalls, 1);
+    assert.equal(result.renewOptionsCalled, true);
+    assert.equal(result.recoveryOptionsCalled, true);
+    assert.equal(result.renewalSlot, null);
+    assert.equal(result.stored.credential, recovered);
+  } finally {
+    await context.close();
+  }
+});
+
+test("distinguishes unauthorized from device_recovery_failed", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const current = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xb1));
+    const candidate = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xb2));
+    const recoveryId = e2ee.encodeBase64Url(new Uint8Array(16).fill(0xb3));
+    const challenge = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xb4));
+    const sessionToken = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xb5));
+    const prepared = await page.evaluate(
+      (value) => store.prepareRegistration(value),
+      scope,
+    );
+    await page.evaluate(
+      ({ value, deviceId, credential, expiry }) =>
+        store.completeRegistration(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+          credentialRevision: 0,
+        }),
+      {
+        value: scope,
+        deviceId: prepared.deviceId,
+        credential: current,
+        expiry: 1_800_000_000_000,
+      },
+    );
+    const unauthorized = await page.evaluate(
+      async ({ value, candidateValue, recoveryIdValue, session }) => {
+        const discriminator = await store.sessionDiscriminator(session);
+        await store.stageRecoveryCandidate(
+          value,
+          {
+            recoveryId: recoveryIdValue,
+            credential: candidateValue,
+            expiresAt: Date.now() + 600_000,
+            sessionDigest: discriminator,
+          },
+          {},
+        );
+        const transport = {
+          async register() {},
+          async renewOptions() {},
+          async renewConfirm() {},
+          async recoveryOptions() {
+            throw new Error("unexpected recoveryOptions");
+          },
+          async recoveryVerify() {
+            throw new Error("unexpected recoveryVerify");
+          },
+          async recoveryConfirm() {
+            throw Object.assign(new Error("unauthorized"), {
+              status: 401,
+              code: "unauthorized",
+            });
+          },
+        };
+        const flow = await store.recoverDeviceFlow(value, {
+          transport,
+          sessionToken: session,
+        });
+        return {
+          flow,
+          slot: await store.readRecoveryCandidate(value),
+        };
+      },
+      {
+        value: scope,
+        candidateValue: candidate,
+        recoveryIdValue: recoveryId,
+        session: sessionToken,
+      },
+    );
+    assert.equal(unauthorized.flow.status, "pending");
+    assert.equal(unauthorized.flow.reason, "unauthorized");
+    assert.notEqual(unauthorized.slot, null);
+
+    const definitive = await page.evaluate(
+      async ({ value, challengeValue, session }) => {
+        await store.clearRecoveryCandidate(value, {});
+        const transport = {
+          async register() {},
+          async renewOptions() {},
+          async renewConfirm() {},
+          async recoveryOptions() {
+            return {
+              challenge_id: "AAAAAAAAAAAAAAAAAAAAAA",
+              challenge: challengeValue,
+              expires_at: Date.now() + 300_000,
+            };
+          },
+          async recoveryVerify() {
+            throw Object.assign(new Error("bad signature"), {
+              status: 401,
+              code: "device_recovery_failed",
+            });
+          },
+          async recoveryConfirm() {
+            throw new Error("unexpected recoveryConfirm");
+          },
+        };
+        try {
+          const flow = await store.recoverDeviceFlow(value, {
+            transport,
+            sessionToken: session,
+          });
+          return { threw: false, flow };
+        } catch (error) {
+          return { threw: true, code: error.code, status: error.status };
+        }
+      },
+      {
+        value: scope,
+        challengeValue: challenge,
+        session: sessionToken,
+      },
+    );
+    assert.equal(definitive.threw, true);
+    assert.equal(definitive.code, "device_recovery_failed");
+    assert.equal(definitive.status, 401);
+  } finally {
+    await context.close();
+  }
+});
+
+test("throws definitive registration errors and keeps rate limits pending", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const sessionToken = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xb6));
+    const result = await page.evaluate(
+      async ({ value, session }) => {
+        const transportFor = (failure) => {
+          void value;
+          return {
+            async register() {
+              if (failure !== null)
+                throw Object.assign(new Error(failure.code), failure);
+              return {
+                device: { credential_expires_at: 1_800_000_000_000 },
+              };
+            },
+            async renewOptions() {},
+            async renewConfirm() {},
+            async recoveryOptions() {},
+            async recoveryVerify() {},
+            async recoveryConfirm() {},
+          };
+        };
+        const outcomes = {};
+        for (const failure of [
+          { status: 409, code: "device_limit_exceeded" },
+          { status: 409, code: "device_key_conflict" },
+          { status: 400, code: "malformed_request" },
+        ]) {
+          try {
+            outcomes[failure.code] = {
+              result: await store.registerDeviceFlow(value, {
+                transport: transportFor(failure),
+                sessionToken: session,
+              }),
+            };
+          } catch (error) {
+            outcomes[failure.code] = { code: error.code };
+          }
+        }
+        const retry = await store.registerDeviceFlow(value, {
+          transport: transportFor({
+            status: 429,
+            code: "rate_limited",
+            retryAfter: 30,
+          }),
+          sessionToken: session,
+        });
+        return {
+          outcomes,
+          retry,
+          proof: await store.readRegistrationRecovery(value),
+        };
+      },
+      { value: scope, session: sessionToken },
+    );
+    assert.equal(
+      result.outcomes.device_limit_exceeded.code,
+      "device_limit_exceeded",
+    );
+    assert.equal(
+      result.outcomes.device_key_conflict.code,
+      "device_key_conflict",
+    );
+    assert.equal(result.outcomes.malformed_request.code, "malformed_request");
+    assert.equal(result.retry.status, "pending");
+    assert.equal(result.retry.reason, "rate_limited");
+    assert.equal(result.retry.retryAfterSeconds, 30);
+    assert.notEqual(result.proof, null);
+  } finally {
+    await context.close();
+  }
+});

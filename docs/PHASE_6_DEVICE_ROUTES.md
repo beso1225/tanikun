@@ -371,11 +371,19 @@ no UI and no payload encryption.
   failure, and any unknown 4xx keep the durable slot and return `pending` with
   the reason and optional `retryAfterSeconds`; only the route's definitive
   candidate/proof codes (`credential_rotation_stale`,
-  `device_session_invalid`, `device_recovery_failed`, expired or replayed
-  challenges, and an invalid signature) may discard it. `maintainDeviceFlow`
+  `device_session_invalid`, `device_recovery_failed`, `device_limit_exceeded`,
+  `device_key_conflict`, `malformed_request`, expired or replayed challenges,
+  and an invalid signature) may discard it. A definitive code wins over `401`,
+  so `401 unauthorized` preserves staged state while `401
+  device_recovery_failed` is a rejected ECDSA proof. Registration throws the
+  definitive `device_limit_exceeded`, `device_key_conflict`, and
+  `malformed_request` instead of returning `pending`. `maintainDeviceFlow`
   selects and executes the restart action under one flow lock, returns `idle`
   when another tab has already cleared the slot, and dispatches
-  `restart_recovery` to the recovery branch.
+  `restart_recovery` to the recovery branch. When both renewal read-backs are
+  definitively rejected and the predecessor can no longer start options
+  (`403 device_session_invalid`), maintenance dispatches the recovery branch
+  under the same lock rather than stopping idle.
 - Every session continuation takes the shared Phase 5 auth mutation lock
   `tanikun-auth-v1` (the same lock `auth-state.js` and `sync-coordinator.js`
   use) and requires a bound `fence`. The fence is checked inside the lock before
