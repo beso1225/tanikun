@@ -463,10 +463,21 @@ Rules:
   > implementation performs on public data: the canonical SHA-256 roster digest
   > is recomputed from the submitted membership set and compared with the
   > authenticated roster hash, and activation re-checks the live account
-  > session in the same batch as the write. Every transaction samples its
-  > deadline at the batch write boundary, after all asynchronous preflight, so a
-  > pairing, session, snapshot, or credential can never expire between the
-  > preflight and the commit without the batch failing.
+  > session in the same batch as the write. Every deadline predicate
+  > (`pairings`, `pairing_grant_snapshots`, `sessions`, and
+  > `device_credential_candidates`) is compared against SQLite's execution
+  > clock (`julianday('now')`) inside the batch, not a timestamp sampled on the
+  > host, so a deadline that passes after the last host-side read or between
+  > statement assembly and execution still fails the batch. A test clock is
+  > applied as one constant offset to that database clock, which keeps the
+  > injection deterministic without replacing the database evaluation.
+  > Reject retries resolve the exact `(pairing_id, from_round, reject_id)` reset
+  > in the same snapshot as the pairing row, so an earlier round's recorded
+  > reset stays readable after later rounds and after terminal failure. Rotation
+  > and cutover apply the caller-authority gate to every read-back path, and a
+  > cutover re-resolves its exact revocation identity before reporting any
+  > preflight conflict, so a lost race by the same request reads back instead of
+  > reporting a conflict.
 
 - Phase 6 deletes only expired pairing rows and their grant snapshots. A
   snapshot expires at the pairing expiry plus ten minutes. After it expires,

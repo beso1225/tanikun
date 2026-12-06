@@ -415,14 +415,23 @@ owns.
   `encodeRoster` and compare it with the authenticated roster hash before any
   write. This hashes only public membership fields; it derives no key and
   verifies no MAC.
-- **Write-boundary time.** Every transaction samples expiry, session, snapshot,
-  and credential deadlines after all asynchronous preflight, including the rate
-  limiter and the confirmation-set builder, and binds that time into the batch
-  predicates. A pairing, session, snapshot, or credential that expires between
-  the preflight and the write makes the batch fail closed instead of committing.
-  Activation also checks an unexpired, unrevoked owner session in the same
-  batch, which is the session or step-up predicate the Phase 6 contract requires
-  at activation.
+- **Transaction-time deadlines.** Deadline predicates compare against SQLite's
+  execution clock (`julianday('now')`) inside the batch rather than a host
+  timestamp, so a pairing, session, snapshot, or credential that expires
+  between the preflight and the write, or after host-side statement assembly,
+  fails the batch closed. An injected test clock is applied as one constant
+  offset to that database clock, which keeps the test seam deterministic while
+  still evaluating the predicate in the database. Activation also checks an
+  unexpired, unrevoked owner session in the same batch, which is the session or
+  step-up predicate the Phase 6 contract requires at activation.
+- **Race-safe read-back.** An already-approved grant retry is answered from the
+  immutable snapshot before any live base check. Rotation and cutover apply the
+  caller-authority gate on both the normal and the lost-batch ledger read-back
+  path, and a cutover re-resolves its exact revocation identity before reporting
+  any preflight conflict, so a request that lost a race by winning elsewhere
+  reads back instead of reporting a conflict. Reject retries read the exact
+  `(pairing_id, from_round, reject_id)` reset in one snapshot with the pairing
+  row, so every earlier round stays readable.
 
 Consequences: the transaction layer imports one additional durable table; #209
 and #210 pass the server-resolved session digest to activation; and every route
