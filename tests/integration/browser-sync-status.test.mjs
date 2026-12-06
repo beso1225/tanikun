@@ -249,6 +249,7 @@ async function installFakeSessionApi(page, origin) {
   let bootstrapUrl = null;
   let keyState = null;
   let pushError = null;
+  let pushCalls = 0;
   let keyStateRateLimit = false;
   let renewOptionsCalls = 0;
   let renewConfirmCalls = 0;
@@ -601,6 +602,7 @@ async function installFakeSessionApi(page, origin) {
       url.pathname === `/api/v1/sync/documents/${documentId}/changes` &&
       request.method() === "POST"
     ) {
+      pushCalls += 1;
       pushCsrf.push(headers["x-csrf-token"] ?? null);
       const body = JSON.parse(request.postData() ?? "{}");
       const envelopes = Array.isArray(body.changes) ? body.changes : [];
@@ -679,6 +681,9 @@ async function installFakeSessionApi(page, origin) {
     },
     set pushError(value) {
       pushError = value;
+    },
+    get pushCalls() {
+      return pushCalls;
     },
     set keyStateRateLimit(value) {
       keyStateRateLimit = value;
@@ -1644,5 +1649,36 @@ test(
     await addOffering(page);
     await waitForSync(page, "再認証が必要");
     assert.equal(await page.evaluate(() => globalThis.recentAuthCalls), 1);
+  },
+);
+
+test(
+  "a delayed step-up completion does not retry the new coordinator",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    await page.evaluate(() => {
+      globalThis.stepUp = {};
+      globalThis.tanikunAuthController.ensureRecentAuth = () =>
+        new Promise((resolve, reject) => {
+          globalThis.stepUp.resolve = resolve;
+          globalThis.stepUp.reject = reject;
+        });
+    });
+    api.pushError = { status: 403, code: "recent_auth_required" };
+    await addOffering(page);
+    await waitForSync(page, "再認証が必要です");
+    const before = api.pushCalls;
+    await page.evaluate(async () => {
+      const scope = await globalThis.tanikunAuthState.currentScope();
+      await globalThis.tanikunAuthState.setSessionState(
+        "reauth_required",
+        scope,
+      );
+    });
+    await page.evaluate(() => globalThis.stepUp.resolve());
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(api.pushCalls, before);
   },
 );

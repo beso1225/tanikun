@@ -557,7 +557,9 @@ function createCoordinator(config, storage, statusClient, auth) {
               sessionState: "active",
             };
             const initiatingCoordinator = coordinator;
-            void reauth(initiating)
+            void reauth(initiating, {
+              signal: initiatingCoordinator?.signal,
+            })
               .then(async () => {
                 if (
                   coordinator !== initiatingCoordinator ||
@@ -566,6 +568,8 @@ function createCoordinator(config, storage, statusClient, auth) {
                   return;
                 const scope = await authState.currentScope();
                 if (
+                  coordinator !== initiatingCoordinator ||
+                  initiatingCoordinator?.signal?.aborted ||
                   scope.accountHandle !== accountHandle ||
                   scope.generation !== generation ||
                   scope.sessionState !== "active"
@@ -573,7 +577,14 @@ function createCoordinator(config, storage, statusClient, auth) {
                   return;
                 triggerSync();
               })
-              .catch(() => setStatus("reauth_required"));
+              .catch(() => {
+                if (
+                  coordinator !== initiatingCoordinator ||
+                  initiatingCoordinator?.signal?.aborted
+                )
+                  return;
+                setStatus("reauth_required");
+              });
           }
           return;
         }
