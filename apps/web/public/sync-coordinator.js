@@ -488,9 +488,18 @@ const retryable = (result) =>
       // before the separate outbox acknowledgement. Include that evidence so a
       // failed acknowledgement or restart can finish the cleanup.
       const seen = await syncStore.seenHashes(syncScope());
+      // A seen marker is written before the planner CAS. Only accept it when
+      // the committed local planner contains the same change, proving the
+      // recovery commit actually persisted the bytes.
+      const localChangeIds = new Set(
+        storage
+          .changes()
+          .map((change) => globalThis.Automerge.decodeChange(change).hash),
+      );
       const committed = entries.filter(
         (entry) =>
           entry.envelope?.crypto_algorithm === "none" &&
+          localChangeIds.has(entry.change_id) &&
           (recoveredChangeIds.has(entry.change_id) ||
             seen.has(entry.change_id)),
       );
@@ -504,6 +513,7 @@ const retryable = (result) =>
         entries = entries.filter(
           (entry) =>
             entry.envelope?.crypto_algorithm !== "none" ||
+            !localChangeIds.has(entry.change_id) ||
             (!recoveredChangeIds.has(entry.change_id) &&
               !seen.has(entry.change_id)),
         );
