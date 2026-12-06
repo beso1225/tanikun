@@ -655,6 +655,37 @@ function rejectResultFromSnapshot(snapshot, round, rejectId) {
 // moved before the limit: a different rotation's conflict, or a roster
 // conflict when only the roster changed. A matching tuple returns null and
 // the caller re-throws the original limit.
+function limitSnapshotOutcome({
+  snapshot,
+  fingerprint,
+  expectedVersion,
+  expectedRotationId,
+  expectedRosterBytes,
+  targetRevoked = false,
+}) {
+  if (snapshot.ledger) {
+    if (sameBytes(snapshot.ledger.request_digest, fingerprint))
+      return { result: ledgerResult(snapshot.ledger) };
+    throw conflict(
+      "rotation_conflict",
+      snapshot.keyState ? keyStateWire(snapshot.keyState) : null,
+    );
+  }
+  if (targetRevoked && snapshot.device?.state === "revoked")
+    throw conflict(
+      "roster_mismatch",
+      snapshot.keyState ? keyStateWire(snapshot.keyState) : null,
+    );
+  const moved = movedKeyStateError(
+    snapshot.keyState,
+    expectedVersion,
+    expectedRotationId,
+    expectedRosterBytes,
+  );
+  if (moved) throw moved;
+  return null;
+}
+
 function movedKeyStateError(
   moved,
   expectedVersion,
@@ -999,6 +1030,45 @@ export function createE2eeTransactionRepository(db, options = {}) {
         new TextEncoder().encode(JSON.stringify(result)),
         current,
       );
+  }
+
+  // A rejected rotation limit classifies from one D1 snapshot: the exact ledger
+  // row, the cutover target when there is one, and the current key state. A
+  // winner that commits between those reads can therefore never be mistaken for
+  // a conflict, and a conflict always carries the snapshot's key state.
+  async function limitSnapshot({
+    ownerId,
+    documentId,
+    deviceId = null,
+    kind,
+    operationId,
+  }) {
+    const statements = [
+      db
+        .prepare(
+          `SELECT ${ledgerColumns} FROM e2ee_operation_ledger WHERE document_id = ?1 AND operation_kind = ?2 AND operation_id = ?3`,
+        )
+        .bind(documentId, kind, operationId),
+      db
+        .prepare(
+          `SELECT ${keyStateColumns} FROM document_key_state WHERE document_id = ?1`,
+        )
+        .bind(documentId),
+    ];
+    if (deviceId !== null)
+      statements.push(
+        db
+          .prepare(
+            `SELECT ${deviceColumns} FROM devices WHERE device_id = ?1 AND owner_id = ?2`,
+          )
+          .bind(deviceId, ownerId),
+      );
+    const results = await db.batch(statements);
+    return {
+      ledger: results[0].results[0] ?? null,
+      keyState: results[1].results[0] ?? null,
+      device: deviceId === null ? null : (results[2].results[0] ?? null),
+    };
   }
 
   async function exactLedgerRetry({
@@ -3073,23 +3143,20 @@ export function createE2eeTransactionRepository(db, options = {}) {
         // after its own request committed. The durable result wins; otherwise
         // the original limit (with its retry delay) is preserved.
         if (error?.code === "rate_limited") {
-          const { result: committed } = await rotationLedgerReadBack({
-            ownerId,
-            documentId,
-            callerDeviceId: deviceId,
-            operationId: nextRotationId,
+          await requireRotationCaller({ ownerId, documentId, deviceId });
+          const outcome = limitSnapshotOutcome({
+            snapshot: await limitSnapshot({
+              ownerId,
+              documentId,
+              kind: "rotation",
+              operationId: nextRotationId,
+            }),
             fingerprint,
-          });
-          if (committed) return committed;
-          // A different rotation may have moved the key state instead. Report
-          // its conflict, and preserve the limit only while the state matches.
-          const movedError = movedKeyStateError(
-            await keyStateRow(documentId),
             expectedVersion,
             expectedRotationId,
             expectedRosterBytes,
-          );
-          if (movedError) throw movedError;
+          });
+          if (outcome) return outcome.result;
         }
         throw error;
       }
@@ -3436,32 +3503,26 @@ export function createE2eeTransactionRepository(db, options = {}) {
         // window after its own request committed. Resolve the exact authorized
         // result first; otherwise the original limit is preserved.
         if (error?.code === "rate_limited") {
-          const caller = await requireRotationCaller({
+          await requireRotationCaller({
             ownerId,
             documentId,
             deviceId: cutover.callerDeviceId,
           });
-          const exact = await exactLedgerRetry({
-            documentId,
-            kind: "revocation",
-            operationId: revocationId,
+          const outcome = limitSnapshotOutcome({
+            snapshot: await limitSnapshot({
+              ownerId,
+              documentId,
+              deviceId,
+              kind: "revocation",
+              operationId: revocationId,
+            }),
             fingerprint,
-            keyState: caller.keyState,
-          });
-          if (exact) return exact;
-          // A different identifier may have revoked the target, or a different
-          // rotation or roster change may have moved the key state. Report the
-          // documented conflict and preserve the limit only while both match.
-          const targetAfter = await deviceRow(ownerId, deviceId);
-          if (targetAfter?.state === "revoked")
-            throw conflict("roster_mismatch", keyStateWire(caller.keyState));
-          const movedError = movedKeyStateError(
-            await keyStateRow(documentId),
             expectedVersion,
             expectedRotationId,
             expectedRosterBytes,
-          );
-          if (movedError) throw movedError;
+            targetRevoked: true,
+          });
+          if (outcome) return outcome.result;
         }
         throw error;
       }

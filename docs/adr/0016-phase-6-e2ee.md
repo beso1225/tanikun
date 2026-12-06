@@ -434,9 +434,10 @@ owns.
   target's revoked state for a different identifier, before every
   state-dependent preflight failure, including the last-device count and the
   paused check. A rejected rotation admission or spacing limit re-resolves the
-  exact committed result, then the cutover target's revoked state and the
-  current key-state tuple, and preserves the original limit with its retry
-  delay only when none of those moved, so a request that lost a race by
+  exact ledger row, the cutover target's device row, and the current key state
+  in one database snapshot, then reports the committed result, the target's
+  revoked state, or the moved key-state tuple, and preserves the original limit
+  with its retry delay only when none of those moved, so a request that lost a race by
   winning elsewhere reads back and a different identifier sees its roster or
   key-state conflict instead of a limit. Reject retries read the exact
   `(pairing_id, from_round, reject_id)` reset in one snapshot with the pairing

@@ -4330,6 +4330,147 @@ describe("round 3 regressions", () => {
     expect(await countRows("device_memberships")).toBe(3);
   });
 
+  it("reads an exact cutover back when the winner commits before the limit snapshot", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const at = NOW + 61_000;
+    const later = await context(at);
+    const keyState = await liveKeyState();
+    const rosterHash = blobText(keyState.roster_hash);
+    const request = await rotationRequest({
+      rotationId: rotationIdOne,
+      survivors: [deviceA],
+      expectedRosterHash: rosterHash,
+    });
+    const args = {
+      ownerId,
+      documentId,
+      deviceId: deviceB.device_id,
+      revocationId: b64url(bytes(0xeb, 16)),
+      expectedActiveKeyVersion: 1,
+      expectedRotationId: "",
+      expectedRosterHash: rosterHash,
+      cutover: {
+        callerDeviceId: deviceA.device_id,
+        rotationId: rotationIdOne,
+        rosterHash: request.rosterHash,
+        survivors: request.survivors,
+        wraps: request.wraps,
+        memberships: request.memberships,
+        confirmations: request.confirmations,
+        transition: request.transition,
+      },
+    };
+    // Five slots are spent before the duplicate, so only its admission fails.
+    for (let index = 0; index < 5; index += 1) {
+      await later.rateLimit.enforce(
+        [E2EE_RATE_LIMIT_POLICIES.epochRotationDocument],
+        { account: documentId },
+      );
+    }
+    // The winner commits immediately before the duplicate's snapshot batch, the
+    // only batch the rejected request performs.
+    const racing = createE2eeTransactionRepository(
+      faultyDb({
+        beforeBatch: async () => {
+          await repositoryFor(env.DB, at).revokeDevice(args);
+        },
+      }),
+      { now: () => at, rateLimit: later.rateLimit.enforce },
+    );
+    const result = await racing.revokeDevice(args);
+    expect(result.status).toBe("read_back");
+    expect(result.cutover?.rotationId).toBe(rotationIdOne);
+    expect(await countRows("e2ee_operation_ledger")).toBe(2);
+  });
+
+  it("reads an exact rotation back when the winner commits before the limit snapshot", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const at = NOW + 61_000;
+    const later = await context(at);
+    const keyState = await liveKeyState();
+    const request = await rotationRequest({
+      rotationId: rotationIdOne,
+      survivors: [deviceA, deviceB],
+      expectedRosterHash: blobText(keyState.roster_hash),
+    });
+    for (let index = 0; index < 5; index += 1) {
+      await later.rateLimit.enforce(
+        [E2EE_RATE_LIMIT_POLICIES.epochRotationDocument],
+        { account: documentId },
+      );
+    }
+    const racing = createE2eeTransactionRepository(
+      faultyDb({
+        beforeBatch: async () => {
+          await rotate(repositoryFor(env.DB, at), request);
+        },
+      }),
+      { now: () => at, rateLimit: later.rateLimit.enforce },
+    );
+    const result = await rotate(racing, request);
+    expect(result.status).toBe("read_back");
+    expect(await countRows("document_epochs")).toBe(2);
+    expect(await countRows("e2ee_operation_ledger")).toBe(1);
+  });
+
+  it("returns roster_mismatch with the committed key state before the limit snapshot", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const at = NOW + 61_000;
+    const later = await context(at);
+    const keyState = await liveKeyState();
+    const rosterHash = blobText(keyState.roster_hash);
+    const request = await rotationRequest({
+      rotationId: rotationIdOne,
+      survivors: [deviceA],
+      expectedRosterHash: rosterHash,
+    });
+    const build = (revocationId) => ({
+      ownerId,
+      documentId,
+      deviceId: deviceB.device_id,
+      revocationId: b64url(bytes(revocationId, 16)),
+      expectedActiveKeyVersion: 1,
+      expectedRotationId: "",
+      expectedRosterHash: rosterHash,
+      cutover: {
+        callerDeviceId: deviceA.device_id,
+        rotationId: rotationIdOne,
+        rosterHash: request.rosterHash,
+        survivors: request.survivors,
+        wraps: request.wraps,
+        memberships: request.memberships,
+        confirmations: request.confirmations,
+        transition: request.transition,
+      },
+    });
+    const loser = build(0xec);
+    const winner = build(0xed);
+    for (let index = 0; index < 5; index += 1) {
+      await later.rateLimit.enforce(
+        [E2EE_RATE_LIMIT_POLICIES.epochRotationDocument],
+        { account: documentId },
+      );
+    }
+    const racing = createE2eeTransactionRepository(
+      faultyDb({
+        beforeBatch: async () => {
+          await repositoryFor(env.DB, at).revokeDevice(winner);
+        },
+      }),
+      { now: () => at, rateLimit: later.rateLimit.enforce },
+    );
+    const error = await captureError(() => racing.revokeDevice(loser));
+    expect(error).toMatchObject({ code: "roster_mismatch" });
+    expect(error.keyState.active_key_version).toBe(2);
+    expect((await deviceBy(deviceB.device_id)).state).toBe("revoked");
+  });
+
   it("preserves the cutover limit when nothing committed or moved", async () => {
     await seedEpochOne();
     const { repository } = await context();
