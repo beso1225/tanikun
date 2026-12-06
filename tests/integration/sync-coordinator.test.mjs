@@ -1713,6 +1713,23 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
     storedEnvelope(change, index + 1),
   );
   await context.storage.discard();
+  const database = await openPlannerDatabase(context.factory);
+  await new Promise((done, fail) => {
+    const tx = database.transaction("documents", "readwrite");
+    tx.objectStore("documents").put(
+      {
+        syncVersion: 1,
+        mergedCursor: remotes.length,
+        observedHighWater: remotes.length,
+      },
+      metadataKey(),
+    );
+    tx.oncomplete = () => {
+      database.close();
+      done();
+    };
+    tx.onerror = () => fail(tx.error);
+  });
   await context.syncStore.enqueue(syncScope, [
     {
       change_id: remotes[0].change_id,
@@ -1764,7 +1781,7 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
   assert.ok((await context.syncStore.listOutbox(syncScope)).length > 0);
   assert.equal(
     (await context.metadataStore.read(metadataKey())).mergedCursor,
-    0,
+    remotes.length,
   );
   context.storage.validateText = validSource;
   assert.equal(context.storage.validateText(JSON.stringify(source)), true);
@@ -1848,5 +1865,72 @@ test("persists the pulled cursor before a post-response session failure", async 
   assert.equal(
     (await context.metadataStore.read(metadataKey())).mergedCursor,
     0,
+  );
+});
+
+test("a regressed append cursor cannot acknowledge the queued ciphertext", async () => {
+  const context = await setup();
+  const database = await openPlannerDatabase(context.factory);
+  await new Promise((done, fail) => {
+    const tx = database.transaction("documents", "readwrite");
+    tx.objectStore("documents").put(
+      { syncVersion: 1, mergedCursor: 5, observedHighWater: 5 },
+      metadataKey(),
+    );
+    tx.oncomplete = () => {
+      database.close();
+      done();
+    };
+    tx.onerror = () => fail(tx.error);
+  });
+  await context.syncStore.markRemote(
+    syncScope,
+    context.baseChanges.map((change) => Automerge.decodeChange(change).hash),
+  );
+  context.transport.setPull(() => ({
+    kind: "pulled",
+    document_id: documentId,
+    changes: [],
+    next_cursor: 5,
+    has_more: false,
+    cursor: 5,
+  }));
+  context.transport.push = async (_document, changes) => ({
+    kind: "pushed",
+    document_id: documentId,
+    cursor: 2,
+    accepted: changes.map((change) => change.change_id),
+  });
+  const coordinator = coordinatorWith(context, fakeE2ee());
+  await context.storage.save(
+    JSON.stringify({ ...source, program_id: "regressed-append" }),
+  );
+  const result = await coordinator.sync();
+  assert.equal(result.kind, "error");
+  assert.equal(result.code, "rollback");
+  const outbox = await context.syncStore.listOutbox(syncScope);
+  assert.ok(outbox.length >= 1);
+});
+
+test("bootstrap rejects a cursor below the planner high-water", async () => {
+  const context = await setup();
+  await context.metadataStore.observe(metadataKey(), 5);
+  const coordinator = createSyncCoordinator({
+    storage: context.storage,
+    transport: context.transport,
+    apiOrigin,
+    syncStore: context.syncStore,
+    metadataStore: context.metadataStore,
+    sleep: async () => {},
+    random: () => 0,
+    locks: null,
+    e2eeFactory: () => fakeE2ee(),
+  });
+  const result = await coordinator.sync();
+  assert.equal(result.kind, "error");
+  assert.equal(result.code, "rollback");
+  assert.equal(
+    (await context.metadataStore.read(metadataKey())).observedHighWater,
+    5,
   );
 });

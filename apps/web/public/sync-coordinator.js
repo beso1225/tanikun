@@ -199,8 +199,12 @@ const retryable = (result) =>
         await checkFence();
         const result = await operation();
         if (!retryable(result) || attempt >= maxRetry) {
-          if (retryable(result))
+          if (retryable(result)) {
+            // An exhausted retryable response is still a network continuation.
+            await verifyBoundSession();
+            await checkFence();
             throw new SyncCoordinatorError(result.code ?? result.kind, result);
+          }
           return result;
         }
         const minimum =
@@ -265,14 +269,24 @@ const retryable = (result) =>
       return chained;
     };
 
-    // Observations are monotonic. A stale bootstrap or a failure response
-    // that repeats an older cursor must not overwrite a higher observed bound.
-    const observeHighWater = async (cursor) => {
-      if (!Number.isSafeInteger(cursor)) {
+    // Trusted local evidence (a durable staging floor or an in-memory E2EE
+    // observation) may raise the stored high-water. Network responses are
+    // compared strictly instead: a response below the floor is a rollback.
+    const importHighWater = async (cursor) => {
+      if (!Number.isSafeInteger(cursor))
         return metadataStore.read(metadataKey());
-      }
       const current = await metadataStore.read(metadataKey());
       if (cursor <= current.observedHighWater) return current;
+      return metadataStore.observe(metadataKey(), cursor, fenceOptions());
+    };
+
+    const recordNetworkHighWater = async (cursor) => {
+      if (!Number.isSafeInteger(cursor))
+        throw new SyncCoordinatorError("inconsistent_cursor");
+      const current = await metadataStore.read(metadataKey());
+      if (cursor < current.observedHighWater)
+        throw new SyncCoordinatorError("rollback");
+      if (cursor === current.observedHighWater) return current;
       return metadataStore.observe(metadataKey(), cursor, fenceOptions());
     };
 
@@ -316,10 +330,10 @@ const retryable = (result) =>
       const durableFloor = Number.isSafeInteger(storedFloor) ? storedFloor : 0;
       if (durableFloor > result.cursor)
         throw new SyncCoordinatorError("rollback");
-      if (durableFloor > 0) await observeHighWater(durableFloor);
-      // A bootstrap response can be stale relative to a concurrent append.
-      // Preserve the higher observed high-water and let the pull catch up.
-      await observeHighWater(result.cursor);
+      if (durableFloor > 0) await importHighWater(durableFloor);
+      // A bootstrap cursor is a network observation: it must not be below any
+      // already-known floor, including the planner high-water.
+      await recordNetworkHighWater(result.cursor);
     };
 
     const enqueueChange = async (change, expectedEpoch = epoch) => {
@@ -433,7 +447,7 @@ const retryable = (result) =>
         await checkFence();
         await e2ee?.noteAppendResult(result);
         if (Number.isSafeInteger(result.cursor))
-          await observeHighWater(result.cursor);
+          await recordNetworkHighWater(result.cursor);
         throw new SyncCoordinatorError(result.code ?? result.kind, result);
       }
       // A switch while the append is in flight must leave the outbox intact.
@@ -441,7 +455,8 @@ const retryable = (result) =>
       // envelopes under the new account scope is not this tab's decision.
       await verifyBoundSession();
       await checkFence();
-      await observeHighWater(result.cursor);
+      // Never acknowledge or delete queued ciphertext from a regressed view.
+      await recordNetworkHighWater(result.cursor);
       await withAuthMutation(() =>
         syncStore.acknowledge(
           syncScope(),
@@ -498,6 +513,100 @@ const retryable = (result) =>
       return outcome;
     };
 
+    const recoverMissingPlanner = async (maxPageSize, initial) => {
+      let cursor = 0;
+      let observed = initial.observedHighWater;
+      const changes = [];
+      const hashes = [];
+      const known = documentId
+        ? new Set(await syncStore.seenHashes(syncScope()))
+        : new Set();
+      for (let pages = 0; pages < 10_000; pages += 1) {
+        await verifyBoundSession();
+        await checkFence();
+        const result = await retry(() =>
+          transport.pull(documentId, {
+            after: cursor,
+            limit: maxPageSize,
+            signal: controller.signal,
+          }),
+        );
+        if (result.kind !== "pulled") {
+          const seenCursor = Number.isSafeInteger(result.observedCursor)
+            ? result.observedCursor
+            : Number.isSafeInteger(result.cursor)
+              ? result.cursor
+              : null;
+          if (seenCursor !== null) await recordNetworkHighWater(seenCursor);
+          await verifyBoundSession();
+          await checkFence();
+          throw new SyncCoordinatorError(result.code ?? result.kind, result);
+        }
+        if (
+          !Number.isSafeInteger(result.cursor) ||
+          !Number.isSafeInteger(result.next_cursor) ||
+          !Array.isArray(result.changes)
+        )
+          throw new SyncCoordinatorError("inconsistent_cursor");
+        if (result.cursor < cursor) throw new SyncCoordinatorError("rollback");
+        if (result.cursor < initial.mergedCursor)
+          throw new SyncCoordinatorError("rollback");
+        if (result.next_cursor > result.cursor)
+          throw new SyncCoordinatorError("inconsistent_cursor");
+        if (result.has_more !== result.next_cursor < result.cursor)
+          throw new SyncCoordinatorError("inconsistent_cursor");
+        observed = Math.max(observed, result.cursor);
+        await checkFence();
+        await recordNetworkHighWater(result.cursor);
+        await verifyBoundSession();
+        await checkFence();
+        if (result.changes.length > 0) {
+          let decoded;
+          try {
+            decoded = await e2ee.decodePage({
+              changes: result.changes,
+              after: cursor,
+              cursor: result.cursor,
+            });
+          } catch (error) {
+            throw new SyncCoordinatorError(
+              error?.code ?? "decrypt_failed",
+              error,
+            );
+          }
+          for (const entry of decoded) {
+            const bytes = entry.bytes;
+            const change = globalThis.Automerge.decodeChange(bytes);
+            if (change.hash !== entry.change_id)
+              throw new SyncCoordinatorError("malformed_response");
+            if (change.deps.some((dependency) => !known.has(dependency)))
+              throw new SyncCoordinatorError("missing_dependency");
+            known.add(change.hash);
+            hashes.push(change.hash);
+            changes.push(bytes);
+          }
+        }
+        cursor = result.next_cursor;
+        if (!result.has_more) break;
+      }
+      if (changes.length === 0)
+        throw new SyncCoordinatorError("inconsistent_cursor");
+      await withAuthMutation(() => syncStore.markRemote(syncScope(), hashes));
+      await checkFence();
+      await metadataStore.applyPage({
+        key: metadataKey(),
+        plannerKey,
+        fence: fenceOptions(),
+        expectedMergedCursor: initial.mergedCursor,
+        expectedPlannerBytes: null,
+        changes,
+        nextMergedCursor: cursor,
+        observedHighWater: Math.max(observed, cursor),
+        validate: (text) => storage.validateText?.(text) === true,
+      });
+      return metadataStore.read(metadataKey());
+    };
+
     const pullPages = async (maxPageSize) => {
       await checkFence();
       await storage.load();
@@ -505,7 +614,6 @@ const retryable = (result) =>
       if (snapshot?.storageVersion === 1)
         throw new SyncCoordinatorError("planner_not_migrated");
       let metadata = await metadataStore.read(metadataKey());
-      let recoveringPlanner = false;
       if (snapshot === null) {
         // A missing planner means any outbox/seen entries belong to a plan
         // that no longer exists. Clear them before a scan can re-upload a
@@ -519,12 +627,12 @@ const retryable = (result) =>
           await withAuthMutation(() => syncStore.clear(syncScope()));
         }
         if (metadata.mergedCursor > 0 && e2ee) {
-          // Rebuild from the start in memory. The durable merged cursor is
-          // reset only after this recovery page has been validated and is
-          // immediately about to commit; the outbox is never cleared.
-          metadata = { ...metadata, mergedCursor: 0 };
-          recoveringPlanner = true;
-        } else if (metadata.mergedCursor > 0) {
+          // Rebuild the whole log and commit the recovered planner and the
+          // new merged cursor in one compare-and-set transaction. A failure
+          // leaves the original merged cursor and outbox untouched.
+          return await recoverMissingPlanner(maxPageSize, metadata);
+        }
+        if (metadata.mergedCursor > 0) {
           metadata = await metadataStore.resetMerged(
             metadataKey(),
             fenceOptions(),
@@ -567,12 +675,7 @@ const retryable = (result) =>
             : Number.isSafeInteger(result.cursor)
               ? result.cursor
               : null;
-          if (observed !== null) {
-            const current = await metadataStore.read(metadataKey());
-            if (observed < current.observedHighWater)
-              throw new SyncCoordinatorError("rollback");
-            await observeHighWater(observed);
-          }
+          if (observed !== null) await recordNetworkHighWater(observed);
           await verifyBoundSession();
           await checkFence();
           throw new SyncCoordinatorError(result.code ?? result.kind, result);
@@ -593,7 +696,7 @@ const retryable = (result) =>
         // Persist the valid observed cursor before the session recheck, so a
         // failed status request cannot discard rollback evidence.
         await checkFence();
-        metadata = await observeHighWater(result.cursor);
+        metadata = await recordNetworkHighWater(result.cursor);
         await verifyBoundSession();
         await checkFence();
         if (result.changes.length === 0) {
@@ -675,13 +778,6 @@ const retryable = (result) =>
 
         await withAuthMutation(() => syncStore.markRemote(syncScope(), hashes));
         await checkFence();
-        if (recoveringPlanner) {
-          metadata = await metadataStore.resetMerged(
-            metadataKey(),
-            fenceOptions(),
-          );
-          recoveringPlanner = false;
-        }
         await metadataStore.applyPage({
           key: metadataKey(),
           plannerKey,
@@ -715,7 +811,7 @@ const retryable = (result) =>
           });
         } catch (error) {
           const observed = e2ee.observedHighWater?.();
-          if (Number.isSafeInteger(observed)) await observeHighWater(observed);
+          if (Number.isSafeInteger(observed)) await importHighWater(observed);
           throw new SyncCoordinatorError(
             error?.code ?? "e2ee_unavailable",
             error,
@@ -724,7 +820,7 @@ const retryable = (result) =>
         await checkFence();
         const e2eeHighWater = e2ee.observedHighWater?.();
         if (Number.isSafeInteger(e2eeHighWater) && e2eeHighWater > 0)
-          await observeHighWater(e2eeHighWater);
+          await importHighWater(e2eeHighWater);
       }
       // Pull first: a fresh client must obtain the server history before it
       // uploads local history. The first page root check rejects independent
