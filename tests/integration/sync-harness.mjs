@@ -1210,6 +1210,8 @@ export class SyncHarness {
           "RP_ID:localhost",
           "--var",
           `AUTH_RATE_LIMIT_KEY:${"A".repeat(43)}`,
+          "--var",
+          "PHASE6_DEVICE_GATE:enabled",
         ]
       : [
           "--var",

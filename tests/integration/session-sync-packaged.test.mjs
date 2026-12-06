@@ -24,6 +24,7 @@ import {
   buildRegistrationResponse,
   createCredential,
 } from "../../apps/api/test/webauthn-ceremony-fixtures.mjs";
+import * as e2ee from "../../packages/sync-contract/e2ee.mjs";
 import { processGroupExists, SYNC_WRANGLER_BIN } from "./sync-harness.mjs";
 
 const repositoryRoot = resolve(import.meta.dirname, "../..");
@@ -147,14 +148,6 @@ async function register(origin, { idFill, displayName }) {
   };
 }
 
-function envelopeFor(documentId, envelope) {
-  return {
-    ...envelope,
-    document_id: documentId,
-    aad: { ...envelope.aad, document_id: documentId },
-  };
-}
-
 async function bootstrap(origin, account) {
   const response = await jsonRequest(origin, "/api/v1/sync/document", {
     method: "POST",
@@ -185,6 +178,352 @@ async function pull(origin, account, documentId) {
     `/api/v1/sync/documents/${documentId}/changes?after=0&limit=100`,
     { headers: { Cookie: `${SESSION}=${account.session}` } },
   );
+}
+
+const textEncoder = new TextEncoder();
+
+function b64url(bytes) {
+  return e2ee.encodeBase64Url(
+    bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
+  );
+}
+
+function standardBase64(bytes) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+async function sha256(value) {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", value));
+}
+
+async function importAes(raw, usages, extractable = false) {
+  return crypto.subtle.importKey(
+    "raw",
+    raw,
+    { name: "AES-GCM", length: 256 },
+    extractable,
+    usages,
+  );
+}
+
+async function deriveHmac(ikm, info) {
+  const hkdf = await crypto.subtle.importKey("raw", ikm, "HKDF", false, [
+    "deriveKey",
+  ]);
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: new Uint8Array(32),
+      info,
+    },
+    hkdf,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
+    false,
+    ["sign", "verify"],
+  );
+}
+
+async function hmac(key, bytes) {
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, bytes));
+}
+
+async function createDeviceMaterial() {
+  const devicePair = await crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    ["deriveBits"],
+  );
+  const jwk = await crypto.subtle.exportKey("jwk", devicePair.publicKey);
+  const publicKey = { crv: "P-256", x: jwk.x, y: jwk.y };
+  const deviceId = b64url(
+    await sha256(e2ee.encodeDeviceIdPreimage({ public_key: publicKey })),
+  );
+  const recoveryPair = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const recoveryJwk = await crypto.subtle.exportKey(
+    "jwk",
+    recoveryPair.publicKey,
+  );
+  return {
+    privateKey: devicePair.privateKey,
+    publicKey,
+    deviceId,
+    recoveryPublicKey: {
+      crv: "P-256",
+      x: recoveryJwk.x,
+      y: recoveryJwk.y,
+    },
+  };
+}
+
+async function initializeSessionE2ee(origin, account, documentId) {
+  const material = await createDeviceMaterial();
+  const registration = await jsonRequest(
+    origin,
+    `/api/v1/sync/documents/${documentId}/devices`,
+    {
+      method: "POST",
+      headers: {
+        Cookie: `${SESSION}=${account.session}`,
+        "X-CSRF-Token": account.csrf,
+      },
+      body: {
+        device_id: material.deviceId,
+        public_key: material.publicKey,
+        recovery_public_key: material.recoveryPublicKey,
+        registration_recovery: b64url(
+          crypto.getRandomValues(new Uint8Array(32)),
+        ),
+      },
+    },
+  );
+  const registrationText = await registration.text();
+  assert.equal(registration.status, 200, registrationText);
+  const credential = JSON.parse(registrationText).credential;
+  assert.match(credential, /^[A-Za-z0-9_-]{43}$/u);
+  const deviceHeader = { "X-Tanikun-Device": credential };
+
+  const prefixResponse = await jsonRequest(
+    origin,
+    `/api/v1/sync/documents/${documentId}/changes?after=0&limit=100`,
+    { headers: { Cookie: `${SESSION}=${account.session}` } },
+  );
+  const prefixText = await prefixResponse.text();
+  assert.equal(prefixResponse.status, 200, prefixText);
+  const prefix = JSON.parse(prefixText);
+  const cutoff = prefix.cursor;
+  assert.equal(prefix.changes.length, cutoff);
+  const changeIds = prefix.changes.map((row) => row.change_id);
+  const prefixDigest = b64url(
+    await sha256(
+      e2ee.encodePlaintextPrefix({
+        document_id: documentId,
+        plaintext_cutoff_seq: cutoff,
+        change_ids: changeIds,
+      }),
+    ),
+  );
+
+  const dekBytes = crypto.getRandomValues(new Uint8Array(32));
+  const dek = await importAes(dekBytes, ["encrypt", "decrypt"]);
+  const membershipKey = await deriveHmac(
+    dekBytes,
+    e2ee.membershipHkdfInfo({ document_id: documentId, key_version: 1 }),
+  );
+  const confirmationKey = await deriveHmac(
+    dekBytes,
+    e2ee.confirmationHkdfInfo({ document_id: documentId, key_version: 1 }),
+  );
+  const membershipPreimage = {
+    document_id: documentId,
+    key_version: 1,
+    device_id: material.deviceId,
+    public_key: material.publicKey,
+    role: "self",
+    approver_device_id: "",
+    pairing_id: "",
+  };
+  const membership = {
+    ...membershipPreimage,
+    mac: b64url(
+      await hmac(
+        membershipKey,
+        e2ee.encodeMembershipRecord(membershipPreimage),
+      ),
+    ),
+  };
+  const rosterHash = b64url(
+    await sha256(
+      e2ee.encodeRoster({
+        document_id: documentId,
+        key_version: 1,
+        members: [
+          {
+            device_id: material.deviceId,
+            public_key: material.publicKey,
+            mac: membership.mac,
+          },
+        ],
+      }),
+    ),
+  );
+  const confirmationPreimage = {
+    document_id: documentId,
+    key_version: 1,
+    device_id: material.deviceId,
+    public_key: material.publicKey,
+    context: "self",
+    roster_hash: rosterHash,
+    plaintext_cutoff_seq: cutoff,
+    plaintext_prefix_digest: prefixDigest,
+  };
+  const confirmation = {
+    ...confirmationPreimage,
+    mac: b64url(
+      await hmac(
+        confirmationKey,
+        e2ee.encodeEpochConfirmation(confirmationPreimage),
+      ),
+    ),
+  };
+
+  const ephemeral = await crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    ["deriveBits"],
+  );
+  const ephemeralJwk = await crypto.subtle.exportKey(
+    "jwk",
+    ephemeral.publicKey,
+  );
+  const ephemeralPublicKey = {
+    crv: "P-256",
+    x: ephemeralJwk.x,
+    y: ephemeralJwk.y,
+  };
+  const recipient = await crypto.subtle.importKey(
+    "jwk",
+    {
+      kty: "EC",
+      crv: "P-256",
+      x: material.publicKey.x,
+      y: material.publicKey.y,
+    },
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    [],
+  );
+  const shared = await crypto.subtle.deriveBits(
+    { name: "ECDH", public: recipient },
+    ephemeral.privateKey,
+    256,
+  );
+  const salt = crypto.getRandomValues(new Uint8Array(32));
+  const wrapNonce = crypto.getRandomValues(new Uint8Array(12));
+  const wrapHkdf = await crypto.subtle.importKey("raw", shared, "HKDF", false, [
+    "deriveKey",
+  ]);
+  const wrapKey = await crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt,
+      info: e2ee.wrapHkdfInfo({ document_id: documentId, key_version: 1 }),
+    },
+    wrapHkdf,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["wrapKey", "unwrapKey"],
+  );
+  const wrapAad = e2ee.encodeWrapAad({
+    document_id: documentId,
+    key_version: 1,
+    context: "self",
+    sender_device_id: material.deviceId,
+    sender_public_key: material.publicKey,
+    recipient_device_id: material.deviceId,
+    recipient_public_key: material.publicKey,
+    ephemeral_public_key: ephemeralPublicKey,
+    pairing_id: "",
+    sas_transcript_binding: "",
+  });
+  const temporary = await importAes(dekBytes, ["encrypt"], true);
+  const wrapped = new Uint8Array(
+    await crypto.subtle.wrapKey("raw", temporary, wrapKey, {
+      name: "AES-GCM",
+      iv: wrapNonce,
+      additionalData: wrapAad,
+      tagLength: 128,
+    }),
+  );
+  const wrap = {
+    document_id: documentId,
+    key_version: 1,
+    device_id: material.deviceId,
+    wrap_algorithm: "AES-256-GCM",
+    suite: "P-256/HKDF-SHA-256/AES-256-GCM",
+    context: "self",
+    sender_device_id: material.deviceId,
+    sender_public_key: material.publicKey,
+    recipient_device_id: material.deviceId,
+    recipient_public_key: material.publicKey,
+    ephemeral_public_key: ephemeralPublicKey,
+    hkdf_salt: b64url(salt),
+    nonce: b64url(wrapNonce),
+    wrapped_key: b64url(wrapped),
+    pairing_id: "",
+    sas_transcript_binding: "",
+  };
+  const keyStateResponse = await jsonRequest(
+    origin,
+    `/api/v1/sync/documents/${documentId}/key-state`,
+    {
+      method: "POST",
+      headers: {
+        Cookie: `${SESSION}=${account.session}`,
+        "X-CSRF-Token": account.csrf,
+        ...deviceHeader,
+      },
+      body: {
+        expected_cutoff: cutoff,
+        roster_hash: rosterHash,
+        plaintext_prefix_digest: prefixDigest,
+        wrap,
+        membership,
+        confirmation,
+      },
+    },
+  );
+  const keyStateText = await keyStateResponse.text();
+  assert.equal(keyStateResponse.status, 200, keyStateText);
+  assert.equal(JSON.parse(keyStateText).key_state.active_key_version, 1);
+
+  return {
+    deviceHeader,
+    credential,
+    encrypt(plaintext, changeId) {
+      return (async () => {
+        const nonce = crypto.getRandomValues(new Uint8Array(12));
+        const ciphertext = new Uint8Array(
+          await crypto.subtle.encrypt(
+            {
+              name: "AES-GCM",
+              iv: nonce,
+              additionalData: textEncoder.encode(
+                JSON.stringify([1, documentId, changeId, 1, 1]),
+              ),
+              tagLength: 128,
+            },
+            dek,
+            plaintext,
+          ),
+        );
+        return {
+          document_id: documentId,
+          change_id: changeId,
+          envelope_version: 1,
+          payload_encoding: "base64",
+          crypto_algorithm: "AES-256-GCM",
+          key_version: 1,
+          nonce: standardBase64(nonce),
+          aad: {
+            api_version: 1,
+            document_id: documentId,
+            change_id: changeId,
+            envelope_version: 1,
+            key_version: 1,
+          },
+          payload: standardBase64(ciphertext),
+        };
+      })();
+    },
+  };
 }
 
 test(
@@ -279,6 +618,8 @@ test(
         "RP_ID:localhost",
         "--var",
         `AUTH_RATE_LIMIT_KEY:${RATE_KEY}`,
+        "--var",
+        "PHASE6_DEVICE_GATE:enabled",
       ],
       {
         cwd: artifact,
@@ -331,13 +672,15 @@ test(
     const bobDocument = await bootstrap(origin, bob);
     assert.notEqual(aliceDocument.document_id, bobDocument.document_id);
 
-    const fixture = JSON.parse(
-      await readFile(
-        join(repositoryRoot, "docs/contracts/sync-v1.json"),
-        "utf8",
-      ),
+    const e2eeSession = await initializeSessionE2ee(
+      origin,
+      alice,
+      aliceDocument.document_id,
     );
-    const first = envelopeFor(aliceDocument.document_id, fixture.envelope);
+    const first = await e2eeSession.encrypt(
+      textEncoder.encode("packaged encrypted change"),
+      "a".repeat(64),
+    );
     const appended = await append(origin, alice, aliceDocument.document_id, [
       first,
     ]);
@@ -365,8 +708,16 @@ test(
     assert.equal(pulledBody.cursor, 1);
 
     const foreignRead = await pull(origin, bob, aliceDocument.document_id);
+    const bobE2ee = await initializeSessionE2ee(
+      origin,
+      bob,
+      bobDocument.document_id,
+    );
     const foreignWrite = await append(origin, bob, aliceDocument.document_id, [
-      envelopeFor(aliceDocument.document_id, fixture.envelope),
+      await bobE2ee.encrypt(
+        textEncoder.encode("foreign packaged change"),
+        "b".repeat(64),
+      ),
     ]);
     for (const response of [foreignRead, foreignWrite]) {
       assert.equal(response.status, 404);
