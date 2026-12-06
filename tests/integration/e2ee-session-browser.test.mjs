@@ -3554,8 +3554,7 @@ test("real coordinator and prepare retain a real AES backlog on counter rollback
         code: outcome.code,
         kind: outcome.kind,
         pushes,
-        same:
-          JSON.stringify(beforeEnvelope) === JSON.stringify(afterEnvelope),
+        same: JSON.stringify(beforeEnvelope) === JSON.stringify(afterEnvelope),
         ciphertext: beforeEnvelope[0].envelope.crypto_algorithm,
       };
     });

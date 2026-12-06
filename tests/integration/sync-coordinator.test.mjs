@@ -1744,7 +1744,7 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
     },
   ]);
   let reconciliation = null;
-  context.transport.setPull((_document, { after: cursorAfter = 0 } = {}) => ({
+  context.transport.setPull(({ after: cursorAfter = 0 } = {}) => ({
     kind: "pulled",
     document_id: documentId,
     changes: cursorAfter >= remotes.length ? [] : remotes,
@@ -1782,6 +1782,17 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
         localChanges: localChanges.length,
         mergedCursor,
       };
+      for (const entry of entries) {
+        if (entry.change_id !== eligibleId) continue;
+        await entry.replace({
+          change_id: eligibleId,
+          document_id: documentId,
+          key_version: 1,
+          crypto_algorithm: "AES-256-GCM",
+          nonce: "bm9uY2U",
+          payload: "cGF5bG9hZA",
+        });
+      }
       return {
         dropped: [],
         reencoded: entries.length,
@@ -1791,8 +1802,20 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
       };
     },
   });
-  context.storage.validateText = () => false;
-  const coordinator = coordinatorWith(context, e2ee);
+  let failAck = true;
+  const flakyStore = {
+    ...context.syncStore,
+    async acknowledge(scope, ids) {
+      if (failAck && ids.includes(remotes[0].change_id)) {
+        failAck = false;
+        throw new Error("acknowledgement failed");
+      }
+      return context.syncStore.acknowledge(scope, ids);
+    },
+  };
+  const coordinator = coordinatorWith(context, e2ee, {
+    syncStore: flakyStore,
+  });
   const failed = await coordinator.sync();
   assert.equal(failed.kind, "error");
   assert.ok((await context.syncStore.listOutbox(syncScope)).length > 0);
@@ -1800,15 +1823,18 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
     (await context.metadataStore.read(metadataKey())).mergedCursor,
     remotes.length,
   );
-  context.storage.validateText = validSource;
-  assert.equal(context.storage.validateText(JSON.stringify(source)), true);
-  const retried = await coordinator.sync();
+  // Restart with a fresh coordinator. Durable seen evidence plus the committed
+  // planner finish the cleanup; the eligible legacy row is re-encoded to AES
+  // and uploaded.
+  const restarted = coordinatorWith(context, e2ee);
+  const retried = await restarted.sync();
   assert.equal(retried.kind, "synced", JSON.stringify(retried));
   assert.deepEqual(await context.syncStore.listOutbox(syncScope), []);
   // The recovered AES ID was acknowledged before reconciliation; the separate
   // eligible legacy row was re-encoded and uploaded in the same run.
   assert.equal(reconciliation.localChanges, remotes.length);
   assert.deepEqual(reconciliation.ids, [eligibleId]);
+  assert.deepEqual(pushedIds, [eligibleId]);
   assert.equal(
     (await context.metadataStore.read(metadataKey())).mergedCursor,
     remotes.length,
@@ -2097,4 +2123,38 @@ test("durable seen hashes finish legacy cleanup after a restart", async () => {
   assert.deepEqual(await context.syncStore.listOutbox(syncScope), []);
 });
 
-
+test("a stale seen marker without local bytes goes through reconciliation", async () => {
+  const context = await setup();
+  const marker = "f".repeat(64);
+  await context.syncStore.enqueue(syncScope, [
+    {
+      change_id: marker,
+      envelope: { crypto_algorithm: "none" },
+      order: 0,
+    },
+  ]);
+  await context.syncStore.markRemote(syncScope, [marker]);
+  context.transport.setPull(() => ({
+    kind: "pulled",
+    document_id: documentId,
+    changes: [],
+    next_cursor: 0,
+    has_more: false,
+    cursor: 0,
+  }));
+  let reconciled = null;
+  const e2ee = fakeE2ee({
+    async reconcileOutbox({ entries }) {
+      reconciled = entries.map((entry) => entry.change_id);
+      return {
+        dropped: [],
+        reencoded: 0,
+        missing: 1,
+        retained: 0,
+        oversized: [],
+      };
+    },
+  });
+  await coordinatorWith(context, e2ee).sync();
+  assert.ok(reconciled.includes(marker));
+});
