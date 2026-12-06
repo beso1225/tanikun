@@ -1,5 +1,6 @@
-// Canonical Phase 5 abuse-limit policy. docs/PHASE_5.md owns the accepted
-// table; this module is the only production owner of its numeric values.
+// Canonical Phase 5 and Phase 6 abuse-limit policy. docs/PHASE_5.md and
+// docs/PHASE_6.md own the accepted tables; this module is the only production
+// owner of their numeric values.
 //
 // Scopes are server-owned values:
 // - address: the Cloudflare-supplied client address, or the shared unknown
@@ -159,6 +160,44 @@ export const AUTH_ROUTE_RATE_LIMIT_POLICIES = Object.freeze({
   ]),
   sync_request: Object.freeze([AUTH_RATE_LIMIT_POLICIES.syncSession]),
 });
+
+// Phase 6 enrollment, approval, and rotation windows. The limiter scope only
+// selects the subject field, so a device- or document-scoped Phase 6 window
+// uses the `account` scope with a composite subject: the account id, the
+// `account\0device` pair, or the document id. The policy id keeps every keyed
+// domain separate. The three-human-attempt bound is a state-machine cap, not a
+// fixed window, so it is not listed here.
+export const E2EE_RATE_LIMIT_POLICIES = Object.freeze({
+  pairingCreationDevice: policy(
+    "e2ee_pairing_creation_device",
+    "account",
+    5,
+    600_000,
+  ),
+  pairingCreationAccount: policy(
+    "e2ee_pairing_creation_account",
+    "account",
+    20,
+    3_600_000,
+  ),
+  pairingApprovalAccount: policy(
+    "e2ee_pairing_approval_account",
+    "account",
+    10,
+    3_600_000,
+  ),
+  epochRotationDocument: policy(
+    "e2ee_epoch_rotation_document",
+    "account",
+    5,
+    3_600_000,
+  ),
+});
+
+// Committed rotations must be at least this far apart. It is a durability and
+// replay bound rather than a request window, so it lives beside the Phase 6
+// policies instead of inside the fixed-window limiter.
+export const E2EE_ROTATION_SPACING_MS = 60_000;
 
 // Enforcement rows live for one fixed window plus one hour. Cleanup is bounded
 // and opportunistic; it is not part of the admission decision.

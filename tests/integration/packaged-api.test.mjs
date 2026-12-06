@@ -57,6 +57,7 @@ test(
       "0002_auth_storage.sql",
       "0003_auth_rate_limits.sql",
       "0004_e2ee_storage.sql",
+      "0005_e2ee_transaction_ledgers.sql",
     ]);
     for (const modulePath of [
       "apps/api/http/api.mjs",
@@ -70,6 +71,7 @@ test(
       "apps/api/repositories/changes.mjs",
       "apps/api/repositories/devices.mjs",
       "apps/api/repositories/e2ee-data.mjs",
+      "apps/api/repositories/e2ee-transactions.mjs",
       "apps/api/repositories/key-envelopes.mjs",
       "apps/api/repositories/key-state.mjs",
       "apps/api/repositories/side-records.mjs",
@@ -94,6 +96,7 @@ test(
       "apps/api/repositories/changes.mjs",
       "apps/api/repositories/devices.mjs",
       "apps/api/repositories/e2ee-data.mjs",
+      "apps/api/repositories/e2ee-transactions.mjs",
       "apps/api/repositories/key-envelopes.mjs",
       "apps/api/repositories/key-state.mjs",
       "apps/api/repositories/side-records.mjs",

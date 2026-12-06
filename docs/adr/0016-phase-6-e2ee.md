@@ -392,6 +392,61 @@ protocol code lands.
 - A new `/api/v2`: no wire type changes, so it would add deployment cost without
   adding a compatibility boundary.
 
+## Amendment 2026-12-06 (#206): durable operation identity and write-boundary time
+
+The transaction layer added three server-side decisions that this record now
+owns.
+
+- **Operation ledger.** `0005_e2ee_transaction_ledgers.sql` adds
+  `e2ee_operation_ledger`, one immutable row per committed rotation or
+  revocation keyed by `(document_id, operation_kind, operation_id)`. It stores a
+  SHA-256 fingerprint of the canonical request and the exact committed result.
+  The rows a rotation writes are not a durable identity because a later
+  enrollment reissues memberships, confirmations, and wraps and a later rotation
+  closes the epoch. A retry reads back only through its exact row; the same
+  identifier with a different body is `rotation_conflict`; a different
+  revocation identifier on an already revoked target is `roster_mismatch`. A
+  revocation cutover claims the document-scoped rotation identifier in addition
+  to its own revocation identifier, so one rotation identifier can never name
+  two transitions. Rows are written in the same batch as the state change, are
+  update- and delete-fenced, and are never deleted in Phase 6.
+- **Public roster digest.** Approval, activation, and rotation recompute the
+  canonical SHA-256 roster digest from the submitted membership set with
+  `encodeRoster` and compare it with the authenticated roster hash before any
+  write. This hashes only public membership fields; it derives no key and
+  verifies no MAC.
+- **Transaction-time deadlines.** Deadline predicates compare against SQLite's
+  execution clock inside the batch rather than a host timestamp, so a pairing,
+  session, snapshot, or device credential that expires between the preflight and
+  the write, or after host-side statement assembly, fails the batch closed. The
+  clock is the exact epoch millisecond, built from integral seconds plus the
+  three-digit fractional component, so a deadline at the exact millisecond
+  compares as expired rather than being admitted by a truncating float cast. An
+  injected test clock is applied as one constant offset to that database clock,
+  which keeps the test seam deterministic while still evaluating the predicate
+  in the database. Activation also checks an unexpired, unrevoked owner session
+  in the same batch, which is the session or step-up predicate the Phase 6
+  contract requires at activation.
+- **Race-safe read-back.** An already-approved grant retry is answered from the
+  immutable snapshot before any live base check. Rotation and cutover apply the
+  caller-authority gate on both the normal and the lost-batch ledger read-back
+  path, and a cutover re-resolves its exact revocation identity, or the
+  target's revoked state for a different identifier, before every
+  state-dependent preflight failure, including the last-device count and the
+  paused check. A rejected rotation admission or spacing limit re-resolves the
+  exact ledger row, the cutover target's device row, and the current key state
+  in one database snapshot, then reports the committed result, the target's
+  revoked state, or the moved key-state tuple, and preserves the original limit
+  with its retry delay only when none of those moved, so a request that lost a race by
+  winning elsewhere reads back and a different identifier sees its roster or
+  key-state conflict instead of a limit. Reject retries read the exact
+  `(pairing_id, from_round, reject_id)` reset in one snapshot with the pairing
+  row, so every earlier round stays readable.
+
+Consequences: the transaction layer imports one additional durable table; #209
+and #210 pass the server-resolved session digest to activation; and every route
+maps the ledger conflict codes through the existing Phase 6 error table.
+
 ## References
 
 - [Phase 6 contract](../PHASE_6.md), including the approved threat-model outline
