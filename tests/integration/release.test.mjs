@@ -16,7 +16,13 @@ test("release contains linked HTML, JavaScript, and MoonBit-derived CSS", async 
   const css = await readFile(join(release, "web/styles.css"), "utf8");
   assert.match(css, /\.gap-2\{/);
   assert.match(css, /\.bg-primary\{/);
-  for (const asset of ["sync-session.js", "sync-transport.js", "sync-shell.js"])
+  for (const asset of [
+    "sync-session.js",
+    "sync-transport.js",
+    "sync-shell.js",
+    "device-keys.js",
+    "sync-contract-e2ee.mjs",
+  ])
     await access(join(release, "web", asset));
 });
 
@@ -122,6 +128,7 @@ test("packaged API includes every Worker module, migration, and runtime config",
     "apps/api/http/auth.mjs",
     "apps/api/http/webauthn.mjs",
     "apps/api/http/session-auth.mjs",
+    "apps/api/http/devices.mjs",
     "apps/api/http/errors.mjs",
     "apps/api/http/json.mjs",
     "apps/api/http/respond.mjs",
