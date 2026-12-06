@@ -402,8 +402,26 @@ test(
       });
       globalThis.fetch = async (...args) => {
         const response = await originalFetch(...args);
-        if (String(args[0]).includes("/api/v1/auth/step-up/verify"))
-          stepUpVerified = true;
+        if (String(args[0]).includes("/api/v1/auth/step-up/verify")) {
+          const bodyText = await response.text();
+          const wrapped = new Response(bodyText, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: response.headers,
+          });
+          const originalGetReader = wrapped.body.getReader.bind(wrapped.body);
+          wrapped.body.getReader = () => {
+            const reader = originalGetReader();
+            const originalRead = reader.read.bind(reader);
+            reader.read = async () => {
+              const chunk = await originalRead();
+              if (chunk.done) stepUpVerified = true;
+              return chunk;
+            };
+            return reader;
+          };
+          return wrapped;
+        }
         return response;
       };
       IDBObjectStore.prototype.get = function (...args) {

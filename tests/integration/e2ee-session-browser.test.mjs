@@ -9,13 +9,12 @@
  * distinct failure states without a Worker, D1, or network.
  */
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { pathToFileURL } from "node:url";
-
-import * as Automerge from "@automerge/automerge";
 
 const playwrightCore = process.env.PLAYWRIGHT_CORE;
 assert.ok(
@@ -44,11 +43,19 @@ const SYNC_COORDINATOR = resolve(
   repositoryRoot,
   "apps/web/public/sync-coordinator.js",
 );
+const AUTOMERGE_DIST = resolve(
+  process.env.TANIKUN_WEB_DIST ?? resolve(repositoryRoot, "apps/web/dist"),
+  "automerge.js",
+);
+const AUTOMERGE = existsSync(AUTOMERGE_DIST)
+  ? AUTOMERGE_DIST
+  : resolve(repositoryRoot, "apps/web/public/automerge.js");
 
 const PAGE = `<!doctype html>
 <html lang="en">
   <head><meta charset="utf-8" /><title>e2ee session</title></head>
   <body>
+    <script src="/automerge.js"></script>
     <script src="/sync-store.js"></script>
     <script src="/sync-coordinator.js"></script>
     <script type="module">
@@ -314,6 +321,7 @@ function startServer() {
       ["/sync-transport.js", { file: SYNC_TRANSPORT }],
       ["/sync-store.js", { file: SYNC_STORE }],
       ["/sync-coordinator.js", { file: SYNC_COORDINATOR }],
+      ["/automerge.js", { file: AUTOMERGE }],
     ]);
     const entry = files.get(pathname);
     if (!entry) {
@@ -3454,129 +3462,124 @@ test("a stale pending cutoff is cleared and replaced by a fresh prefix", async (
 });
 
 test("real coordinator and prepare retain a real AES backlog on counter rollback", async () => {
-  const doc = Automerge.from({
-    text: JSON.stringify({
-      version: 1,
-      catalogue: [],
-      offerings: [],
-      enrollments: [],
-      overrides: [],
-      custom_course_ids: [],
-      custom_categories: [],
-      program_id: "fictional",
-      next_custom_course_number: 1,
-    }),
-  });
-  const realChange = Automerge.getAllChanges(doc)[0];
-  const realChangeId = Automerge.decodeChange(realChange).hash;
   await withPage(async (page) => {
-    const result = await page.evaluate(
-      async ({ bytes, changeId }) => {
-        const changeBytes = new Uint8Array(bytes);
-        const { deviceStore, scope } = await harness.prepareDevice();
-        const worker = harness.createFakeWorker({ prefix: 0 });
-        const session = harness.createE2eeSession({
-          scope,
-          deviceStore,
-          keyState: worker.keyState,
-          transport: worker.transport,
-        });
-        await session.prepare({ syncTransport: worker.transport });
-        const envelope = await session.envelopeFor(changeBytes, { changeId });
-        const syncScope = `${scope.accountHandle}|${scope.apiOrigin}|${scope.documentId}`;
-        const syncStore = globalThis.tanikunSyncStore.createSyncStore({
-          indexedDB,
-        });
-        await syncStore.enqueue(syncScope, [
-          { change_id: changeId, envelope, order: 0 },
-        ]);
-        const beforeEnvelope = await syncStore.listOutbox(syncScope);
-        await new Promise((done, fail) => {
-          const request = indexedDB.open("tanikun-e2ee", 1);
-          request.onsuccess = () => {
-            const database = request.result;
-            const tx = database.transaction("counters", "readwrite");
-            const store = tx.objectStore("counters");
-            const all = store.getAll();
-            const keys = store.getAllKeys();
-            let ready = 0;
-            const apply = () => {
-              ready += 1;
-              if (ready !== 2) return;
-              store.put(
-                { ...all.result[0], counter: 0, highWater: 1 },
-                keys.result[0],
-              );
-            };
-            all.onsuccess = apply;
-            keys.onsuccess = apply;
-            tx.oncomplete = () => {
-              database.close();
-              done();
-            };
-            tx.onerror = () => fail(tx.error);
+    const result = await page.evaluate(async () => {
+      const doc = globalThis.Automerge.from({
+        text: JSON.stringify({
+          version: 1,
+          catalogue: [],
+          offerings: [],
+          enrollments: [],
+          overrides: [],
+          custom_course_ids: [],
+          custom_categories: [],
+          program_id: "fictional",
+          next_custom_course_number: 1,
+        }),
+      });
+      const changeBytes = globalThis.Automerge.getAllChanges(doc)[0];
+      const changeId = globalThis.Automerge.decodeChange(changeBytes).hash;
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker({ prefix: 0 });
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+      });
+      await session.prepare({ syncTransport: worker.transport });
+      const envelope = await session.envelopeFor(changeBytes, { changeId });
+      const syncScope = `${scope.accountHandle}|${scope.apiOrigin}|${scope.documentId}`;
+      const syncStore = globalThis.tanikunSyncStore.createSyncStore({
+        indexedDB,
+      });
+      await syncStore.enqueue(syncScope, [
+        { change_id: changeId, envelope, order: 0 },
+      ]);
+      const beforeEnvelope = await syncStore.listOutbox(syncScope);
+      await new Promise((done, fail) => {
+        const request = indexedDB.open("tanikun-e2ee", 1);
+        request.onsuccess = () => {
+          const database = request.result;
+          const tx = database.transaction("counters", "readwrite");
+          const store = tx.objectStore("counters");
+          const all = store.getAll();
+          const keys = store.getAllKeys();
+          let ready = 0;
+          const apply = () => {
+            ready += 1;
+            if (ready !== 2) return;
+            store.put(
+              { ...all.result[0], counter: 0, highWater: 1 },
+              keys.result[0],
+            );
           };
-          request.onerror = () => fail(request.error);
-        });
-        const retried = harness.createE2eeSession({
-          scope,
-          deviceStore,
-          keyState: worker.keyState,
-          transport: worker.transport,
-        });
-        let pushes = 0;
-        const transport = {
-          ...worker.transport,
-          async push() {
-            pushes += 1;
-            return {
-              kind: "pushed",
-              document_id: scope.documentId,
-              cursor: 1,
-              accepted: [],
-            };
+          all.onsuccess = apply;
+          keys.onsuccess = apply;
+          tx.oncomplete = () => {
+            database.close();
+            done();
+          };
+          tx.onerror = () => fail(tx.error);
+        };
+        request.onerror = () => fail(request.error);
+      });
+      const retried = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+      });
+      let pushes = 0;
+      const transport = {
+        ...worker.transport,
+        async push() {
+          pushes += 1;
+          return {
+            kind: "pushed",
+            document_id: scope.documentId,
+            cursor: 1,
+            accepted: [],
+          };
+        },
+      };
+      const coordinator =
+        globalThis.tanikunSyncCoordinator.createSyncCoordinator({
+          storage: {
+            async load() {},
+            snapshot: () => null,
+            changes: () => [changeBytes],
+            validateText: () => true,
           },
-        };
-        const coordinator =
-          globalThis.tanikunSyncCoordinator.createSyncCoordinator({
-            storage: {
-              async load() {},
-              snapshot: () => null,
-              changes: () => [changeBytes],
-              validateText: () => true,
+          transport,
+          documentId: scope.documentId,
+          apiOrigin: scope.apiOrigin,
+          accountHandle: scope.accountHandle,
+          syncStore,
+          metadataStore: {
+            async read() {
+              return {
+                syncVersion: 1,
+                mergedCursor: 0,
+                observedHighWater: 0,
+              };
             },
-            transport,
-            documentId: scope.documentId,
-            apiOrigin: scope.apiOrigin,
-            accountHandle: scope.accountHandle,
-            syncStore,
-            metadataStore: {
-              async read() {
-                return {
-                  syncVersion: 1,
-                  mergedCursor: 0,
-                  observedHighWater: 0,
-                };
-              },
-            },
-            locks: null,
-            sleep: async () => {},
-            random: () => 0,
-            e2eeFactory: () => retried,
-          });
-        const outcome = await coordinator.sync();
-        const afterEnvelope = await syncStore.listOutbox(syncScope);
-        return {
-          code: outcome.code,
-          kind: outcome.kind,
-          pushes,
-          same:
-            JSON.stringify(beforeEnvelope) === JSON.stringify(afterEnvelope),
-          ciphertext: beforeEnvelope[0].envelope.crypto_algorithm,
-        };
-      },
-      { bytes: [...realChange], changeId: realChangeId },
-    );
+          },
+          locks: null,
+          sleep: async () => {},
+          random: () => 0,
+          e2eeFactory: () => retried,
+        });
+      const outcome = await coordinator.sync();
+      const afterEnvelope = await syncStore.listOutbox(syncScope);
+      return {
+        code: outcome.code,
+        kind: outcome.kind,
+        pushes,
+        same: JSON.stringify(beforeEnvelope) === JSON.stringify(afterEnvelope),
+        ciphertext: beforeEnvelope[0].envelope.crypto_algorithm,
+      };
+    });
     assert.equal(result.kind, "error");
     assert.equal(result.code, "nonce_counter_lost");
     assert.equal(result.pushes, 0);
