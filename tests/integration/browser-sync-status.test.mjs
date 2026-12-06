@@ -1682,3 +1682,48 @@ test(
     assert.equal(api.pushCalls, before);
   },
 );
+
+test(
+  "a delayed step-up rejection does not touch the newly bound account",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    await page.evaluate(() => {
+      globalThis.stepUp = {};
+      globalThis.tanikunAuthController.ensureRecentAuth = () =>
+        new Promise((_resolve, reject) => {
+          globalThis.stepUp.reject = reject;
+        });
+    });
+    api.pushError = { status: 403, code: "recent_auth_required" };
+    await addOffering(page);
+    await waitForSync(page, "再認証が必要です");
+    const before = await page.evaluate(async () => {
+      const expected = await globalThis.tanikunAuthState.currentScope();
+      await globalThis.tanikunAuthState.write({
+        accountHandle: "D".repeat(43),
+        sessionState: "active",
+        expected,
+      });
+      return {
+        text: document.querySelector("#sync-status-text").textContent,
+        session: globalThis.tanikunAuthController.state.session,
+      };
+    });
+    await page.evaluate(() =>
+      globalThis.stepUp.reject(
+        Object.assign(new Error("recent_auth_required"), {
+          code: "recent_auth_required",
+        }),
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const after = await page.evaluate(() => ({
+      text: document.querySelector("#sync-status-text").textContent,
+      session: globalThis.tanikunAuthController.state.session,
+    }));
+    assert.equal(after.text, before.text);
+    assert.deepEqual(after.session, before.session);
+  },
+);

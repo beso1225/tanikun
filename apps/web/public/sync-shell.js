@@ -569,7 +569,12 @@ function createCoordinator(config, storage, statusClient, auth) {
                   initiatingCoordinator?.signal?.aborted
                 )
                   return;
-                const scope = await authState.currentScope();
+                let scope;
+                try {
+                  scope = await authState.currentScope();
+                } catch {
+                  return;
+                }
                 if (
                   coordinator !== initiatingCoordinator ||
                   initiatingCoordinator?.signal?.aborted ||
@@ -586,7 +591,12 @@ function createCoordinator(config, storage, statusClient, auth) {
                   initiatingCoordinator?.signal?.aborted
                 )
                   return;
-                const scope = await authState.currentScope();
+                let scope;
+                try {
+                  scope = await authState.currentScope();
+                } catch {
+                  return;
+                }
                 if (
                   coordinator !== initiatingCoordinator ||
                   initiatingCoordinator?.signal?.aborted ||

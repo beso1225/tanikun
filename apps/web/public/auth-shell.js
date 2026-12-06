@@ -1090,6 +1090,8 @@ async function ensureRecentAuth(expected, signal) {
   if (signal?.aborted)
     throw Object.assign(new Error("aborted"), { code: "aborted" });
   await checkCeremonyScope(expected);
+  if (signal?.aborted)
+    throw Object.assign(new Error("aborted"), { code: "aborted" });
   state.session = {
     ...(state.session ?? session),
     recent_auth: true,
