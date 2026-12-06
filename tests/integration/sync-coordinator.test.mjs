@@ -2019,10 +2019,17 @@ test("bootstrap rejects a cursor below the planner high-water", async () => {
 
 test("a rolled-back counter stops before uploading a pre-encrypted backlog", async () => {
   const context = await setup();
+  const ciphertext = {
+    document_id: documentId,
+    key_version: 1,
+    crypto_algorithm: "AES-256-GCM",
+    nonce: "bm9uY2UtZmFrZQ",
+    payload: "cGF5bG9hZC1mYWtl",
+  };
   await context.syncStore.enqueue(syncScope, [
     {
       change_id: "c".repeat(64),
-      envelope: { crypto_algorithm: "none" },
+      envelope: ciphertext,
       order: 0,
     },
   ]);
@@ -2042,7 +2049,9 @@ test("a rolled-back counter stops before uploading a pre-encrypted backlog", asy
   assert.equal(result.kind, "error");
   assert.equal(result.code, "nonce_counter_lost");
   assert.equal(pushes, 0);
-  assert.equal((await context.syncStore.listOutbox(syncScope)).length, 1);
+  const remaining = await context.syncStore.listOutbox(syncScope);
+  assert.equal(remaining.length, 1);
+  assert.deepEqual(remaining[0].envelope, ciphertext);
 });
 
 test("durable seen hashes finish legacy cleanup after a restart", async () => {
