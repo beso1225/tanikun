@@ -392,6 +392,42 @@ protocol code lands.
 - A new `/api/v2`: no wire type changes, so it would add deployment cost without
   adding a compatibility boundary.
 
+## Amendment 2026-12-06 (#206): durable operation identity and write-boundary time
+
+The transaction layer added three server-side decisions that this record now
+owns.
+
+- **Operation ledger.** `0005_e2ee_transaction_ledgers.sql` adds
+  `e2ee_operation_ledger`, one immutable row per committed rotation or
+  revocation keyed by `(document_id, operation_kind, operation_id)`. It stores a
+  SHA-256 fingerprint of the canonical request and the exact committed result.
+  The rows a rotation writes are not a durable identity because a later
+  enrollment reissues memberships, confirmations, and wraps and a later rotation
+  closes the epoch. A retry reads back only through its exact row; the same
+  identifier with a different body is `rotation_conflict`; a different
+  revocation identifier on an already revoked target is `roster_mismatch`. A
+  revocation cutover claims the document-scoped rotation identifier in addition
+  to its own revocation identifier, so one rotation identifier can never name
+  two transitions. Rows are written in the same batch as the state change, are
+  update- and delete-fenced, and are never deleted in Phase 6.
+- **Public roster digest.** Approval, activation, and rotation recompute the
+  canonical SHA-256 roster digest from the submitted membership set with
+  `encodeRoster` and compare it with the authenticated roster hash before any
+  write. This hashes only public membership fields; it derives no key and
+  verifies no MAC.
+- **Write-boundary time.** Every transaction samples expiry, session, snapshot,
+  and credential deadlines after all asynchronous preflight, including the rate
+  limiter and the confirmation-set builder, and binds that time into the batch
+  predicates. A pairing, session, snapshot, or credential that expires between
+  the preflight and the write makes the batch fail closed instead of committing.
+  Activation also checks an unexpired, unrevoked owner session in the same
+  batch, which is the session or step-up predicate the Phase 6 contract requires
+  at activation.
+
+Consequences: the transaction layer imports one additional durable table; #209
+and #210 pass the server-resolved session digest to activation; and every route
+maps the ledger conflict codes through the existing Phase 6 error table.
+
 ## References
 
 - [Phase 6 contract](../PHASE_6.md), including the approved threat-model outline

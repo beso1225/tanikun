@@ -404,13 +404,14 @@ a lower, closed epoch fails `epoch_superseded` for a new change.
 
 ### Side-record tables
 
-| Table                  | Key                                            | Purpose                                                                                  |
-| ---------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `device_key_envelopes` | `(document_id, key_version, device_id)` unique | One wrap per epoch and device, with algorithm, suite, context, keys, salt, nonce, bytes. |
-| `device_memberships`   | `(document_id, key_version, device_id)` unique | One MAC'd membership record per epoch and device.                                        |
-| `key_confirmations`    | `(document_id, key_version, device_id)` unique | One MAC'd confirmation per epoch and device.                                             |
-| `epoch_transitions`    | `(document_id, to_key_version)` unique         | One dual-MAC'd transition per rotation.                                                  |
-| `pairings`             | server-issued 16-byte pairing identifier       | One one-time pairing row per ceremony, with state, expiry, attempts, and participants.   |
+| Table                   | Key                                            | Purpose                                                                                  |
+| ----------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `device_key_envelopes`  | `(document_id, key_version, device_id)` unique | One wrap per epoch and device, with algorithm, suite, context, keys, salt, nonce, bytes. |
+| `device_memberships`    | `(document_id, key_version, device_id)` unique | One MAC'd membership record per epoch and device.                                        |
+| `key_confirmations`     | `(document_id, key_version, device_id)` unique | One MAC'd confirmation per epoch and device.                                             |
+| `epoch_transitions`     | `(document_id, to_key_version)` unique         | One dual-MAC'd transition per rotation.                                                  |
+| `pairings`              | server-issued 16-byte pairing identifier       | One one-time pairing row per ceremony, with state, expiry, attempts, and participants.   |
+| `e2ee_operation_ledger` | `(document_id, operation_kind, operation_id)`  | One immutable request fingerprint and committed result per rotation or revocation.       |
 
 Rules:
 
@@ -441,12 +442,38 @@ Rules:
   `rotation_conflict` for a version or rotation-id loss, or `roster_mismatch`
   for a roster, survivor, membership, or wrap-set difference, plus the winner's
   current key state; it keeps no partial row.
+- Rotation and revocation journal one immutable `e2ee_operation_ledger` row per
+  committed operation, keyed by `(document_id, operation_kind, operation_id)`,
+  holding a SHA-256 fingerprint of the canonical request and the exact
+  committed result. A retry is a read-back only through the exact row; the same
+  identifier with a different body is `rotation_conflict`, and a different
+  revocation identifier on an already revoked target is `roster_mismatch`.
+  A revocation cutover claims the document-scoped `(document_id, "rotation",
+  rotation_id)` row exactly as a standalone rotation would, in addition to its
+  own `(document_id, "revocation", revocation_id)` row, so one rotation
+  identifier can never name two transitions. The ledger row is written in the
+  same batch as the state change, is never updated, and is never deleted by
+  Phase 6.
+
+  > Amendment 2026-12-06 (#206): `0005_e2ee_transaction_ledgers.sql` adds the
+  > ledger. The committed rows a rotation writes are not a durable identity
+  > because a later enrollment reissues memberships, confirmations, and wraps,
+  > and a later rotation closes the epoch; the ledger is the immutable
+  > identity. The same amendment records two server-side checks the
+  > implementation performs on public data: the canonical SHA-256 roster digest
+  > is recomputed from the submitted membership set and compared with the
+  > authenticated roster hash, and activation re-checks the live account
+  > session in the same batch as the write. Every transaction samples its
+  > deadline at the batch write boundary, after all asynchronous preflight, so a
+  > pairing, session, snapshot, or credential can never expire between the
+  > preflight and the commit without the batch failing.
+
 - Phase 6 deletes only expired pairing rows and their grant snapshots. A
   snapshot expires at the pairing expiry plus ten minutes. After it expires,
   the snapshot and its pairing row are deleted; its active-epoch share stays
   spent. An activation read-back window ends at the same point. Key envelopes,
-  memberships, confirmations, transitions, and change rows are never deleted.
-  Garbage collection is Phase 7. The client deletes its staged grant and pairing
+  memberships, confirmations, transitions, operation-ledger rows, and change
+  rows are never deleted. Garbage collection is Phase 7. The client deletes its staged grant and pairing
   pins on cancel, expiry, activation, or round reset. The one-time bootstrap
   recovery secret is different: it is deleted only when registration completes
   (the credential is installed) or the pending device row is permanently
@@ -1998,19 +2025,19 @@ contract as follows:
 
 ### Artifact ownership
 
-| Artifact                                                                             | Owner |
-| ------------------------------------------------------------------------------------ | ----- |
-| This contract, ADR-0016, ADR-0013 amendment note, `e2ee.mjs`, `e2ee-v1.json`         | #204  |
-| Forward migration and repositories                                                   | #205  |
-| Pairing, activation, rotation, revocation, and paused-cutover transactions           | #206  |
-| Device keypair and pending registration                                              | #207  |
-| Session AES payloads, epoch-1 initialization, sealed prefix, encrypted outbox        | #208  |
-| Approved key transfer and retained-epoch enrollment                                  | #209  |
-| Epoch rotation, authenticated transitions, revocation cutover, outbox reconciliation | #210  |
-| Encryption status, device management, enrollment, and revocation UI                  | #211  |
-| Threat model, blindness assertions, and metadata evidence                            | #212  |
-| Packaged two-browser E2EE proof and `PHASE_6_E2EE_PROOF.md`                          | #213  |
-| Phase 6 evidence, results, and milestone closeout                                    | #214  |
+| Artifact                                                                             | Owner      |
+| ------------------------------------------------------------------------------------ | ---------- |
+| This contract, ADR-0016, ADR-0013 amendment note, `e2ee.mjs`, `e2ee-v1.json`         | #204       |
+| Forward migration and repositories (with the #206 operation ledger)                  | #205, #206 |
+| Pairing, activation, rotation, revocation, and paused-cutover transactions           | #206       |
+| Device keypair and pending registration                                              | #207       |
+| Session AES payloads, epoch-1 initialization, sealed prefix, encrypted outbox        | #208       |
+| Approved key transfer and retained-epoch enrollment                                  | #209       |
+| Epoch rotation, authenticated transitions, revocation cutover, outbox reconciliation | #210       |
+| Encryption status, device management, enrollment, and revocation UI                  | #211       |
+| Threat model, blindness assertions, and metadata evidence                            | #212       |
+| Packaged two-browser E2EE proof and `PHASE_6_E2EE_PROOF.md`                          | #213       |
+| Phase 6 evidence, results, and milestone closeout                                    | #214       |
 
 A device-bound append signal, a new suite, a changed envelope, and keyed
 `change_id` are not owned by any Phase 6 issue. They need a new contract and
