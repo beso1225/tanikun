@@ -3042,10 +3042,27 @@ export function createE2eeTransactionRepository(db, options = {}) {
         transition,
         keyState: caller.keyState,
       });
-      await admit([E2EE_RATE_LIMIT_POLICIES.epochRotationDocument], {
-        account: documentId,
-      });
-      await assertRotationSpacing({ documentId, expectedVersion, current });
+      try {
+        await admit([E2EE_RATE_LIMIT_POLICIES.epochRotationDocument], {
+          account: documentId,
+        });
+        await assertRotationSpacing({ documentId, expectedVersion, current });
+      } catch (error) {
+        // A duplicate can lose the last rotation slot or the spacing window
+        // after its own request committed. The durable result wins; otherwise
+        // the original limit (with its retry delay) is preserved.
+        if (error?.code === "rate_limited") {
+          const { result: committed } = await rotationLedgerReadBack({
+            ownerId,
+            documentId,
+            callerDeviceId: deviceId,
+            operationId: nextRotationId,
+            fingerprint,
+          });
+          if (committed) return committed;
+        }
+        throw error;
+      }
       // The write boundary keeps its own server time after the limiter and the
       // spacing read.
       const writeClock = writeClockNow();
@@ -3232,6 +3249,16 @@ export function createE2eeTransactionRepository(db, options = {}) {
         if (exact) return exact;
         throw new SyncError(code);
       };
+      // A different identifier may have revoked the target and dropped the
+      // active count to one. Re-read the target before returning a
+      // state-dependent code, so the caller sees the documented roster conflict
+      // instead of the last-device or write-paused code.
+      const revocationStateFailure = async (code) => {
+        const targetAfter = await deviceRow(ownerId, deviceId);
+        if (targetAfter?.state === "revoked")
+          return revocationConflict("roster_mismatch");
+        return revocationFailure(code);
+      };
       const ledgerRetry = await revocationReadBack();
       if (ledgerRetry) return ledgerRetry;
       if (nextRotationId !== null) {
@@ -3265,12 +3292,12 @@ export function createE2eeTransactionRepository(db, options = {}) {
         expectedVersion,
       );
       if (active.length === 1 && acknowledgeUnrecoverable !== true)
-        return revocationFailure("last_device_revocation");
+        return revocationStateFailure("last_device_revocation");
       const acknowledge = acknowledgeUnrecoverable === true ? 1 : 0;
 
       if (nextRotationId === null) {
         if (keyState.write_paused === 1)
-          return revocationFailure("write_paused");
+          return revocationStateFailure("write_paused");
         const writeClock = writeClockNow();
         const result = {
           status: "revoked",
@@ -3369,10 +3396,32 @@ export function createE2eeTransactionRepository(db, options = {}) {
         keyState,
         revokingDeviceId: deviceId,
       });
-      await admit([E2EE_RATE_LIMIT_POLICIES.epochRotationDocument], {
-        account: documentId,
-      });
-      await assertRotationSpacing({ documentId, expectedVersion, current });
+      try {
+        await admit([E2EE_RATE_LIMIT_POLICIES.epochRotationDocument], {
+          account: documentId,
+        });
+        await assertRotationSpacing({ documentId, expectedVersion, current });
+      } catch (error) {
+        // A duplicate cutover can lose the last rotation slot or the spacing
+        // window after its own request committed. Resolve the exact authorized
+        // result first; otherwise the original limit is preserved.
+        if (error?.code === "rate_limited") {
+          const caller = await requireRotationCaller({
+            ownerId,
+            documentId,
+            deviceId: cutover.callerDeviceId,
+          });
+          const exact = await exactLedgerRetry({
+            documentId,
+            kind: "revocation",
+            operationId: revocationId,
+            fingerprint,
+            keyState: caller.keyState,
+          });
+          if (exact) return exact;
+        }
+        throw error;
+      }
       const rotationFingerprint = await requestFingerprint(
         rotationRequestIdentity({
           callerDeviceId: cutover.callerDeviceId,
