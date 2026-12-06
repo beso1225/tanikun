@@ -625,17 +625,55 @@ function matchesSnapshot(
   );
 }
 
-function activationGuardSql() {
-  return "UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND (active_key_version <> ?2 OR rotation_id <> ?3 OR roster_hash <> ?4 OR write_paused = 1 OR NOT EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL) OR NOT EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?5 AND t.owner_id = ?6 AND t.state = 'active') OR NOT EXISTS (SELECT 1 FROM devices n WHERE n.device_id = ?7 AND n.owner_id = ?6 AND n.state = 'pending') OR NOT EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?8 AND s.user_id = ?6 AND s.revoked_at IS NULL AND s.expires_at > ?9 AND s.idle_expires_at > ?9) OR NOT EXISTS (SELECT 1 FROM pairing_grant_snapshots g WHERE g.pairing_id = ?10 AND g.grant_id = ?11 AND g.manifest_mac = ?12 AND g.expires_at > ?9))";
+// The recorded reject result is valid only for the pinned participant's exact
+// retry: the same reject id and the original round, read together with the
+// pairing row. It is a read, so it runs before the stale-round fence but after
+// caller authorization. Any earlier round's reset stays readable.
+function rejectResultFromSnapshot(snapshot, round, rejectId) {
+  const row = snapshot.row;
+  if (!row) return null;
+  if (
+    row.state === "failed_attempts" &&
+    row.terminal_reject_id === rejectId &&
+    row.round === round
+  )
+    return { status: "terminal", pairing: pairingStateRecord(row), round };
+  if (
+    snapshot.reset &&
+    snapshot.reset.from_round === round &&
+    snapshot.reset.reject_id === rejectId
+  )
+    return {
+      status: "reset",
+      pairing: pairingStateRecord(row),
+      reset: resetRecord(snapshot.reset),
+    };
+  return null;
 }
 
-export function createE2eeTransactionRepository(
-  db,
-  { now = Date.now, rateLimit } = {},
-) {
+// Deadline predicates evaluate SQLite's clock when the batch executes, so a
+// deadline that passes after host-side statement assembly cannot commit. A test
+// clock shifts that clock by one constant offset, which keeps the seam
+// deterministic without replacing the database evaluation.
+function clockSql(index) {
+  return `CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) + ?${index}`;
+}
+
+function activationGuardSql(clock) {
+  return `UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND (active_key_version <> ?2 OR rotation_id <> ?3 OR roster_hash <> ?4 OR write_paused = 1 OR NOT EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL) OR NOT EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?5 AND t.owner_id = ?6 AND t.state = 'active') OR NOT EXISTS (SELECT 1 FROM devices n WHERE n.device_id = ?7 AND n.owner_id = ?6 AND n.state = 'pending') OR NOT EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?8 AND s.user_id = ?6 AND s.revoked_at IS NULL AND s.expires_at > ${clock(13)} AND s.idle_expires_at > ${clock(13)}) OR NOT EXISTS (SELECT 1 FROM pairing_grant_snapshots g WHERE g.pairing_id = ?10 AND g.grant_id = ?11 AND g.manifest_mac = ?12 AND g.expires_at > ${clock(13)}))`;
+}
+
+export function createE2eeTransactionRepository(db, options = {}) {
+  const { now = Date.now, rateLimit } = options;
+  const testClock = typeof options.now === "function";
   if (typeof rateLimit !== "function")
     throw new TypeError("Phase 6 transactions require a rate limiter");
   const sideRecords = createE2eeSideRecordRepository(db, { now });
+
+  function writeClockNow() {
+    const at = currentTime();
+    return { at, offset: testClock ? at - Date.now() : 0 };
+  }
 
   function currentTime() {
     const value = now();
@@ -712,6 +750,32 @@ export function createE2eeTransactionRepository(
   // The rotating or cutover caller must still be an active member of the
   // document's current roster. The check runs before any ledger read-back, so a
   // pending, revoked, or removed device can never retrieve a committed result.
+  // Rotation and cutover read-back share one authority gate: the authenticated
+  // caller must still be an active member of the current roster before any
+  // committed records are returned, on the normal and the lost-batch path. The
+  // revocation target is a different identity and never replaces this gate.
+  async function rotationLedgerReadBack({
+    ownerId,
+    documentId,
+    callerDeviceId,
+    operationId,
+    fingerprint,
+  }) {
+    const caller = await requireRotationCaller({
+      ownerId,
+      documentId,
+      deviceId: callerDeviceId,
+    });
+    const result = await exactLedgerRetry({
+      documentId,
+      kind: "rotation",
+      operationId,
+      fingerprint,
+      keyState: caller.keyState,
+    });
+    return { caller, result };
+  }
+
   async function requireRotationCaller({ ownerId, documentId, deviceId }) {
     const device = await deviceRow(ownerId, deviceId);
     if (!device) throw new SyncError("not_found");
@@ -821,10 +885,11 @@ export function createE2eeTransactionRepository(
     const placeholders = livePairingStates
       .map((_, index) => `?${6 + index}`)
       .join(", ");
+    const clockIndex = 6 + livePairingStates.length;
     try {
       await db
         .prepare(
-          `UPDATE pairings SET state = 'expired', updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND round = ?5 AND state IN (${placeholders}) AND expires_at <= ?4`,
+          `UPDATE pairings SET state = 'expired', updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND round = ?5 AND state IN (${placeholders}) AND expires_at <= ${clockSql(clockIndex)}`,
         )
         .bind(
           row.pairing_id,
@@ -833,6 +898,7 @@ export function createE2eeTransactionRepository(
           current,
           round,
           ...livePairingStates,
+          testClock ? current - Date.now() : 0,
         )
         .run();
     } catch (error) {
@@ -947,13 +1013,6 @@ export function createE2eeTransactionRepository(
     throw stateNotReadyError(row);
   }
 
-  // The recorded reject result is valid only for the pinned participant's exact
-  // retry: the same reject id and the original round. It is a read, so it runs
-  // before the stale-round fence but after caller authorization.
-  // The recorded reject result is valid only for the pinned participant's exact
-  // retry: the same reject id and the original round, read together with the
-  // pairing row. It is a read, so it runs before the stale-round fence but after
-  // caller authorization.
   async function exactRejectResult({
     ownerId,
     documentId,
@@ -961,62 +1020,55 @@ export function createE2eeTransactionRepository(
     round,
     rejectId,
   }) {
-    const snapshot = await pairingSnapshot(ownerId, documentId, pairingId);
+    const snapshot = await pairingSnapshot(ownerId, documentId, pairingId, {
+      fromRound: round,
+      rejectId,
+    });
     if (!snapshot.row) throw new SyncError("not_found");
-    const row = snapshot.row;
-    if (
-      row.state === "failed_attempts" &&
-      row.terminal_reject_id === rejectId &&
-      row.round === round
-    )
-      return {
-        status: "terminal",
-        pairing: pairingStateRecord(row),
-        round,
-      };
-    if (
-      snapshot.reset &&
-      snapshot.reset.from_round === round &&
-      snapshot.reset.reject_id === rejectId
-    )
-      return {
-        status: "reset",
-        pairing: pairingStateRecord(row),
-        reset: resetRecord(snapshot.reset),
-      };
-    return null;
+    return rejectResultFromSnapshot(snapshot, round, rejectId);
   }
 
-  // A lost reject fence: an exact retry wins; otherwise the row moved to a new
-  // round (or a terminal state) and the delayed request is stale. The pairing
-  // and reset are read from one snapshot.
+  // A lost reject fence: an exact retry wins; otherwise a new round, a terminal
+  // row, or an expired deadline is classified from one snapshot at the current
+  // server time. The pinned reporter is re-checked before any records are
+  // returned.
   async function rejectFailure({
     ownerId,
     documentId,
     pairingId,
+    deviceId,
     round,
     rejectId,
     error,
   }) {
-    const exact = await exactRejectResult({
-      ownerId,
-      documentId,
-      pairingId,
-      round,
+    const current = currentTime();
+    const snapshot = await pairingSnapshot(ownerId, documentId, pairingId, {
+      fromRound: round,
       rejectId,
     });
-    if (exact) return exact;
-    const snapshot = await pairingSnapshot(ownerId, documentId, pairingId);
     const row = snapshot.row;
     if (!row) throw new SyncError("not_found");
+    if (row.trusted_device_id !== deviceId) throw new SyncError("not_found");
+    const device = await deviceRow(ownerId, deviceId);
+    if (!device) throw new SyncError("not_found");
+    if (device.state === "revoked") throw new SyncError("device_revoked");
+    if (device.state !== "active") throw new SyncError("device_pending");
+    const exact = rejectResultFromSnapshot(snapshot, round, rejectId);
+    if (exact) return exact;
+    if (row.round !== round) throw new SyncError("pairing_round_stale");
+    if (isLivePairingState(row.state) && row.expires_at <= current)
+      await expirePairing(row, round, current);
     if (row.state === "failed_attempts")
       throw new SyncError("attempts_exceeded");
     if (isTerminalPairingState(row.state))
       throw new SyncError("pairing_replayed");
     if (
-      row.round !== round ||
       row.state !== "revealed" ||
-      row.attempts !== round - 1
+      row.attempts !== round - 1 ||
+      row.new_nonce === null ||
+      row.new_reveal_mac === null ||
+      row.trusted_nonce === null ||
+      row.trusted_reveal_mac === null
     )
       throw new SyncError("pairing_round_stale");
     if (
@@ -1026,9 +1078,17 @@ export function createE2eeTransactionRepository(
     throw storageError(error);
   }
 
-  // One snapshot for the pairing row and its latest committed reset, so a peer
-  // can never observe a reset next to the preceding round's pins.
-  async function pairingSnapshot(ownerId, documentId, pairingId) {
+  // One snapshot for the pairing row and one committed reset, so a peer can
+  // never observe a reset next to the preceding round's pins. The status read
+  // projects the latest reset; a reject retry projects the exact
+  // (pairing_id, from_round, reject_id) row so earlier rounds stay readable.
+  async function pairingSnapshot(
+    ownerId,
+    documentId,
+    pairingId,
+    { fromRound = null, rejectId = null } = {},
+  ) {
+    const exact = fromRound !== null && rejectId !== null;
     let results;
     try {
       results = await db.batch([
@@ -1037,11 +1097,17 @@ export function createE2eeTransactionRepository(
             `SELECT ${pairingColumns} FROM pairings WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3`,
           )
           .bind(pairingId, documentId, ownerId),
-        db
-          .prepare(
-            `SELECT ${resetColumns} FROM pairing_round_resets WHERE pairing_id = ?1 ORDER BY from_round DESC LIMIT 1`,
-          )
-          .bind(pairingId),
+        exact
+          ? db
+              .prepare(
+                `SELECT ${resetColumns} FROM pairing_round_resets WHERE pairing_id = ?1 AND from_round = ?2 AND reject_id = ?3`,
+              )
+              .bind(pairingId, fromRound, rejectId)
+          : db
+              .prepare(
+                `SELECT ${resetColumns} FROM pairing_round_resets WHERE pairing_id = ?1 ORDER BY from_round DESC LIMIT 1`,
+              )
+              .bind(pairingId),
       ]);
     } catch (error) {
       throw storageError(error);
@@ -1942,28 +2008,29 @@ export function createE2eeTransactionRepository(
         }
         if (row.state !== "new_committed") throw stateNotReadyError(row);
       }
-      const writeTime = currentTime();
+      const writeClock = writeClockNow();
       const statements = isNew
         ? [
             db
               .prepare(
-                "UPDATE pairings SET state = 'new_committed', new_commitment = ?4, updated_at = ?5 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'reserved' AND round = ?6 AND expires_at > ?5 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?2 AND d.owner_id = ?3) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?7 AND v.owner_id = ?3 AND v.state = 'pending')",
+                `UPDATE pairings SET state = 'new_committed', new_commitment = ?4, updated_at = ?5 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'reserved' AND round = ?6 AND expires_at > ${clockSql(8)} AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?2 AND d.owner_id = ?3) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?7 AND v.owner_id = ?3 AND v.state = 'pending')`,
               )
               .bind(
                 row.pairing_id,
                 documentId,
                 ownerId,
                 bytes,
-                writeTime,
+                writeClock.at,
                 row.round,
                 deviceId,
+                writeClock.offset,
               ),
             pairingGuardStatement(pairingId),
           ]
         : [
             db
               .prepare(
-                "UPDATE pairings SET state = 'trusted_committed', trusted_device_id = ?4, trusted_commitment = ?5, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'new_committed' AND round = ?7 AND expires_at > ?6 AND new_commitment IS NOT NULL AND (trusted_device_id IS NULL OR trusted_device_id = ?4) AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?2 AND d.owner_id = ?3) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?4 AND v.owner_id = ?3 AND v.state = 'active')",
+                `UPDATE pairings SET state = 'trusted_committed', trusted_device_id = ?4, trusted_commitment = ?5, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'new_committed' AND round = ?7 AND expires_at > ${clockSql(8)} AND new_commitment IS NOT NULL AND (trusted_device_id IS NULL OR trusted_device_id = ?4) AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?2 AND d.owner_id = ?3) AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?4 AND v.owner_id = ?3 AND v.state = 'active')`,
               )
               .bind(
                 row.pairing_id,
@@ -1971,8 +2038,9 @@ export function createE2eeTransactionRepository(
                 ownerId,
                 deviceId,
                 bytes,
-                writeTime,
+                writeClock.at,
                 row.round,
+                writeClock.offset,
               ),
             pairingGuardStatement(pairingId),
           ];
@@ -2045,12 +2113,12 @@ export function createE2eeTransactionRepository(
       const participant = isNew
         ? "new_device_id = ?8 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?8 AND v.owner_id = ?3 AND v.state = 'pending')"
         : "trusted_device_id = ?8 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?8 AND v.owner_id = ?3 AND v.state = 'active')";
-      const writeTime = currentTime();
+      const writeClock = writeClockNow();
       try {
         await db.batch([
           db
             .prepare(
-              `UPDATE pairings SET ${assignments}, state = CASE WHEN ${otherComplete} THEN 'revealed' ELSE state END, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'trusted_committed' AND round = ?7 AND expires_at > ?6 AND new_commitment IS NOT NULL AND trusted_commitment IS NOT NULL AND ${emptySlot} AND ${participant}`,
+              `UPDATE pairings SET ${assignments}, state = CASE WHEN ${otherComplete} THEN 'revealed' ELSE state END, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'trusted_committed' AND round = ?7 AND expires_at > ${clockSql(9)} AND new_commitment IS NOT NULL AND trusted_commitment IS NOT NULL AND ${emptySlot} AND ${participant}`,
             )
             .bind(
               row.pairing_id,
@@ -2058,9 +2126,10 @@ export function createE2eeTransactionRepository(
               ownerId,
               nonceBytes,
               macBytes,
-              writeTime,
+              writeClock.at,
               row.round,
               deviceId,
+              writeClock.offset,
             ),
           pairingGuardStatement(pairingId),
         ]);
@@ -2134,12 +2203,12 @@ export function createE2eeTransactionRepository(
         throw stateNotReadyError(row);
 
       if (round === E2EE_LIMITS.pairingAttempts) {
-        const writeTime = currentTime();
+        const writeClock = writeClockNow();
         try {
           await db.batch([
             db
               .prepare(
-                "UPDATE pairings SET state = 'failed_attempts', attempts = ?4, terminal_reject_id = ?5, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'revealed' AND round = ?4 AND attempts = ?4 - 1 AND new_nonce IS NOT NULL AND new_reveal_mac IS NOT NULL AND trusted_nonce IS NOT NULL AND trusted_reveal_mac IS NOT NULL AND expires_at > ?6 AND trusted_device_id = ?7 AND EXISTS (SELECT 1 FROM devices a WHERE a.device_id = ?7 AND a.owner_id = ?3 AND a.state = 'active')",
+                `UPDATE pairings SET state = 'failed_attempts', attempts = ?4, terminal_reject_id = ?5, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'revealed' AND round = ?4 AND attempts = ?4 - 1 AND new_nonce IS NOT NULL AND new_reveal_mac IS NOT NULL AND trusted_nonce IS NOT NULL AND trusted_reveal_mac IS NOT NULL AND expires_at > ${clockSql(8)} AND trusted_device_id = ?7 AND EXISTS (SELECT 1 FROM devices a WHERE a.device_id = ?7 AND a.owner_id = ?3 AND a.state = 'active')`,
               )
               .bind(
                 row.pairing_id,
@@ -2147,8 +2216,9 @@ export function createE2eeTransactionRepository(
                 ownerId,
                 round,
                 id,
-                writeTime,
+                writeClock.at,
                 deviceId,
+                writeClock.offset,
               ),
             pairingGuardStatement(pairingId),
           ]);
@@ -2167,7 +2237,7 @@ export function createE2eeTransactionRepository(
         throw new SyncError("attempts_exceeded");
       }
 
-      const writeTime = currentTime();
+      const writeClock = writeClockNow();
       try {
         await db.batch([
           db
@@ -2178,16 +2248,24 @@ export function createE2eeTransactionRepository(
               pairingId,
               round,
               id,
-              writeTime,
+              writeClock.at,
               documentId,
               ownerId,
               deviceId,
             ),
           db
             .prepare(
-              "UPDATE pairings SET state = 'reserved', round = round + 1, attempts = attempts + 1, new_commitment = NULL, trusted_commitment = NULL, new_nonce = NULL, trusted_nonce = NULL, new_reveal_mac = NULL, trusted_reveal_mac = NULL, updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'revealed' AND round = ?5 AND attempts = ?5 - 1 AND expires_at > ?4 AND trusted_device_id = ?6 AND EXISTS (SELECT 1 FROM devices a WHERE a.device_id = ?6 AND a.owner_id = ?3 AND a.state = 'active')",
+              `UPDATE pairings SET state = 'reserved', round = round + 1, attempts = attempts + 1, new_commitment = NULL, trusted_commitment = NULL, new_nonce = NULL, trusted_nonce = NULL, new_reveal_mac = NULL, trusted_reveal_mac = NULL, updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'revealed' AND round = ?5 AND attempts = ?5 - 1 AND expires_at > ${clockSql(7)} AND trusted_device_id = ?6 AND EXISTS (SELECT 1 FROM devices a WHERE a.device_id = ?6 AND a.owner_id = ?3 AND a.state = 'active')`,
             )
-            .bind(pairingId, documentId, ownerId, writeTime, round, deviceId),
+            .bind(
+              pairingId,
+              documentId,
+              ownerId,
+              writeClock.at,
+              round,
+              deviceId,
+              writeClock.offset,
+            ),
           pairingGuardStatement(pairingId),
         ]);
       } catch (error) {
@@ -2214,7 +2292,7 @@ export function createE2eeTransactionRepository(
           fromRound: round,
           toRound: round + 1,
           rejectId: id,
-          createdAt: writeTime,
+          createdAt: writeClock.at,
         },
       };
     },
@@ -2253,12 +2331,12 @@ export function createE2eeTransactionRepository(
         return { status: terminalState, pairing: pairingStateRecord(row) };
       if (!isLivePairingState(row.state))
         throw new SyncError("pairing_replayed");
-      const writeTime = currentTime();
+      const writeClock = writeClockNow();
       try {
         await db.batch([
           db
             .prepare(
-              "UPDATE pairings SET state = ?4, cancel_reason = ?5, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state IN ('reserved', 'new_committed', 'trusted_committed', 'revealed', 'approved') AND round = ?7 AND expires_at > ?6 AND ((new_device_id = ?8 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?8 AND v.owner_id = ?3 AND v.state = 'pending')) OR (trusted_device_id = ?8 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?8 AND v.owner_id = ?3 AND v.state = 'active')))",
+              `UPDATE pairings SET state = ?4, cancel_reason = ?5, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state IN ('reserved', 'new_committed', 'trusted_committed', 'revealed', 'approved') AND round = ?7 AND expires_at > ${clockSql(9)} AND ((new_device_id = ?8 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?8 AND v.owner_id = ?3 AND v.state = 'pending')) OR (trusted_device_id = ?8 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?8 AND v.owner_id = ?3 AND v.state = 'active')))`,
             )
             .bind(
               row.pairing_id,
@@ -2266,9 +2344,10 @@ export function createE2eeTransactionRepository(
               ownerId,
               terminalState,
               checked,
-              writeTime,
+              writeClock.at,
               row.round,
               deviceId,
+              writeClock.offset,
             ),
           pairingGuardStatement(pairingId),
         ]);
@@ -2446,7 +2525,7 @@ export function createE2eeTransactionRepository(
       });
       // The write boundary keeps its own server time: the limiter above and
       // every preflight read may have taken time.
-      const writeTime = currentTime();
+      const writeClock = writeClockNow();
       const snapshotExpiry =
         row.expires_at + E2EE_STORAGE_LIMITS.pairingReadBackWindowMs;
       let results;
@@ -2454,7 +2533,7 @@ export function createE2eeTransactionRepository(
         results = await db.batch([
           db
             .prepare(
-              "INSERT INTO pairing_grant_snapshots (grant_id, pairing_id, document_id, owner_id, base_key_version, base_rotation_id, base_roster_hash, proposed_roster_hash, manifest, manifest_mac, proposed_roster, created_at, expires_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 WHERE EXISTS (SELECT 1 FROM pairings p WHERE p.pairing_id = ?2 AND p.document_id = ?3 AND p.owner_id = ?4 AND p.state = 'revealed' AND p.round = ?14 AND p.expires_at > ?12 AND p.trusted_device_id = ?15 AND p.new_nonce IS NOT NULL AND p.new_reveal_mac IS NOT NULL AND p.trusted_nonce IS NOT NULL AND p.trusted_reveal_mac IS NOT NULL AND p.attempts = p.round - 1) AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?3 AND d.owner_id = ?4) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?3 AND k.active_key_version = ?5 AND k.rotation_id = ?6 AND k.roster_hash = ?7 AND k.write_paused = 0) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?3 AND e.key_version = ?5 AND e.closed_at IS NULL AND e.share_count < ?17) AND EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?15 AND t.owner_id = ?4 AND t.state = 'active' AND t.public_key_x = ?18 AND t.public_key_y = ?19) AND EXISTS (SELECT 1 FROM devices n WHERE n.device_id = ?16 AND n.owner_id = ?4 AND n.state = 'pending' AND n.public_key_x = ?20 AND n.public_key_y = ?21)",
+              `INSERT INTO pairing_grant_snapshots (grant_id, pairing_id, document_id, owner_id, base_key_version, base_rotation_id, base_roster_hash, proposed_roster_hash, manifest, manifest_mac, proposed_roster, created_at, expires_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 WHERE EXISTS (SELECT 1 FROM pairings p WHERE p.pairing_id = ?2 AND p.document_id = ?3 AND p.owner_id = ?4 AND p.state = 'revealed' AND p.round = ?14 AND p.expires_at > ${clockSql(22)} AND p.trusted_device_id = ?15 AND p.new_nonce IS NOT NULL AND p.new_reveal_mac IS NOT NULL AND p.trusted_nonce IS NOT NULL AND p.trusted_reveal_mac IS NOT NULL AND p.attempts = p.round - 1) AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?3 AND d.owner_id = ?4) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?3 AND k.active_key_version = ?5 AND k.rotation_id = ?6 AND k.roster_hash = ?7 AND k.write_paused = 0) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?3 AND e.key_version = ?5 AND e.closed_at IS NULL AND e.share_count < ?17) AND EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?15 AND t.owner_id = ?4 AND t.state = 'active' AND t.public_key_x = ?18 AND t.public_key_y = ?19) AND EXISTS (SELECT 1 FROM devices n WHERE n.device_id = ?16 AND n.owner_id = ?4 AND n.state = 'pending' AND n.public_key_x = ?20 AND n.public_key_y = ?21)`,
             )
             .bind(
               grantId,
@@ -2468,7 +2547,7 @@ export function createE2eeTransactionRepository(
               envelope.manifestBytes,
               manifestMacBytes,
               envelope.proposedRosterBytes,
-              writeTime,
+              writeClock.at,
               snapshotExpiry,
               row.round,
               deviceId,
@@ -2478,6 +2557,7 @@ export function createE2eeTransactionRepository(
               envelope.manifest.trusted_public_key.y,
               envelope.manifest.new_public_key.x,
               envelope.manifest.new_public_key.y,
+              writeClock.offset,
             ),
           db
             .prepare(
@@ -2496,9 +2576,16 @@ export function createE2eeTransactionRepository(
             .bind(documentId, epochVersion),
           db
             .prepare(
-              "UPDATE pairings SET state = 'approved', updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'revealed' AND round = ?5 AND expires_at > ?4",
+              `UPDATE pairings SET state = 'approved', updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'revealed' AND round = ?5 AND expires_at > ${clockSql(6)}`,
             )
-            .bind(pairingId, documentId, ownerId, writeTime, row.round),
+            .bind(
+              pairingId,
+              documentId,
+              ownerId,
+              writeClock.at,
+              row.round,
+              writeClock.offset,
+            ),
           keyStateGuardStatement(documentId),
         ]);
       } catch {
@@ -2683,7 +2770,7 @@ export function createE2eeTransactionRepository(
         });
       // The confirmation builder awaits a D1 read, so the write boundary keeps
       // its own server time after it.
-      const writeTime = currentTime();
+      const writeClock = writeClockNow();
       const guardBinds = [
         documentId,
         epochVersion,
@@ -2693,12 +2780,15 @@ export function createE2eeTransactionRepository(
         ownerId,
         deviceId,
         sessionBytes,
-        writeTime,
+        writeClock.at,
         pairingId,
         stored.grant_id,
         presentedMac,
+        writeClock.offset,
       ];
-      const statements = [db.prepare(activationGuardSql()).bind(...guardBinds)];
+      const statements = [
+        db.prepare(activationGuardSql(clockSql)).bind(...guardBinds),
+      ];
       // Only the new device's `enrolled` membership is written. The base
       // memberships already exist byte-equal under the same base roster hash,
       // which the batch's leading guard proves.
@@ -2721,7 +2811,7 @@ export function createE2eeTransactionRepository(
               record.approver_device_id,
               record.pairing_id,
               requireDigestBytes(record.mac, "membership_mac"),
-              writeTime,
+              writeClock.at,
             ),
         );
       }
@@ -2762,7 +2852,7 @@ export function createE2eeTransactionRepository(
               requireFixedBytes(wrap.wrapped_key, 48, "wrapped_key"),
               wrap.pairing_id,
               sasBindingColumn(wrap),
-              writeTime,
+              writeClock.at,
               epochVersion,
               proposedRosterBytes,
             ),
@@ -2776,9 +2866,15 @@ export function createE2eeTransactionRepository(
           .bind(documentId, deviceId, epochVersion),
         db
           .prepare(
-            "UPDATE devices SET state = 'active', activated_at = ?3 WHERE device_id = ?1 AND owner_id = ?2 AND state = 'pending' AND credential_digest = ?4 AND credential_expires_at > ?5",
+            `UPDATE devices SET state = 'active', activated_at = ?3 WHERE device_id = ?1 AND owner_id = ?2 AND state = 'pending' AND credential_digest = ?4 AND credential_expires_at > ${clockSql(5)}`,
           )
-          .bind(deviceId, ownerId, writeTime, presentedDigest, writeTime),
+          .bind(
+            deviceId,
+            ownerId,
+            writeClock.at,
+            presentedDigest,
+            writeClock.offset,
+          ),
         db
           .prepare(
             "UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND changes() = 0",
@@ -2786,9 +2882,16 @@ export function createE2eeTransactionRepository(
           .bind(documentId),
         db
           .prepare(
-            "UPDATE pairings SET state = 'activated', updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'approved' AND round = ?5 AND expires_at > ?4",
+            `UPDATE pairings SET state = 'activated', updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'approved' AND round = ?5 AND expires_at > ${clockSql(6)}`,
           )
-          .bind(pairingId, documentId, ownerId, writeTime, row.round),
+          .bind(
+            pairingId,
+            documentId,
+            ownerId,
+            writeClock.at,
+            row.round,
+            writeClock.offset,
+          ),
         db
           .prepare(
             "UPDATE pairings SET state = NULL WHERE pairings.pairing_id = ?1 AND changes() = 0",
@@ -2884,13 +2987,6 @@ export function createE2eeTransactionRepository(
       for (const record of memberships) requireMembership(record);
       for (const record of confirmations) requireConfirmation(record);
       requireTransition(transition);
-      // The caller's current authority is part of the request identity, so a
-      // pending, revoked, or removed caller can never read the committed result.
-      const caller = await requireRotationCaller({
-        ownerId,
-        documentId,
-        deviceId,
-      });
       const fingerprint = await requestFingerprint(
         rotationRequestIdentity({
           callerDeviceId: deviceId,
@@ -2906,12 +3002,13 @@ export function createE2eeTransactionRepository(
           transition,
         }),
       );
-      const ledgerRetry = await exactLedgerRetry({
+      // The caller's current authority gates every read-back path.
+      const { caller, result: ledgerRetry } = await rotationLedgerReadBack({
+        ownerId,
         documentId,
-        kind: "rotation",
+        callerDeviceId: deviceId,
         operationId: nextRotationId,
         fingerprint,
-        keyState: caller.keyState,
       });
       if (ledgerRetry) return ledgerRetry;
       if (
@@ -2943,7 +3040,7 @@ export function createE2eeTransactionRepository(
       await assertRotationSpacing({ documentId, expectedVersion, current });
       // The write boundary keeps its own server time after the limiter and the
       // spacing read.
-      const writeTime = currentTime();
+      const writeClock = writeClockNow();
       const result = rotationResult({
         keyState: caller.keyState,
         nextVersion,
@@ -2954,12 +3051,12 @@ export function createE2eeTransactionRepository(
         memberships,
         confirmations,
         transition,
-        current: writeTime,
+        current: writeClock.at,
       });
       const built = buildRotationStatements({
         ownerId,
         documentId,
-        current: writeTime,
+        current: writeClock.at,
         expectedVersion,
         expectedRotationId,
         expectedRosterBytes,
@@ -2985,9 +3082,10 @@ export function createE2eeTransactionRepository(
       try {
         await db.batch(built.statements);
       } catch (error) {
-        const retry = await exactLedgerRetry({
+        const { result: retry } = await rotationLedgerReadBack({
+          ownerId,
           documentId,
-          kind: "rotation",
+          callerDeviceId: deviceId,
           operationId: nextRotationId,
           fingerprint,
         });
@@ -3093,47 +3191,87 @@ export function createE2eeTransactionRepository(
       });
       const initialKeyState = await keyStateRow(documentId);
       if (!initialKeyState) throw new SyncError("key_not_initialized");
+      // The authenticated cutover caller is gated before any ledger read-back;
+      // the revocation target below stays a separate identity.
+      let keyState = initialKeyState;
+      if (nextRotationId !== null) {
+        keyState = (
+          await requireRotationCaller({
+            ownerId,
+            documentId,
+            deviceId: cutover.callerDeviceId,
+          })
+        ).keyState;
+      }
       const ledgerRetry = await exactLedgerRetry({
         documentId,
         kind: "revocation",
         operationId: revocationId,
         fingerprint,
-        keyState: initialKeyState,
+        keyState,
       });
       if (ledgerRetry) return ledgerRetry;
-      let keyState = initialKeyState;
       if (nextRotationId !== null) {
-        const caller = await requireRotationCaller({
-          ownerId,
-          documentId,
-          deviceId: cutover.callerDeviceId,
-        });
-        keyState = caller.keyState;
         // The document-scoped rotation identifier is shared with the standalone
-        // rotation path, so one identifier can never name two transitions.
+        // rotation path, so one identifier can never name two transitions. An
+        // identical cutover may have committed since the revocation lookup, so
+        // resolve the exact identity again before reporting a conflict.
         const rotationClaim = await read(
           `SELECT ${ledgerColumns} FROM e2ee_operation_ledger WHERE document_id = ?1 AND operation_kind = 'rotation' AND operation_id = ?2`,
           documentId,
           nextRotationId,
         );
-        if (rotationClaim)
+        if (rotationClaim) {
+          const exact = await exactLedgerRetry({
+            documentId,
+            kind: "revocation",
+            operationId: revocationId,
+            fingerprint,
+            keyState,
+          });
+          if (exact) return exact;
           throw conflict("rotation_conflict", keyStateWire(keyState));
+        }
       }
       const target = await deviceRow(ownerId, deviceId);
       if (!target) throw new SyncError("not_found");
-      if (target.state === "revoked")
+      if (target.state === "revoked") {
+        // The target may have been revoked by an identical request that won
+        // since the ledger lookup; only an exact identity is a read-back.
+        const exact = await exactLedgerRetry({
+          documentId,
+          kind: "revocation",
+          operationId: revocationId,
+          fingerprint,
+          keyState,
+        });
+        if (exact) return exact;
         throw conflict("roster_mismatch", keyStateWire(keyState));
+      }
       if (target.state !== "active") throw new SyncError("device_pending");
+      // Every preflight conflict resolves the exact identity first: a request
+      // whose own batch won the race reads back instead of reporting a conflict.
+      const revocationConflict = async (code) => {
+        const exact = await exactLedgerRetry({
+          documentId,
+          kind: "revocation",
+          operationId: revocationId,
+          fingerprint,
+          keyState,
+        });
+        if (exact) return exact;
+        throw conflict(code, keyStateWire(keyState));
+      };
       if (
         keyState.active_key_version !== expectedVersion ||
         keyState.rotation_id !== expectedRotationId
       )
-        throw conflict("rotation_conflict", keyStateWire(keyState));
+        return revocationConflict("rotation_conflict");
       if (!sameBytes(keyState.roster_hash, expectedRosterBytes))
-        throw conflict("roster_mismatch", keyStateWire(keyState));
+        return revocationConflict("roster_mismatch");
       const roster = await membershipWires(documentId, expectedVersion);
       if (!roster.some((record) => record.device_id === deviceId))
-        throw conflict("roster_mismatch", keyStateWire(keyState));
+        return revocationConflict("roster_mismatch");
       const active = await readAll(
         "SELECT m.device_id FROM device_memberships m JOIN devices v ON v.device_id = m.device_id WHERE m.document_id = ?1 AND m.key_version = ?2 AND v.state = 'active'",
         documentId,
@@ -3145,20 +3283,20 @@ export function createE2eeTransactionRepository(
 
       if (nextRotationId === null) {
         if (keyState.write_paused === 1) throw new SyncError("write_paused");
-        const writeTime = currentTime();
+        const writeClock = writeClockNow();
         const result = {
           status: "revoked",
           device: deviceStateRecord({
             ...target,
             state: "revoked",
-            revoked_at: writeTime,
+            revoked_at: writeClock.at,
             revoked_at_key_version: expectedVersion,
           }),
           keyState: keyStateWire({
             ...keyState,
             write_paused: 1,
             pending_cutover: 1,
-            updated_at: writeTime,
+            updated_at: writeClock.at,
           }),
           cutover: null,
         };
@@ -3170,7 +3308,7 @@ export function createE2eeTransactionRepository(
               operationId: revocationId,
               fingerprint,
               result,
-              current: writeTime,
+              current: writeClock.at,
             }),
             ledgerGuardStatement(documentId),
             ...revocationStatements({
@@ -3179,7 +3317,7 @@ export function createE2eeTransactionRepository(
               deviceId,
               expectedVersion,
               acknowledge,
-              at: writeTime,
+              at: writeClock.at,
             }),
             db
               .prepare(
@@ -3187,7 +3325,7 @@ export function createE2eeTransactionRepository(
               )
               .bind(
                 documentId,
-                writeTime,
+                writeClock.at,
                 expectedVersion,
                 expectedRotationId,
                 expectedRosterBytes,
@@ -3247,37 +3385,6 @@ export function createE2eeTransactionRepository(
         account: documentId,
       });
       await assertRotationSpacing({ documentId, expectedVersion, current });
-      const writeTime = currentTime();
-      const rotation = rotationResult({
-        keyState,
-        nextVersion,
-        nextRotationId,
-        rosterBytes,
-        shareCount: input.survivors.length,
-        wraps: cutover.wraps,
-        memberships: cutover.memberships,
-        confirmations: cutover.confirmations,
-        transition: cutover.transition,
-        current: writeTime,
-      });
-      const result = {
-        status: "revoked",
-        device: deviceStateRecord({
-          ...target,
-          state: "revoked",
-          revoked_at: writeTime,
-          revoked_at_key_version: expectedVersion,
-        }),
-        keyState: rotation.keyState,
-        epoch: rotation.epoch,
-        cutover: {
-          rotationId: nextRotationId,
-          wraps: cutover.wraps,
-          memberships: cutover.memberships,
-          confirmations: cutover.confirmations,
-          transition: cutover.transition,
-        },
-      };
       const rotationFingerprint = await requestFingerprint(
         rotationRequestIdentity({
           callerDeviceId: cutover.callerDeviceId,
@@ -3293,10 +3400,43 @@ export function createE2eeTransactionRepository(
           transition: cutover.transition,
         }),
       );
+      // The fingerprint is the last asynchronous preflight step, so the write
+      // boundary samples after it.
+      const writeClock = writeClockNow();
+      const rotation = rotationResult({
+        keyState,
+        nextVersion,
+        nextRotationId,
+        rosterBytes,
+        shareCount: input.survivors.length,
+        wraps: cutover.wraps,
+        memberships: cutover.memberships,
+        confirmations: cutover.confirmations,
+        transition: cutover.transition,
+        current: writeClock.at,
+      });
+      const result = {
+        status: "revoked",
+        device: deviceStateRecord({
+          ...target,
+          state: "revoked",
+          revoked_at: writeClock.at,
+          revoked_at_key_version: expectedVersion,
+        }),
+        keyState: rotation.keyState,
+        epoch: rotation.epoch,
+        cutover: {
+          rotationId: nextRotationId,
+          wraps: cutover.wraps,
+          memberships: cutover.memberships,
+          confirmations: cutover.confirmations,
+          transition: cutover.transition,
+        },
+      };
       const built = buildRotationStatements({
         ownerId,
         documentId,
-        current: writeTime,
+        current: writeClock.at,
         expectedVersion,
         expectedRotationId,
         expectedRosterBytes,
@@ -3329,20 +3469,32 @@ export function createE2eeTransactionRepository(
           deviceId,
           expectedVersion,
           acknowledge,
-          at: writeTime,
+          at: writeClock.at,
         }),
         fromRosterIds: roster.map((record) => record.device_id),
       });
       try {
         await db.batch(built.statements);
       } catch (error) {
+        // The cutover caller is gated before the lost-batch read-back, and a
+        // different operation identifier that lost to a completed cutover is a
+        // target-state conflict rather than a stale-epoch rotation conflict.
+        const caller = await requireRotationCaller({
+          ownerId,
+          documentId,
+          deviceId: cutover.callerDeviceId,
+        });
         const retry = await exactLedgerRetry({
           documentId,
           kind: "revocation",
           operationId: revocationId,
           fingerprint,
+          keyState: caller.keyState,
         });
         if (retry) return retry;
+        const targetAfter = await deviceRow(ownerId, deviceId);
+        if (targetAfter?.state === "revoked")
+          throw conflict("roster_mismatch", keyStateWire(caller.keyState));
         throw await diagnoseRotationFailure({
           documentId,
           expectedVersion,
