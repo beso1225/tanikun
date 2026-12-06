@@ -570,6 +570,33 @@ describe("Phase 6 key-state routes", () => {
     });
   });
 
+  it("limits epoch-1 initialization to five attempts per account per hour", async () => {
+    const alice = await registerAccount({ idFill: 0x30 });
+    await seedAccountDocument(alice);
+    const credential = await seedDevice(alice, deviceA, 0xf1);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const conflict = await call(alice, {
+        method: "POST",
+        body: epochOneBody({ cutoff: 9 }),
+        device: credential.credential,
+      });
+      expect(conflict.status).toBe(409);
+      expect((await conflict.json()).error.code).toBe("cutoff_conflict");
+    }
+    const limited = await call(alice, {
+      method: "POST",
+      body: epochOneBody({ cutoff: 9 }),
+      device: credential.credential,
+    });
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("Retry-After")).toMatch(/^[0-9]+$/u);
+    expect(await limited.json()).toEqual({ error: { code: "rate_limited" } });
+    expect(
+      (await queryFirst("SELECT COUNT(*) AS count FROM document_key_state"))
+        .count,
+    ).toBe(0);
+  });
+
   it("closes the route with an indistinguishable 404 when the Phase 6 gate is off", async () => {
     const alice = await registerAccount({ idFill: 0x2c });
     await seedAccountDocument(alice);
