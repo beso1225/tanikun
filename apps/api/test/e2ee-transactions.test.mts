@@ -1,6 +1,12 @@
 import { applyD1Migrations, env, reset } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 
+import contractFixture from "../../../docs/contracts/e2ee-v1.json";
+import {
+  encodeBase64Url,
+  encodeGrantManifest,
+  encodeRoster,
+} from "../../../packages/sync-contract/e2ee.mjs";
 import { createAuthRateLimiter } from "../rate-limits/limiter.mjs";
 import { E2EE_RATE_LIMIT_POLICIES } from "../rate-limits/policy.mjs";
 import { createSessionChangeRepository } from "../repositories/changes.mjs";
@@ -21,7 +27,6 @@ import {
   deviceRow,
   digestText,
   documentId,
-  fixture,
   foreignDocumentId,
   foreignOwnerId,
   hexId,
@@ -33,14 +38,13 @@ import {
   seedAccountAndDocument,
 } from "./e2ee-fixtures.mts";
 
-const encoder = new TextEncoder();
-const pairingIdTwo = fixture.identifiers.pairing_id_two;
+const pairingIdTwo = contractFixture.identifiers.pairing_id_two;
 const pairingIdThree = b64url(bytes(0xc0, 16));
 const pairingIdFour = b64url(bytes(0xc1, 16));
-const grantId = b64url(bytes(0x44, 16));
-const rotationIdOne = fixture.identifiers.rotation_id;
+const rotationIdOne = contractFixture.identifiers.rotation_id;
 const rotationIdTwo = b64url(bytes(0xc5, 16));
 const rotationIdThree = b64url(bytes(0xc6, 16));
+const sessionDigest = bytes(0xd1, 32);
 
 function limiter(at = NOW) {
   return createAuthRateLimiter({
@@ -63,11 +67,34 @@ async function context(at = NOW) {
   };
 }
 
-async function seedEpochOne({ device = deviceB } = {}) {
-  await seedAccountAndDocument({ noneRows: 3, lastSeq: 3 });
-  await createDevice({ device: deviceA });
-  await initializeEpochOne({ cutoff: 3 });
-  if (device) await createDevice({ device });
+function repositoryFor(db, at = NOW) {
+  return createE2eeTransactionRepository(db, {
+    now: () => at,
+    rateLimit: async () => {},
+  });
+}
+
+async function sha256(value) {
+  const hash = await crypto.subtle.digest("SHA-256", value);
+  return encodeBase64Url(new Uint8Array(hash));
+}
+
+function blobText(value) {
+  return b64url(new Uint8Array(value));
+}
+
+async function rosterHashOf(keyVersion, members) {
+  return sha256(
+    encodeRoster({
+      document_id: documentId,
+      key_version: keyVersion,
+      members: members.map((record) => ({
+        device_id: record.device_id,
+        public_key: record.public_key,
+        mac: record.mac,
+      })),
+    }),
+  );
 }
 
 async function liveKeyState() {
@@ -106,13 +133,45 @@ async function rows(sql, ...binds) {
   ).results;
 }
 
-function blobText(value) {
-  return b64url(new Uint8Array(value));
-}
-
 const commitment = (fill) => b64url(bytes(fill, 32));
 const nonce = (fill) => b64url(bytes(fill, 32));
 const mac = (fill) => b64url(bytes(fill, 32));
+
+async function resetDatabase() {
+  await reset();
+  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+}
+
+async function seedSession({
+  digest = sessionDigest,
+  revokedAt = null,
+  owner = ownerId,
+  expiresAt = NOW + 43_200_000,
+  idleExpiresAt = NOW + 1_800_000,
+} = {}) {
+  await insertRow("sessions", {
+    digest,
+    user_id: owner,
+    csrf_digest: bytes(0xd2, 32),
+    created_at: NOW,
+    last_seen_at: NOW,
+    expires_at: expiresAt,
+    idle_expires_at: idleExpiresAt,
+    recent_auth_at: null,
+    revoked_at: revokedAt,
+    revoke_reason: revokedAt === null ? null : "logout",
+  });
+}
+
+async function seedEpochOne({ device = deviceB } = {}) {
+  await seedAccountAndDocument({ noneRows: 3, lastSeq: 3 });
+  await createDevice({ device: deviceA });
+  const membership = membershipFor(deviceA);
+  const rosterHash = await rosterHashOf(1, [membership]);
+  await initializeEpochOne({ cutoff: 3, rosterHash });
+  await seedSession();
+  if (device) await createDevice({ device });
+}
 
 async function reserve(repository, pairing = pairingId, device = deviceB) {
   return repository.reservePairing({
@@ -123,92 +182,71 @@ async function reserve(repository, pairing = pairingId, device = deviceB) {
   });
 }
 
-async function commitBoth(repository, pairing = pairingId) {
+async function commitBoth(repository, pairing = pairingId, round = 1) {
   await repository.commitPairing({
     ownerId,
     documentId,
     pairingId: pairing,
-    expectedRound: 1,
+    expectedRound: round,
     deviceId: deviceB.device_id,
-    commitment: commitment(0x11),
+    commitment: commitment(0x10 + round),
   });
   await repository.commitPairing({
     ownerId,
     documentId,
     pairingId: pairing,
-    expectedRound: 1,
+    expectedRound: round,
     deviceId: deviceA.device_id,
-    commitment: commitment(0x12),
+    commitment: commitment(0x20 + round),
   });
 }
 
-async function revealBoth(repository, pairing = pairingId) {
+async function revealBoth(repository, pairing = pairingId, round = 1) {
   await repository.revealPairing({
     ownerId,
     documentId,
     pairingId: pairing,
-    expectedRound: 1,
+    expectedRound: round,
     deviceId: deviceB.device_id,
-    nonce: nonce(0x21),
-    revealMac: mac(0x22),
+    nonce: nonce(0x30 + round),
+    revealMac: mac(0x40 + round),
   });
   await repository.revealPairing({
     ownerId,
     documentId,
     pairingId: pairing,
-    expectedRound: 1,
+    expectedRound: round,
     deviceId: deviceA.device_id,
-    nonce: nonce(0x23),
-    revealMac: mac(0x24),
+    nonce: nonce(0x50 + round),
+    revealMac: mac(0x60 + round),
   });
 }
 
-async function revealedPairing(repository, pairing = pairingId) {
+async function revealedPairing(repository, pairing = pairingId, round = 1) {
   await reserve(repository, pairing);
-  await commitBoth(repository, pairing);
-  await revealBoth(repository, pairing);
+  await commitBoth(repository, pairing, round);
+  await revealBoth(repository, pairing, round);
 }
 
-function enrollmentWrap({
-  version,
+// Builds a parsed canonical grant manifest from the live committed base epoch.
+// The encoder is the single source of the record layout, so a test that stages
+// a manifest stages exactly the records the server will validate and store.
+let grantSerial = 0;
+
+async function grantFixture({
+  grantId: requestedGrantId = null,
   newDevice = deviceB,
   trusted = deviceA,
   pairing = pairingId,
-}) {
-  return {
-    document_id: documentId,
-    key_version: version,
-    device_id: newDevice.device_id,
-    wrap_algorithm: "AES-256-GCM",
-    suite: "P-256/HKDF-SHA-256/AES-256-GCM",
-    context: "enrollment",
-    sender_device_id: trusted.device_id,
-    sender_public_key: trusted.public_key,
-    recipient_device_id: newDevice.device_id,
-    recipient_public_key: newDevice.public_key,
-    ephemeral_public_key: fixture.identifiers.ephemeral_enrollment,
-    hkdf_salt: digestText(0x41),
-    nonce: b64url(bytes(0x42 + version, 12)),
-    wrapped_key: b64url(bytes(0x50 + version, 48)),
-    pairing_id: pairing,
-    sas_transcript_binding: digestText(0x43),
-  };
-}
-
-// Builds the frozen grant's parsed record sets from the live base epoch. The
-// proposed set adds exactly one enrolled membership for the new device and one
-// re-issued confirmation per proposed member under the proposed roster hash.
-async function enrollmentGrant({
-  newDevice = deviceB,
-  trusted = deviceA,
-  pairing = pairingId,
-  proposedRosterHash = digestText(0x33),
+  round = 1,
+  sasBinding = digestText(0x43),
+  proposedRosterHash = null,
+  manifestMac = mac(0x36),
+  wrapOverrides = {},
+  membershipOverrides = {},
 } = {}) {
   const keyState = await liveKeyState();
   const baseVersion = keyState.active_key_version;
-  const baseRosterHash = blobText(keyState.roster_hash);
-  const cutoff = keyState.plaintext_cutoff_seq;
-  const prefixDigest = blobText(keyState.plaintext_prefix_digest);
   const sideRecords = createE2eeSideRecordRepository(env.DB, {
     now: () => NOW,
   });
@@ -222,20 +260,28 @@ async function enrollmentGrant({
     documentId,
     baseVersion,
   );
+  const baseRosterHash = blobText(keyState.roster_hash);
+  const cutoff = keyState.plaintext_cutoff_seq;
+  const prefixDigest = blobText(keyState.plaintext_prefix_digest);
   const memberships = [
     ...baseMemberships,
-    membershipFor(newDevice, {
-      key_version: baseVersion,
-      role: "enrolled",
-      approver_device_id: trusted.device_id,
-      pairing_id: pairing,
-      mac: mac(0x61),
-    }),
-  ];
+    {
+      ...membershipFor(newDevice, {
+        key_version: baseVersion,
+        role: "enrolled",
+        approver_device_id: trusted.device_id,
+        pairing_id: pairing,
+        mac: mac(0x61),
+      }),
+      ...membershipOverrides.enrolled,
+    },
+  ].toSorted((left, right) => (left.device_id < right.device_id ? -1 : 1));
+  const proposedHash =
+    proposedRosterHash ?? (await rosterHashOf(baseVersion, memberships));
   const confirmations = memberships.map((record, index) =>
     confirmationFor(record, {
       keyVersion: baseVersion,
-      rosterHash: proposedRosterHash,
+      rosterHash: proposedHash,
       cutoff,
       prefixDigest,
       context: "enrollment",
@@ -244,51 +290,95 @@ async function enrollmentGrant({
   );
   const wraps = [];
   for (let version = 1; version <= baseVersion; version += 1) {
-    wraps.push(enrollmentWrap({ version, newDevice, trusted, pairing }));
+    wraps.push({
+      key_version: version,
+      ephemeral_public_key: contractFixture.identifiers.ephemeral_enrollment,
+      hkdf_salt: digestText(0x41),
+      nonce: b64url(bytes(0x42 + version, 12)),
+      wrapped_key: wrapOverrides[version] ?? b64url(bytes(0x50 + version, 48)),
+    });
   }
-  return {
-    baseKeyVersion: baseVersion,
-    baseRotationId: keyState.rotation_id,
-    baseRosterHash,
-    proposedRosterHash,
-    manifest: encoder.encode("fictional grant manifest"),
-    manifestMac: mac(0x36),
-    grantMac: mac(0x36),
-    proposedRoster: encoder.encode("fictional proposed roster"),
-    baseMemberships,
-    baseConfirmations,
+  const side = createE2eeSideRecordRepository(env.DB, { now: () => NOW });
+  const baseTransition =
+    baseVersion === 1
+      ? []
+      : await side.findTransition(ownerId, documentId, baseVersion);
+  const manifest = {
+    document_id: documentId,
+    pairing_id: pairing,
+    round,
+    base_key_version: baseVersion,
+    base_rotation_id: keyState.rotation_id,
+    base_roster_hash: baseRosterHash,
+    proposed_roster_hash: proposedHash,
+    new_device_id: newDevice.device_id,
+    new_public_key: newDevice.public_key,
+    trusted_device_id: trusted.device_id,
+    trusted_public_key: trusted.public_key,
+    sas_transcript_binding: sasBinding,
+    wraps,
     memberships,
     confirmations,
-    wraps,
+    base_memberships: baseMemberships,
+    base_confirmations: baseConfirmations,
+    base_transition: baseTransition,
+  };
+  const grantId =
+    requestedGrantId ?? b64url(bytes(0x44 + (grantSerial += 1), 16));
+  return {
+    grantId,
+    grant: { manifest, mac: manifestMac },
+    manifest,
+    manifestBytes: encodeGrantManifest(manifest),
+    proposedRosterBytes: encodeRoster({
+      document_id: documentId,
+      key_version: baseVersion,
+      members: memberships.map((record) => ({
+        device_id: record.device_id,
+        public_key: record.public_key,
+        mac: record.mac,
+      })),
+    }),
   };
 }
 
-function approve(repository, grant, pairing = pairingId) {
+function withManifest(fixture, mutate) {
+  const manifest = mutate(fixture.manifest);
+  return { ...fixture, manifest, grant: { manifest, mac: fixture.grant.mac } };
+}
+
+function approve(repository, fixture, { pairing = pairingId, round = 1 } = {}) {
   return repository.approvePairing({
     ownerId,
     documentId,
     pairingId: pairing,
-    expectedRound: 1,
+    expectedRound: round,
     deviceId: deviceA.device_id,
-    grantId,
-    ...grant,
+    grantId: fixture.grantId,
+    grant: fixture.grant,
   });
 }
 
 function activate(
   repository,
-  grant,
-  { pairing = pairingId, credentialDigest = bytes(9, 32) } = {},
+  fixture,
+  {
+    pairing = pairingId,
+    round = 1,
+    credentialDigest = bytes(9, 32),
+    session = sessionDigest,
+  } = {},
 ) {
   return repository.activateDeviceFromGrant({
     ownerId,
     documentId,
     pairingId: pairing,
-    expectedRound: 1,
+    expectedRound: round,
     deviceId: deviceB.device_id,
     credentialDigest,
-    grantId,
-    ...grant,
+    sessionDigest: session,
+    grantId: fixture.grantId,
+    grant: fixture.grant,
   });
 }
 
@@ -304,7 +394,7 @@ function rotationWrap({ version, recipient, caller, fill }) {
     sender_public_key: caller.public_key,
     recipient_device_id: recipient.device_id,
     recipient_public_key: recipient.public_key,
-    ephemeral_public_key: fixture.identifiers.ephemeral_rotation,
+    ephemeral_public_key: contractFixture.identifiers.ephemeral_rotation,
     hkdf_salt: digestText(0xb0 + fill),
     nonce: b64url(bytes(0xb1 + fill, 12)),
     wrapped_key: b64url(bytes(0xb2 + fill, 48)),
@@ -316,9 +406,12 @@ function rotationWrap({ version, recipient, caller, fill }) {
 async function rotationRequest({
   rotationId = rotationIdOne,
   survivors = [deviceA],
-  rosterHash = digestText(0x33),
+  rosterHash = null,
   caller = deviceA,
-  expectedRosterHash,
+  expectedRosterHash = null,
+  transformMembership = null,
+  transformConfirmation = null,
+  transformWrap = null,
 } = {}) {
   const keyState = await liveKeyState();
   const fromVersion = keyState.active_key_version;
@@ -326,47 +419,56 @@ async function rotationRequest({
   const fromRosterHash = expectedRosterHash ?? blobText(keyState.roster_hash);
   const cutoff = keyState.plaintext_cutoff_seq;
   const prefixDigest = blobText(keyState.plaintext_prefix_digest);
+  let memberships = survivors.map((device, index) =>
+    membershipFor(device, {
+      key_version: toVersion,
+      role: "rotation",
+      approver_device_id: caller.device_id,
+      pairing_id: "",
+      mac: mac(0x80 + index),
+    }),
+  );
+  if (transformMembership) memberships = memberships.map(transformMembership);
+  const proposedHash =
+    rosterHash ?? (await rosterHashOf(toVersion, memberships));
+  let confirmations = survivors.map((device, index) =>
+    confirmationFor(device, {
+      keyVersion: toVersion,
+      rosterHash: proposedHash,
+      cutoff,
+      prefixDigest,
+      context: "rotation",
+      mac: mac(0x90 + index),
+    }),
+  );
+  if (transformConfirmation)
+    confirmations = confirmations.map(transformConfirmation);
+  let wraps = survivors.map((device, index) =>
+    rotationWrap({
+      version: toVersion,
+      recipient: device,
+      caller,
+      fill: index,
+    }),
+  );
+  if (transformWrap) wraps = wraps.map(transformWrap);
   return {
     expectedActiveKeyVersion: fromVersion,
     expectedRotationId: keyState.rotation_id,
     expectedRosterHash: fromRosterHash,
     rotationId,
-    rosterHash,
+    rosterHash: proposedHash,
     survivors: survivors.map((device) => device.device_id),
-    wraps: survivors.map((device, index) =>
-      rotationWrap({
-        version: toVersion,
-        recipient: device,
-        caller,
-        fill: index,
-      }),
-    ),
-    memberships: survivors.map((device, index) =>
-      membershipFor(device, {
-        key_version: toVersion,
-        role: "rotation",
-        approver_device_id: caller.device_id,
-        pairing_id: "",
-        mac: mac(0x80 + index),
-      }),
-    ),
-    confirmations: survivors.map((device, index) =>
-      confirmationFor(device, {
-        keyVersion: toVersion,
-        rosterHash,
-        cutoff,
-        prefixDigest,
-        context: "rotation",
-        mac: mac(0x90 + index),
-      }),
-    ),
+    wraps,
+    memberships,
+    confirmations,
     transition: {
       document_id: documentId,
       from_key_version: fromVersion,
       to_key_version: toVersion,
       rotation_id: rotationId,
       roster_hash_from: fromRosterHash,
-      roster_hash_to: rosterHash,
+      roster_hash_to: proposedHash,
       successor_key_commitment: mac(0xa0),
       mac_from: mac(0xa1),
       mac_to: mac(0xa2),
@@ -383,19 +485,151 @@ function rotate(repository, request) {
   });
 }
 
-async function enrollSecondDevice(repository) {
-  await reserve(repository);
-  await commitBoth(repository);
-  await revealBoth(repository);
-  const grant = await enrollmentGrant();
-  await approve(repository, grant);
-  await activate(repository, grant);
-  return grant;
+async function enrollSecondDevice(repository = null) {
+  const target = repository ?? (await context()).repository;
+  await reserve(target);
+  await commitBoth(target);
+  await revealBoth(target);
+  const fixture = await grantFixture();
+  await approve(target, fixture);
+  await activate(target, fixture);
+  return fixture;
+}
+
+// A second independent D1 client over the same local database. `beforeBatch`
+// makes the competing write land between the caller's preflight and its batch;
+// `failAt` inserts a failing statement at that index of the batch, so the whole
+// atomic batch rolls back exactly as a real mid-batch failure would.
+function faultyDb({ beforeBatch = null, failAt = null } = {}) {
+  let calls = 0;
+  return {
+    prepare(sql) {
+      return env.DB.prepare(sql);
+    },
+    async batch(statements) {
+      calls += 1;
+      if (beforeBatch && calls === 1) await beforeBatch();
+      if (failAt === null) return env.DB.batch(statements);
+      const index = Math.min(failAt, statements.length);
+      return env.DB.batch([
+        ...statements.slice(0, index),
+        env.DB.prepare(
+          "INSERT INTO users (id, created_at) VALUES (NULL, NULL)",
+        ),
+        ...statements.slice(index),
+      ]);
+    },
+  };
+}
+
+async function transactionalState() {
+  const keyState = await liveKeyState();
+  return {
+    keyState: keyState && {
+      active_key_version: keyState.active_key_version,
+      rotation_id: keyState.rotation_id,
+      roster_hash: blobText(keyState.roster_hash),
+      roster_revision: keyState.roster_revision,
+      write_paused: keyState.write_paused,
+      pending_cutover: keyState.pending_cutover,
+    },
+    epochs: (
+      await rows(
+        "SELECT key_version, closed_at, share_count, roster_hash FROM document_epochs WHERE document_id = ?1 ORDER BY key_version",
+        documentId,
+      )
+    ).map((row) => ({
+      key_version: row.key_version,
+      closed_at: row.closed_at,
+      share_count: row.share_count,
+      roster_hash: blobText(row.roster_hash),
+    })),
+    devices: (
+      await rows(
+        "SELECT device_id, state, activated_at, revoked_at, revoked_at_key_version FROM devices WHERE owner_id = ?1 ORDER BY device_id",
+        ownerId,
+      )
+    ).map((row) => ({
+      device_id: row.device_id,
+      state: row.state,
+      activated_at: row.activated_at,
+      revoked_at: row.revoked_at,
+      revoked_at_key_version: row.revoked_at_key_version,
+    })),
+    counts: {
+      pairings: await countRows("pairings"),
+      snapshots: await countRows("pairing_grant_snapshots"),
+      memberships: await countRows("device_memberships"),
+      confirmations: await countRows("key_confirmations"),
+      envelopes: await countRows("device_key_envelopes"),
+      transitions: await countRows("epoch_transitions"),
+      ledger: await countRows("e2ee_operation_ledger"),
+    },
+  };
+}
+
+async function revokeDeviceRow(deviceId) {
+  await env.DB.prepare(
+    "UPDATE devices SET state = 'revoked', revoked_at = ?2, revoked_at_key_version = 1 WHERE device_id = ?1",
+  )
+    .bind(deviceId, NOW)
+    .run();
+}
+
+async function prepareApprovalRollback() {
+  await resetDatabase();
+  await seedEpochOne();
+  const repository = (await context()).repository;
+  await revealedPairing(repository);
+  const fixture = await grantFixture();
+  return { fixture, before: await transactionalState() };
+}
+
+async function prepareActivationRollback() {
+  await resetDatabase();
+  await seedEpochOne();
+  const repository = (await context()).repository;
+  await revealedPairing(repository);
+  const fixture = await grantFixture();
+  await approve(repository, fixture);
+  return { fixture, before: await transactionalState() };
+}
+
+async function prepareRotationRollback() {
+  await resetDatabase();
+  await seedEpochOne();
+  const repository = (await context()).repository;
+  const request = await rotationRequest();
+  return { repository, request, before: await transactionalState() };
+}
+
+async function preparePausedRevocationRollback() {
+  await resetDatabase();
+  await seedEpochOne();
+  const repository = (await context()).repository;
+  await enrollSecondDevice(repository);
+  const keyState = await liveKeyState();
+  const rosterHash = blobText(keyState.roster_hash);
+  return { repository, rosterHash, before: await transactionalState() };
+}
+
+async function prepareCutoverRevocationRollback() {
+  await resetDatabase();
+  await seedEpochOne();
+  const repository = (await context()).repository;
+  await enrollSecondDevice(repository);
+  const keyState = await liveKeyState();
+  const rosterHash = blobText(keyState.roster_hash);
+  const request = await rotationRequest({
+    rotationId: rotationIdOne,
+    survivors: [deviceA],
+    expectedRosterHash: rosterHash,
+  });
+  return { rosterHash, request, before: await transactionalState() };
 }
 
 beforeEach(async () => {
-  await reset();
-  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+  await resetDatabase();
 });
 
 describe("pairing state machine", () => {
@@ -441,7 +675,8 @@ describe("pairing state machine", () => {
       nonce: nonce(0x21),
       revealMac: mac(0x22),
     });
-    expect(firstReveal.pairing.state).toBe("revealed");
+    expect(firstReveal.pairing.state).toBe("trusted_committed");
+    expect(firstReveal.pairing.trustedNonce).toBeNull();
     const secondReveal = await repository.revealPairing({
       ownerId,
       documentId,
@@ -451,21 +686,24 @@ describe("pairing state machine", () => {
       nonce: nonce(0x23),
       revealMac: mac(0x24),
     });
+    expect(secondReveal.pairing.state).toBe("revealed");
     expect(secondReveal.pairing.trustedNonce).toBe(nonce(0x23));
 
-    const grant = await enrollmentGrant();
-    const approved = await approve(repository, grant);
+    const fixture = await grantFixture();
+    const approved = await approve(repository, fixture);
     expect(approved.status).toBe("approved");
     expect(approved.pairing.state).toBe("approved");
     expect(approved.snapshot.expiresAt).toBe(
       approved.pairing.expiresAt + 600_000,
     );
     expect(approved.epoch.shareCount).toBe(2);
-    const activated = await activate(repository, grant);
+    const activated = await activate(repository, fixture);
     expect(activated.status).toBe("activated");
     expect(activated.pairing.state).toBe("activated");
     expect(activated.device.state).toBe("active");
-    expect(activated.keyState.roster_hash).toBe(digestText(0x33));
+    expect(activated.keyState.roster_hash).toBe(
+      fixture.manifest.proposed_roster_hash,
+    );
     expect(activated.memberships).toHaveLength(2);
     expect(activated.confirmations).toHaveLength(2);
     expect(activated.wraps).toHaveLength(1);
@@ -508,7 +746,7 @@ describe("pairing state machine", () => {
     expect(expiredReveal).toMatchObject({ code: "pairing_expired" });
     expect((await pairingState(pairingIdTwo)).state).toBe("expired");
 
-    await reserve(early, pairingIdThree);
+    await revealedPairing(early, pairingIdThree);
     const expiredReject = await captureError(() =>
       late.rejectPairing({
         ownerId,
@@ -542,30 +780,31 @@ describe("pairing state machine", () => {
     const early = (await context(NOW)).repository;
     const late = (await context(NOW + 600_001)).repository;
     await revealedPairing(early, pairingId);
-    const unrevealedGrant = await enrollmentGrant();
+    const unrevealedFixture = await grantFixture();
     const expiredApprove = await captureError(() =>
-      approve(late, unrevealedGrant, pairingId),
+      approve(late, unrevealedFixture, { pairing: pairingId }),
     );
     expect(expiredApprove).toMatchObject({ code: "pairing_expired" });
 
     await revealedPairing(early, pairingIdTwo);
-    const grant = await enrollmentGrant({ pairing: pairingIdTwo });
-    await approve(early, grant, pairingIdTwo);
+    const fixture = await grantFixture({ pairing: pairingIdTwo });
+    await approve(early, fixture, { pairing: pairingIdTwo });
     const expiredActivate = await captureError(() =>
-      activate(late, grant, { pairing: pairingIdTwo }),
+      activate(late, fixture, { pairing: pairingIdTwo }),
     );
     expect(expiredActivate).toMatchObject({ code: "pairing_expired" });
     expect((await deviceBy(deviceB.device_id)).state).toBe("pending");
     expect(await countRows("device_memberships")).toBe(1);
   });
 
-  it("fences a stale expected round on commit, reveal, and approval", async () => {
+  it("fences a stale expected round before writing an expiration transition", async () => {
     await seedEpochOne();
-    const { repository } = await context();
-    await revealedPairing(repository);
+    const early = (await context(NOW)).repository;
+    await revealedPairing(early);
     const before = await pairingState();
-    const staleCommit = await captureError(() =>
-      repository.commitPairing({
+    const staleAtExpiry = (await context(NOW + 600_001)).repository;
+    const stale = await captureError(() =>
+      staleAtExpiry.commitPairing({
         ownerId,
         documentId,
         pairingId,
@@ -574,9 +813,12 @@ describe("pairing state machine", () => {
         commitment: commitment(0x31),
       }),
     );
-    expect(staleCommit).toMatchObject({ code: "pairing_round_stale" });
+    expect(stale).toMatchObject({ code: "pairing_round_stale" });
+    expect(await pairingState()).toEqual(before);
+    expect((await pairingState()).state).toBe("revealed");
+
     const staleReveal = await captureError(() =>
-      repository.revealPairing({
+      early.revealPairing({
         ownerId,
         documentId,
         pairingId,
@@ -587,23 +829,14 @@ describe("pairing state machine", () => {
       }),
     );
     expect(staleReveal).toMatchObject({ code: "pairing_round_stale" });
-    const grant = await enrollmentGrant();
+    const fixture = await grantFixture();
     const staleApprove = await captureError(() =>
-      repository.approvePairing({
-        ownerId,
-        documentId,
-        pairingId,
-        expectedRound: 2,
-        deviceId: deviceA.device_id,
-        grantId,
-        ...grant,
-      }),
+      approve(early, fixture, { round: 2 }),
     );
     expect(staleApprove).toMatchObject({ code: "pairing_round_stale" });
     expect(await pairingState()).toEqual(before);
-    expect(before.state).toBe("revealed");
-    expect(before.attempts).toBe(0);
     expect(await countRows("pairing_grant_snapshots")).toBe(0);
+    expect((await epochByVersion(1)).share_count).toBe(1);
   });
 
   it("returns the recorded reset for an exact reject retry before the stale fence", async () => {
@@ -662,7 +895,7 @@ describe("pairing state machine", () => {
   it("destroys the pairing on the third human rejection with its reject identity", async () => {
     await seedEpochOne();
     const { repository } = await context();
-    await revealedPairing(repository);
+    await revealedPairing(repository, pairingId, 1);
     const first = await repository.rejectPairing({
       ownerId,
       documentId,
@@ -672,6 +905,8 @@ describe("pairing state machine", () => {
       rejectId: b64url(bytes(0x58, 16)),
     });
     expect(first.pairing).toMatchObject({ round: 2, attempts: 1 });
+    await commitBoth(repository, pairingId, 2);
+    await revealBoth(repository, pairingId, 2);
     const second = await repository.rejectPairing({
       ownerId,
       documentId,
@@ -681,6 +916,8 @@ describe("pairing state machine", () => {
       rejectId: b64url(bytes(0x59, 16)),
     });
     expect(second.pairing).toMatchObject({ round: 3, attempts: 2 });
+    await commitBoth(repository, pairingId, 3);
+    await revealBoth(repository, pairingId, 3);
     const terminalId = b64url(bytes(0x5a, 16));
     const terminal = await captureError(() =>
       repository.rejectPairing({
@@ -713,6 +950,17 @@ describe("pairing state machine", () => {
       attempts: 3,
       terminalRejectId: terminalId,
     });
+    const wrongRound = await captureError(() =>
+      repository.rejectPairing({
+        ownerId,
+        documentId,
+        pairingId,
+        expectedRound: 2,
+        deviceId: deviceA.device_id,
+        rejectId: terminalId,
+      }),
+    );
+    expect(wrongRound).toMatchObject({ code: "pairing_round_stale" });
     const other = await captureError(() =>
       repository.rejectPairing({
         ownerId,
@@ -725,6 +973,69 @@ describe("pairing state machine", () => {
     );
     expect(other).toMatchObject({ code: "attempts_exceeded" });
     expect(await countRows("pairing_round_resets")).toBe(2);
+  });
+
+  it("returns the recorded reset when an exact duplicate loses the batch fence", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await revealedPairing(repository);
+    const rejectId = b64url(bytes(0x58, 16));
+    const args = {
+      ownerId,
+      documentId,
+      pairingId,
+      expectedRound: 1,
+      deviceId: deviceA.device_id,
+      rejectId,
+    };
+    const racing = repositoryFor(
+      faultyDb({
+        beforeBatch: async () => void (await repository.rejectPairing(args)),
+      }),
+    );
+    const loser = await racing.rejectPairing(args);
+    expect(loser.status).toBe("reset");
+    expect(loser.reset.rejectId).toBe(rejectId);
+    expect((await pairingState()).round).toBe(2);
+    expect(await countRows("pairing_round_resets")).toBe(1);
+  });
+
+  it("rejects a caller that is not the pinned trusted device before any read-back", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await revealedPairing(repository);
+    const rejectId = b64url(bytes(0x58, 16));
+    await repository.rejectPairing({
+      ownerId,
+      documentId,
+      pairingId,
+      expectedRound: 1,
+      deviceId: deviceA.device_id,
+      rejectId,
+    });
+    const newDeviceCaller = await captureError(() =>
+      repository.rejectPairing({
+        ownerId,
+        documentId,
+        pairingId,
+        expectedRound: 1,
+        deviceId: deviceB.device_id,
+        rejectId,
+      }),
+    );
+    expect(newDeviceCaller).toMatchObject({ code: "not_found" });
+    await createDevice({ device: deviceC, credentialDigest: bytes(0x9b, 32) });
+    const outsider = await captureError(() =>
+      repository.rejectPairing({
+        ownerId,
+        documentId,
+        pairingId,
+        expectedRound: 1,
+        deviceId: deviceC.device_id,
+        rejectId,
+      }),
+    );
+    expect(outsider).toMatchObject({ code: "not_found" });
   });
 
   it("cancels as canceled for a user action and failed for a cryptographic fault", async () => {
@@ -806,6 +1117,8 @@ describe("pairing state machine", () => {
       state: "reserved",
       round: 2,
       attempts: 1,
+      newCommitment: null,
+      newNonce: null,
     });
     expect(observed.lastReset).toEqual({
       fromRound: 1,
@@ -985,28 +1298,120 @@ describe("pairing state machine", () => {
     );
     expect(consumed).toMatchObject({ code: "pairing_replayed" });
   });
+
+  it("refuses approval and rejection until both peers reveal", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await reserve(repository);
+    await commitBoth(repository);
+    const fixture = await grantFixture();
+    const noRevealApprove = await captureError(() =>
+      approve(repository, fixture),
+    );
+    expect(noRevealApprove).toMatchObject({ code: "malformed_request" });
+    const noRevealReject = await captureError(() =>
+      repository.rejectPairing({
+        ownerId,
+        documentId,
+        pairingId,
+        expectedRound: 1,
+        deviceId: deviceA.device_id,
+        rejectId: b64url(bytes(0x58, 16)),
+      }),
+    );
+    expect(noRevealReject).toMatchObject({ code: "malformed_request" });
+
+    await repository.revealPairing({
+      ownerId,
+      documentId,
+      pairingId,
+      expectedRound: 1,
+      deviceId: deviceB.device_id,
+      nonce: nonce(0x21),
+      revealMac: mac(0x22),
+    });
+    const oneRevealApprove = await captureError(() =>
+      approve(repository, fixture),
+    );
+    expect(oneRevealApprove).toMatchObject({ code: "malformed_request" });
+    const oneRevealReject = await captureError(() =>
+      repository.rejectPairing({
+        ownerId,
+        documentId,
+        pairingId,
+        expectedRound: 1,
+        deviceId: deviceA.device_id,
+        rejectId: b64url(bytes(0x58, 16)),
+      }),
+    );
+    expect(oneRevealReject).toMatchObject({ code: "malformed_request" });
+    expect(await pairingState()).toMatchObject({
+      state: "trusted_committed",
+      attempts: 0,
+    });
+    expect(await countRows("pairing_grant_snapshots")).toBe(0);
+    expect(await countRows("pairing_round_resets")).toBe(0);
+  });
+
+  it("completes the reveal from either order and approves only after both", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await reserve(repository);
+    await commitBoth(repository);
+    const results = await Promise.all([
+      repository.revealPairing({
+        ownerId,
+        documentId,
+        pairingId,
+        expectedRound: 1,
+        deviceId: deviceA.device_id,
+        nonce: nonce(0x23),
+        revealMac: mac(0x24),
+      }),
+      repository.revealPairing({
+        ownerId,
+        documentId,
+        pairingId,
+        expectedRound: 1,
+        deviceId: deviceB.device_id,
+        nonce: nonce(0x21),
+        revealMac: mac(0x22),
+      }),
+    ]);
+    expect(results).toHaveLength(2);
+    const state = await pairingState();
+    expect(state.state).toBe("revealed");
+    expect(state.new_nonce).not.toBeNull();
+    expect(state.trusted_nonce).not.toBeNull();
+    const fixture = await grantFixture();
+    const approved = await approve(repository, fixture);
+    expect(approved.status).toBe("approved");
+  });
 });
 
 describe("approval staging", () => {
-  it("stages one immutable snapshot and one share, and an exact retry spends nothing", async () => {
+  it("stores the canonical manifest and one share, and an exact retry spends nothing", async () => {
     await seedEpochOne();
     const { repository } = await context();
     await revealedPairing(repository);
-    const grant = await enrollmentGrant();
-    const approved = await approve(repository, grant);
+    const fixture = await grantFixture();
+    const approved = await approve(repository, fixture);
     expect(approved.status).toBe("approved");
     expect(approved.snapshot).toMatchObject({
-      grantId,
+      grantId: fixture.grantId,
       pairingId,
       baseKeyVersion: 1,
       baseRotationId: "",
       manifestMac: mac(0x36),
     });
-    expect(new TextDecoder().decode(approved.snapshot.manifest)).toBe(
-      "fictional grant manifest",
+    expect(blobText(approved.snapshot.manifest)).toBe(
+      b64url(fixture.manifestBytes),
+    );
+    expect(blobText(approved.snapshot.proposedRoster)).toBe(
+      b64url(fixture.proposedRosterBytes),
     );
     expect(approved.epoch.shareCount).toBe(2);
-    const retry = await approve(repository, grant);
+    const retry = await approve(repository, fixture);
     expect(retry.status).toBe("read_back");
     expect(retry.snapshot).toEqual(approved.snapshot);
     expect((await epochByVersion(1)).share_count).toBe(2);
@@ -1014,43 +1419,132 @@ describe("approval staging", () => {
     expect((await pairingState()).state).toBe("approved");
     const different = await captureError(() =>
       approve(repository, {
-        ...grant,
-        manifestMac: mac(0x37),
-        grantMac: mac(0x37),
+        ...fixture,
+        grant: { manifest: fixture.manifest, mac: mac(0x37) },
       }),
     );
     expect(different).toMatchObject({ code: "key_state_conflict" });
     expect((await epochByVersion(1)).share_count).toBe(2);
   });
 
-  it("rejects a stale base with the current key state", async () => {
+  it("rejects a stale base and a manifest that disagrees with the pairing", async () => {
     await seedEpochOne();
     const { repository } = await context();
     await revealedPairing(repository);
-    const grant = await enrollmentGrant();
+    const fixture = await grantFixture();
     const stale = await captureError(() =>
-      approve(repository, { ...grant, baseRosterHash: digestText(0x44) }),
+      approve(
+        repository,
+        withManifest(fixture, (manifest) => ({
+          ...manifest,
+          base_roster_hash: digestText(0x44),
+          base_confirmations: manifest.base_confirmations.map((record) => ({
+            ...record,
+            roster_hash: digestText(0x44),
+          })),
+        })),
+      ),
     );
-    expect(stale).toMatchObject({ code: "key_state_conflict" });
-    expect(stale.keyState).toMatchObject({
-      active_key_version: 1,
-      roster_hash: digestText(0x11),
-    });
+    expect(stale).toMatchObject({ code: "malformed_request" });
     expect(await countRows("pairing_grant_snapshots")).toBe(0);
+
+    const wrongRound = await captureError(() =>
+      approve(
+        repository,
+        withManifest(fixture, (manifest) => ({ ...manifest, round: 2 })),
+      ),
+    );
+    expect(wrongRound).toMatchObject({ code: "malformed_request" });
+    const wrongPairing = await captureError(() =>
+      approve(
+        repository,
+        withManifest(fixture, (manifest) => ({
+          ...manifest,
+          pairing_id: pairingIdTwo,
+        })),
+      ),
+    );
+    expect(wrongPairing).toMatchObject({ code: "malformed_request" });
     expect((await pairingState()).state).toBe("revealed");
+    const approved = await approve(repository, fixture);
+    expect(approved.status).toBe("approved");
+  });
+
+  it("rejects a manifest whose records do not match the committed base", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await revealedPairing(repository);
+    const fixture = await grantFixture();
+    const wrongBaseMember = await captureError(() =>
+      approve(
+        repository,
+        withManifest(fixture, (manifest) => ({
+          ...manifest,
+          base_memberships: [
+            { ...manifest.base_memberships[0], mac: mac(0x99) },
+          ],
+          memberships: manifest.memberships.map((record) =>
+            record.device_id === manifest.base_memberships[0].device_id
+              ? { ...record, mac: mac(0x99) }
+              : record,
+          ),
+        })),
+      ),
+    );
+    expect(wrongBaseMember).toMatchObject({ code: "roster_mismatch" });
+    const wrongDigest = await captureError(() =>
+      approve(
+        repository,
+        withManifest(fixture, (manifest) => ({
+          ...manifest,
+          proposed_roster_hash: digestText(0x77),
+          confirmations: manifest.confirmations.map((record) => ({
+            ...record,
+            roster_hash: digestText(0x77),
+          })),
+        })),
+      ),
+    );
+    expect(wrongDigest).toMatchObject({ code: "roster_mismatch" });
+    expect(await countRows("pairing_grant_snapshots")).toBe(0);
+  });
+
+  it("rejects a mismatched sealed prefix", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await revealedPairing(repository);
+    const fixture = await grantFixture();
+    const wrongPrefix = await captureError(() =>
+      approve(
+        repository,
+        withManifest(fixture, (manifest) => ({
+          ...manifest,
+          base_confirmations: manifest.base_confirmations.map((record) => ({
+            ...record,
+            plaintext_prefix_digest: digestText(0x98),
+          })),
+          confirmations: manifest.confirmations.map((record) => ({
+            ...record,
+            plaintext_prefix_digest: digestText(0x98),
+          })),
+        })),
+      ),
+    );
+    expect(wrongPrefix).toMatchObject({ code: "roster_mismatch" });
+    expect(await countRows("pairing_grant_snapshots")).toBe(0);
   });
 
   it("fails approval while a cutover is pending and at the 64-share cap", async () => {
     await seedEpochOne();
     const { repository } = await context();
     await revealedPairing(repository);
-    const grant = await enrollmentGrant();
+    const fixture = await grantFixture();
     await env.DB.prepare(
       "UPDATE document_key_state SET write_paused = 1, pending_cutover = 1 WHERE document_id = ?1",
     )
       .bind(documentId)
       .run();
-    const paused = await captureError(() => approve(repository, grant));
+    const paused = await captureError(() => approve(repository, fixture));
     expect(paused).toMatchObject({ code: "write_paused" });
     await env.DB.prepare(
       "UPDATE document_key_state SET write_paused = 0, pending_cutover = 0 WHERE document_id = ?1",
@@ -1062,7 +1556,7 @@ describe("approval staging", () => {
     )
       .bind(documentId)
       .run();
-    const capped = await captureError(() => approve(repository, grant));
+    const capped = await captureError(() => approve(repository, fixture));
     expect(capped).toMatchObject({ code: "epoch_budget_exhausted" });
     expect(await countRows("pairing_grant_snapshots")).toBe(0);
   });
@@ -1071,10 +1565,10 @@ describe("approval staging", () => {
     await seedEpochOne();
     const { repository } = await context();
     await revealedPairing(repository);
-    const grant = await enrollmentGrant();
+    const fixture = await grantFixture();
     const results = await Promise.all([
-      approve(repository, grant),
-      approve(repository, grant),
+      approve(repository, fixture),
+      approve(repository, fixture),
     ]);
     expect(results.map((result) => result.status).toSorted()).toEqual([
       "approved",
@@ -1084,16 +1578,45 @@ describe("approval staging", () => {
     expect((await epochByVersion(1)).share_count).toBe(2);
     expect(await countRows("pairing_grant_snapshots")).toBe(1);
   });
+
+  it("gives a competing different grant key_state_conflict, never a false read-back", async () => {
+    await seedEpochOne();
+    const { rateLimit } = await context();
+    await revealedPairing((await context()).repository);
+    const grantA = await grantFixture();
+    const grantB = await grantFixture({
+      sasBinding: digestText(0x47),
+      manifestMac: mac(0x48),
+    });
+    const racing = repositoryFor(
+      faultyDb({
+        beforeBatch: async () => {
+          await approve(repositoryFor(env.DB), grantA);
+        },
+      }),
+    );
+    const lost = await captureError(() => approve(racing, grantB));
+    expect(lost).toMatchObject({ code: "key_state_conflict" });
+    expect(await countRows("pairing_grant_snapshots")).toBe(1);
+    expect((await epochByVersion(1)).share_count).toBe(2);
+    const stored = await env.DB.prepare(
+      "SELECT grant_id, manifest_mac FROM pairing_grant_snapshots WHERE pairing_id = ?1",
+    )
+      .bind(pairingId)
+      .first();
+    expect(blobText(stored.manifest_mac)).toBe(mac(0x36));
+    void rateLimit;
+  });
 });
 
 describe("activation", () => {
-  it("activates in one batch with membership, confirmation, wrap, and consumption", async () => {
+  it("activates in one batch from the canonical manifest", async () => {
     await seedEpochOne();
     const { repository } = await context();
     await revealedPairing(repository);
-    const grant = await enrollmentGrant();
-    await approve(repository, grant);
-    const activated = await activate(repository, grant);
+    const fixture = await grantFixture();
+    await approve(repository, fixture);
+    const activated = await activate(repository, fixture);
     expect(activated.status).toBe("activated");
     expect(activated.device).toMatchObject({
       deviceId: deviceB.device_id,
@@ -1101,13 +1624,12 @@ describe("activation", () => {
     });
     expect(activated.pairing.state).toBe("activated");
     const keyState = await liveKeyState();
-    expect(blobText(keyState.roster_hash)).toBe(digestText(0x33));
+    expect(blobText(keyState.roster_hash)).toBe(
+      fixture.manifest.proposed_roster_hash,
+    );
     expect(keyState.roster_revision).toBe(1);
     expect(keyState.write_paused).toBe(0);
     expect((await epochByVersion(1)).share_count).toBe(2);
-    expect(blobText((await epochByVersion(1)).roster_hash)).toBe(
-      digestText(0x33),
-    );
     const confirmations = await rows(
       "SELECT context, roster_hash FROM key_confirmations WHERE document_id = ?1 ORDER BY device_id",
       documentId,
@@ -1115,7 +1637,9 @@ describe("activation", () => {
     expect(confirmations).toHaveLength(2);
     for (const record of confirmations) {
       expect(record.context).toBe("enrollment");
-      expect(blobText(record.roster_hash)).toBe(digestText(0x33));
+      expect(blobText(record.roster_hash)).toBe(
+        fixture.manifest.proposed_roster_hash,
+      );
     }
     const wraps = await rows(
       "SELECT device_id FROM device_key_envelopes WHERE document_id = ?1 AND key_version = 1",
@@ -1126,14 +1650,14 @@ describe("activation", () => {
     );
   });
 
-  it("reads the committed activation back for an exact retry", async () => {
+  it("reads the committed activation back inside the snapshot window only", async () => {
     await seedEpochOne();
     const { repository } = await context();
     await revealedPairing(repository);
-    const grant = await enrollmentGrant();
-    await approve(repository, grant);
-    const activated = await activate(repository, grant);
-    const retry = await activate(repository, grant);
+    const fixture = await grantFixture();
+    await approve(repository, fixture);
+    const activated = await activate(repository, fixture);
+    const retry = await activate(repository, fixture);
     expect(retry.status).toBe("read_back");
     expect(retry.device).toEqual(activated.device);
     expect(retry.keyState).toEqual(activated.keyState);
@@ -1142,14 +1666,17 @@ describe("activation", () => {
     expect(await countRows("key_confirmations")).toBe(2);
     expect(await countRows("device_key_envelopes")).toBe(2);
     expect((await liveKeyState()).roster_revision).toBe(1);
+    const late = (await context(NOW + 1_200_001)).repository;
+    const bounded = await captureError(() => activate(late, fixture));
+    expect(bounded).toMatchObject({ code: "key_state_conflict" });
   });
 
   it("rolls the whole activation back on a failing step", async () => {
     await seedEpochOne();
     const { repository } = await context();
     await revealedPairing(repository);
-    const grant = await enrollmentGrant();
-    await approve(repository, grant);
+    const enrollment = await grantFixture();
+    await approve(repository, enrollment);
 
     await env.DB.prepare(
       "UPDATE devices SET state = 'revoked', revoked_at = ?2, revoked_at_key_version = 1 WHERE device_id = ?1",
@@ -1157,7 +1684,7 @@ describe("activation", () => {
       .bind(deviceA.device_id, NOW)
       .run();
     const revokedApprover = await captureError(() =>
-      activate(repository, grant),
+      activate(repository, enrollment),
     );
     expect(revokedApprover).toMatchObject({ code: "device_revoked" });
     await env.DB.prepare(
@@ -1182,8 +1709,10 @@ describe("activation", () => {
       recipient_public_key_x: deviceB.public_key.x,
       recipient_public_key_y: deviceB.public_key.y,
       ephemeral_public_key_crv: "P-256",
-      ephemeral_public_key_x: fixture.identifiers.ephemeral_enrollment.x,
-      ephemeral_public_key_y: fixture.identifiers.ephemeral_enrollment.y,
+      ephemeral_public_key_x:
+        contractFixture.identifiers.ephemeral_enrollment.x,
+      ephemeral_public_key_y:
+        contractFixture.identifiers.ephemeral_enrollment.y,
       hkdf_salt: bytes(0x61, 32),
       nonce: bytes(0x62, 12),
       wrapped_key: bytes(0x63, 48),
@@ -1192,74 +1721,46 @@ describe("activation", () => {
       created_at: NOW,
     });
     const conflictingWrap = await captureError(() =>
-      activate(repository, grant),
+      activate(repository, enrollment),
     );
     expect(conflictingWrap).toMatchObject({ code: "key_state_conflict" });
     expect(await countRows("device_memberships")).toBe(1);
     expect(await countRows("key_confirmations")).toBe(1);
     expect((await deviceBy(deviceB.device_id)).state).toBe("pending");
-    expect(blobText((await liveKeyState()).roster_hash)).toBe(digestText(0x11));
-    await env.DB.prepare(
-      "DELETE FROM device_key_envelopes WHERE document_id = ?1 AND device_id = ?2 AND key_version = 1 AND context = 'enrollment'",
-    )
-      .bind(documentId, deviceB.device_id)
-      .run();
-
-    await env.DB.prepare(
-      "UPDATE document_epochs SET closed_at = ?2 WHERE document_id = ?1 AND key_version = 1",
-    )
-      .bind(documentId, NOW)
-      .run();
-    const closedEpoch = await captureError(() => activate(repository, grant));
-    expect(closedEpoch).toMatchObject({ code: "key_state_conflict" });
-    expect(await countRows("device_memberships")).toBe(1);
-    expect((await deviceBy(deviceB.device_id)).state).toBe("pending");
+    const epochOne = await epochByVersion(1);
+    expect(blobText((await liveKeyState()).roster_hash)).toBe(
+      blobText(epochOne.roster_hash),
+    );
   });
 
-  it("loses an activation whose batch is beaten by a competing roster write", async () => {
+  it("rejects a substituted wrap under the stored grant identity", async () => {
     await seedEpochOne();
-    const { rateLimit } = await context();
-    const approved = (await context()).repository;
-    await revealedPairing(approved);
-    const grant = await enrollmentGrant();
-    await approve(approved, grant);
-    let injected = false;
-    const racingDb = {
-      prepare: (sql) => env.DB.prepare(sql),
-      batch: async (statements) => {
-        if (!injected) {
-          injected = true;
-          await env.DB.prepare(
-            "UPDATE document_key_state SET roster_hash = ?2, roster_revision = 1 WHERE document_id = ?1",
-          )
-            .bind(documentId, bytes(0x77, 32))
-            .run();
-        }
-        return env.DB.batch(statements);
-      },
-    };
-    const racing = createE2eeTransactionRepository(racingDb, {
-      now: () => NOW,
-      rateLimit: rateLimit.enforce,
+    const { repository } = await context();
+    await revealedPairing(repository);
+    const fixture = await grantFixture();
+    await approve(repository, fixture);
+    const substituted = await grantFixture({
+      wrapOverrides: { 1: b64url(bytes(0x77, 48)) },
     });
-    const lost = await captureError(() => activate(racing, grant));
-    expect(lost).toMatchObject({ code: "key_state_conflict" });
-    expect(lost.keyState.roster_hash).toBe(b64url(bytes(0x77, 32)));
+    const rejected = await captureError(() =>
+      activate(repository, substituted),
+    );
+    expect(rejected).toMatchObject({ code: "key_state_conflict" });
     expect(await countRows("device_memberships")).toBe(1);
-    expect(await countRows("key_confirmations")).toBe(1);
     expect((await deviceBy(deviceB.device_id)).state).toBe("pending");
-    expect((await pairingState()).state).toBe("approved");
+    const committed = await activate(repository, fixture);
+    expect(committed.status).toBe("activated");
   });
 
   it("loses a concurrent activation cleanly and keeps one committed winner", async () => {
     await seedEpochOne();
     const { repository } = await context();
     await revealedPairing(repository);
-    const grant = await enrollmentGrant();
-    await approve(repository, grant);
+    const fixture = await grantFixture();
+    await approve(repository, fixture);
     const results = await Promise.all([
-      activate(repository, grant),
-      activate(repository, grant),
+      activate(repository, fixture),
+      activate(repository, fixture),
     ]);
     expect(results.map((result) => result.status).toSorted()).toEqual([
       "activated",
@@ -1271,22 +1772,40 @@ describe("activation", () => {
     expect((await liveKeyState()).roster_revision).toBe(1);
   });
 
-  it("rejects a mismatched or expired device credential without writing", async () => {
+  it("rejects a mismatched or expired credential and a missing or revoked session", async () => {
     await seedEpochOne();
     const { repository } = await context();
     await revealedPairing(repository);
-    const grant = await enrollmentGrant();
-    await approve(repository, grant);
+    const fixture = await grantFixture();
+    await approve(repository, fixture);
     const mismatched = await captureError(() =>
-      activate(repository, grant, { credentialDigest: bytes(0x9c, 32) }),
+      activate(repository, fixture, { credentialDigest: bytes(0x9c, 32) }),
     );
     expect(mismatched).toMatchObject({ code: "device_session_invalid" });
+    const noSession = await captureError(() =>
+      activate(repository, fixture, { session: bytes(0xdd, 32) }),
+    );
+    expect(noSession).toMatchObject({ code: "unauthorized" });
+    await env.DB.prepare(
+      "UPDATE sessions SET revoked_at = ?2, revoke_reason = 'logout' WHERE digest = ?1",
+    )
+      .bind(sessionDigest, NOW)
+      .run();
+    const revokedSession = await captureError(() =>
+      activate(repository, fixture),
+    );
+    expect(revokedSession).toMatchObject({ code: "unauthorized" });
+    await env.DB.prepare(
+      "UPDATE sessions SET revoked_at = NULL, revoke_reason = NULL WHERE digest = ?1",
+    )
+      .bind(sessionDigest)
+      .run();
     await env.DB.prepare(
       "UPDATE devices SET credential_expires_at = ?2 WHERE device_id = ?1",
     )
       .bind(deviceB.device_id, NOW)
       .run();
-    const expired = await captureError(() => activate(repository, grant));
+    const expired = await captureError(() => activate(repository, fixture));
     expect(expired).toMatchObject({ code: "device_session_invalid" });
     expect(await countRows("device_memberships")).toBe(1);
     expect((await deviceBy(deviceB.device_id)).state).toBe("pending");
@@ -1296,25 +1815,170 @@ describe("activation", () => {
     await seedEpochOne();
     const { repository } = await context();
     await revealedPairing(repository);
-    const grant = await enrollmentGrant();
+    const fixture = await grantFixture();
     const beforeApproval = await captureError(() =>
-      activate(repository, grant),
+      activate(repository, fixture),
     );
     expect(beforeApproval).toMatchObject({ code: "device_pending" });
-    await approve(repository, grant);
+    await approve(repository, fixture);
     await env.DB.prepare(
       "UPDATE document_key_state SET write_paused = 1, pending_cutover = 1 WHERE document_id = ?1",
     )
       .bind(documentId)
       .run();
-    const paused = await captureError(() => activate(repository, grant));
+    const paused = await captureError(() => activate(repository, fixture));
     expect(paused).toMatchObject({ code: "write_paused" });
     expect(await countRows("device_memberships")).toBe(1);
+  });
+
+  it("enrolls after a rotation and leaves the historical epoch untouched", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const rotated = await rotate(
+      repository,
+      await rotationRequest({
+        rotationId: rotationIdOne,
+        survivors: [deviceA, deviceB],
+      }),
+    );
+    expect(rotated.status).toBe("committed");
+    const epochOneBefore = await epochByVersion(1);
+    const epochTwoBefore = await epochByVersion(2);
+    expect(epochOneBefore.share_count).toBe(2);
+    expect(epochTwoBefore.share_count).toBe(2);
+
+    await createDevice({ device: deviceC, credentialDigest: bytes(0xf1, 32) });
+    await reserve(repository, pairingIdTwo, deviceC);
+    await repository.commitPairing({
+      ownerId,
+      documentId,
+      pairingId: pairingIdTwo,
+      expectedRound: 1,
+      deviceId: deviceC.device_id,
+      commitment: commitment(0x71),
+    });
+    await repository.commitPairing({
+      ownerId,
+      documentId,
+      pairingId: pairingIdTwo,
+      expectedRound: 1,
+      deviceId: deviceA.device_id,
+      commitment: commitment(0x72),
+    });
+    await repository.revealPairing({
+      ownerId,
+      documentId,
+      pairingId: pairingIdTwo,
+      expectedRound: 1,
+      deviceId: deviceC.device_id,
+      nonce: nonce(0x73),
+      revealMac: mac(0x74),
+    });
+    await repository.revealPairing({
+      ownerId,
+      documentId,
+      pairingId: pairingIdTwo,
+      expectedRound: 1,
+      deviceId: deviceA.device_id,
+      nonce: nonce(0x75),
+      revealMac: mac(0x76),
+    });
+    const fixture = await grantFixture({
+      newDevice: deviceC,
+      pairing: pairingIdTwo,
+    });
+    expect(fixture.manifest.wraps.map((wrap) => wrap.key_version)).toEqual([
+      1, 2,
+    ]);
+    const approved = await approve(repository, fixture, {
+      pairing: pairingIdTwo,
+    });
+    expect(approved.pairing.state).toBe("approved");
+    const activated = await repository.activateDeviceFromGrant({
+      ownerId,
+      documentId,
+      pairingId: pairingIdTwo,
+      expectedRound: 1,
+      deviceId: deviceC.device_id,
+      credentialDigest: bytes(0xf1, 32),
+      sessionDigest: sessionDigest,
+      grantId: fixture.grantId,
+      grant: fixture.grant,
+    });
+    expect(activated.status).toBe("activated");
+    const wraps = await rows(
+      "SELECT key_version FROM device_key_envelopes WHERE document_id = ?1 AND device_id = ?2 ORDER BY key_version",
+      documentId,
+      deviceC.device_id,
+    );
+    expect(wraps.map((row) => row.key_version)).toEqual([1, 2]);
+    const epochOneAfter = await epochByVersion(1);
+    const epochTwoAfter = await epochByVersion(2);
+    expect(epochOneAfter).toEqual(epochOneBefore);
+    expect(epochTwoAfter.share_count).toBe(3);
+    expect(epochTwoAfter.closed_at).toBeNull();
+    const memberships = await rows(
+      "SELECT device_id FROM device_memberships WHERE document_id = ?1 AND key_version = 2 ORDER BY device_id",
+      documentId,
+    );
+    expect(memberships.map((row) => row.device_id).toSorted()).toEqual(
+      [deviceA.device_id, deviceB.device_id, deviceC.device_id].toSorted(),
+    );
+  });
+
+  it("fails closed when a preflight is overtaken by expiry or logout", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await revealedPairing(repository);
+    const fixture = await grantFixture();
+    await approve(repository, fixture);
+
+    // The request is admitted at NOW; the server clock has advanced past the
+    // pairing and snapshot deadlines by the time the batch is written.
+    let reads = 0;
+    const expiring = createE2eeTransactionRepository(faultyDb(), {
+      now: () => {
+        reads += 1;
+        return reads >= 2 ? NOW + 1_200_001 : NOW;
+      },
+      rateLimit: async () => {},
+    });
+    const expiredAtBatch = await captureError(() =>
+      activate(expiring, fixture),
+    );
+    expect(expiredAtBatch).toMatchObject({ code: "pairing_expired" });
+    expect(await countRows("device_memberships")).toBe(1);
+    expect((await deviceBy(deviceB.device_id)).state).toBe("pending");
+
+    await resetDatabase();
+    await seedEpochOne();
+    const second = (await context()).repository;
+    await revealedPairing(second);
+    const secondFixture = await grantFixture();
+    await approve(second, secondFixture);
+    const loggingOut = repositoryFor(
+      faultyDb({
+        beforeBatch: async () => {
+          await env.DB.prepare(
+            "UPDATE sessions SET revoked_at = ?2, revoke_reason = 'logout' WHERE digest = ?1",
+          )
+            .bind(sessionDigest, NOW)
+            .run();
+        },
+      }),
+    );
+    const loggedOutAtBatch = await captureError(() =>
+      activate(loggingOut, secondFixture),
+    );
+    expect(loggedOutAtBatch).toMatchObject({ code: "unauthorized" });
+    expect(await countRows("device_memberships")).toBe(1);
+    expect((await deviceBy(deviceB.device_id)).state).toBe("pending");
   });
 });
 
 describe("rotation", () => {
-  it("rotates the epoch atomically with one share per survivor", async () => {
+  it("rotates the epoch atomically with a canonical roster digest", async () => {
     await seedEpochOne();
     const { repository } = await context();
     const request = await rotationRequest();
@@ -1323,36 +1987,85 @@ describe("rotation", () => {
     expect(committed.keyState).toMatchObject({
       active_key_version: 2,
       rotation_id: rotationIdOne,
-      roster_hash: digestText(0x33),
       write_paused: false,
       pending_cutover: false,
     });
+    expect(committed.keyState.roster_hash).toBe(request.rosterHash);
     expect(committed.epoch).toMatchObject({
       keyVersion: 2,
       closedAt: null,
       shareCount: 1,
     });
-    expect(committed.wraps).toHaveLength(1);
-    expect(committed.memberships).toHaveLength(1);
-    expect(committed.confirmations).toHaveLength(1);
     const previous = await epochByVersion(1);
     expect(previous.closed_at).toBe(NOW);
-    expect(blobText(previous.roster_hash)).toBe(digestText(0x11));
     expect(await countRows("epoch_transitions")).toBe(1);
     expect((await liveKeyState()).roster_revision).toBe(1);
+    expect(await countRows("e2ee_operation_ledger")).toBe(1);
+    const transition = await env.DB.prepare(
+      "SELECT rotation_id, roster_hash_to FROM epoch_transitions WHERE document_id = ?1 AND to_key_version = 2",
+    )
+      .bind(documentId)
+      .first();
+    expect(transition.rotation_id).toBe(rotationIdOne);
+    expect(blobText(transition.roster_hash_to)).toBe(request.rosterHash);
   });
 
-  it("reads back an exact rotation_id retry and rejects regenerated records", async () => {
+  it("reads back an exact rotation_id retry after later roster growth", async () => {
     await seedEpochOne();
     const { repository } = await context();
+    await createDevice({ device: deviceC, credentialDigest: bytes(0xe1, 32) });
     const request = await rotationRequest();
     const committed = await rotate(repository, request);
+    await insertRow("device_memberships", {
+      document_id: documentId,
+      key_version: 2,
+      device_id: deviceC.device_id,
+      public_key_crv: "P-256",
+      public_key_x: deviceC.public_key.x,
+      public_key_y: deviceC.public_key.y,
+      role: "rotation",
+      approver_device_id: deviceA.device_id,
+      pairing_id: "",
+      mac: bytes(0x81, 32),
+      created_at: NOW,
+    });
     const retry = await rotate(repository, request);
     expect(retry.status).toBe("read_back");
     expect(retry.keyState).toEqual(committed.keyState);
     expect(retry.epoch).toEqual(committed.epoch);
-    expect(retry.wraps).toEqual(committed.wraps);
-    expect(await countRows("document_epochs")).toBe(2);
+    expect(retry.memberships).toEqual(committed.memberships);
+    expect(retry.memberships).toHaveLength(1);
+  });
+
+  it("reads back an exact rotation_id retry after a subsequent rotation", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const first = await rotationRequest({
+      rotationId: rotationIdOne,
+      survivors: [deviceA, deviceB],
+    });
+    const committed = await rotate(repository, first);
+    const later = (await context(NOW + 61_000)).repository;
+    const second = await rotationRequest({
+      rotationId: rotationIdTwo,
+      survivors: [deviceA, deviceB],
+    });
+    const next = await rotate(later, second);
+    expect(next.status).toBe("committed");
+    expect(next.keyState.active_key_version).toBe(3);
+    const retry = await rotate(later, first);
+    expect(retry.status).toBe("read_back");
+    expect(retry.keyState).toEqual(committed.keyState);
+    expect(retry.keyState.active_key_version).toBe(2);
+    expect(await countRows("document_epochs")).toBe(3);
+  });
+
+  it("rejects a reused rotation_id with regenerated records", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    const request = await rotationRequest();
+    await rotate(repository, request);
     const regenerated = await captureError(() =>
       rotate(repository, {
         ...request,
@@ -1368,39 +2081,8 @@ describe("rotation", () => {
     );
     expect(regenerated).toMatchObject({ code: "rotation_conflict" });
     expect(await countRows("device_key_envelopes")).toBe(2);
-  });
-
-  it("loses a rotation whose batch is beaten by a competing writer", async () => {
-    await seedEpochOne();
-    const { rateLimit } = await context();
-    let injected = false;
-    const racingDb = {
-      prepare: (sql) => env.DB.prepare(sql),
-      batch: async (statements) => {
-        if (!injected) {
-          injected = true;
-          await env.DB.prepare(
-            "UPDATE document_key_state SET active_key_version = 2, rotation_id = ?2 WHERE document_id = ?1",
-          )
-            .bind(documentId, rotationIdTwo)
-            .run();
-        }
-        return env.DB.batch(statements);
-      },
-    };
-    const racing = createE2eeTransactionRepository(racingDb, {
-      now: () => NOW,
-      rateLimit: rateLimit.enforce,
-    });
-    const request = await rotationRequest();
-    const lost = await captureError(() => rotate(racing, request));
-    expect(lost).toMatchObject({ code: "rotation_conflict" });
-    expect(lost.keyState).toMatchObject({
-      active_key_version: 2,
-      rotation_id: rotationIdTwo,
-    });
-    expect(await countRows("document_epochs")).toBe(1);
-    expect(await countRows("device_key_envelopes")).toBe(1);
+    const retry = await rotate(repository, request);
+    expect(retry.status).toBe("read_back");
   });
 
   it("races two rotations into one committed winner with a distinct conflict", async () => {
@@ -1471,16 +2153,74 @@ describe("rotation", () => {
       rotate(repository, inactiveRequest),
     );
     expect(inactive).toMatchObject({ code: "roster_mismatch" });
+    expect(await epochByVersion(2)).toBeNull();
+  });
 
-    const staleRosterRequest = await rotationRequest({
-      survivors: [deviceA],
-      expectedRosterHash: digestText(0x48),
+  it("rejects survivor records that do not match the pinned keys, prefix, or roster digest", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const keyState = await liveKeyState();
+    const expectedRosterHash = blobText(keyState.roster_hash);
+    const membershipRequest = await rotationRequest({
+      expectedRosterHash,
+      survivors: [deviceA, deviceB],
+      transformMembership: (record) =>
+        record.device_id === deviceB.device_id
+          ? { ...record, public_key: deviceC.public_key }
+          : record,
     });
-    const staleRoster = await captureError(() =>
-      rotate(repository, staleRosterRequest),
+    const mismatchedMembership = await captureError(() =>
+      rotate(repository, membershipRequest),
     );
-    expect(staleRoster).toMatchObject({ code: "roster_mismatch" });
-    expect(staleRoster.keyState).toMatchObject({ active_key_version: 1 });
+    expect(mismatchedMembership).toMatchObject({ code: "device_key_conflict" });
+    const wrapRequest = await rotationRequest({
+      expectedRosterHash,
+      survivors: [deviceA, deviceB],
+      transformWrap: (record) =>
+        record.device_id === deviceB.device_id
+          ? { ...record, recipient_public_key: deviceC.public_key }
+          : record,
+    });
+    const mismatchedWrap = await captureError(() =>
+      rotate(repository, wrapRequest),
+    );
+    expect(mismatchedWrap).toMatchObject({ code: "device_key_conflict" });
+    const confirmationRequest = await rotationRequest({
+      expectedRosterHash,
+      survivors: [deviceA, deviceB],
+      transformConfirmation: (record) =>
+        record.device_id === deviceB.device_id
+          ? { ...record, public_key: deviceC.public_key }
+          : record,
+    });
+    const mismatchedConfirmation = await captureError(() =>
+      rotate(repository, confirmationRequest),
+    );
+    expect(mismatchedConfirmation).toMatchObject({
+      code: "device_key_conflict",
+    });
+    const prefixRequest = await rotationRequest({
+      expectedRosterHash,
+      survivors: [deviceA, deviceB],
+      transformConfirmation: (record) => ({
+        ...record,
+        plaintext_prefix_digest: digestText(0x99),
+      }),
+    });
+    const wrongPrefix = await captureError(() =>
+      rotate(repository, prefixRequest),
+    );
+    expect(wrongPrefix).toMatchObject({ code: "malformed_request" });
+    const digestRequest = await rotationRequest({
+      expectedRosterHash,
+      survivors: [deviceA, deviceB],
+      rosterHash: digestText(0x77),
+    });
+    const wrongDigest = await captureError(() =>
+      rotate(repository, digestRequest),
+    );
+    expect(wrongDigest).toMatchObject({ code: "roster_mismatch" });
     expect(await epochByVersion(2)).toBeNull();
   });
 
@@ -1525,7 +2265,6 @@ describe("revocation", () => {
     const request = await rotationRequest({
       rotationId: rotationIdOne,
       survivors: [deviceA],
-      rosterHash: digestText(0x35),
       expectedRosterHash: rosterHash,
     });
     const revoked = await repository.revokeDevice({
@@ -1557,8 +2296,8 @@ describe("revocation", () => {
       active_key_version: 2,
       rotation_id: rotationIdOne,
       write_paused: false,
-      roster_hash: digestText(0x35),
     });
+    expect(revoked.cutover.rotationId).toBe(rotationIdOne);
     const targetWraps = await rows(
       "SELECT key_version FROM device_key_envelopes WHERE document_id = ?1 AND device_id = ?2",
       documentId,
@@ -1569,7 +2308,7 @@ describe("revocation", () => {
     expect((await epochByVersion(1)).closed_at).toBe(NOW);
   });
 
-  it("rejects a cutover that keeps the revoked target in the survivor set", async () => {
+  it("returns the committed cutover for an exact revocation retry", async () => {
     await seedEpochOne();
     const { repository } = await context();
     await enrollSecondDevice(repository);
@@ -1577,34 +2316,70 @@ describe("revocation", () => {
     const rosterHash = blobText(keyState.roster_hash);
     const request = await rotationRequest({
       rotationId: rotationIdOne,
-      survivors: [deviceA, deviceB],
-      rosterHash: digestText(0x35),
+      survivors: [deviceA],
       expectedRosterHash: rosterHash,
     });
-    const included = await captureError(() =>
+    const cutover = {
+      callerDeviceId: deviceA.device_id,
+      rotationId: rotationIdOne,
+      rosterHash: request.rosterHash,
+      survivors: request.survivors,
+      wraps: request.wraps,
+      memberships: request.memberships,
+      confirmations: request.confirmations,
+      transition: request.transition,
+    };
+    const revocationId = b64url(bytes(0x99, 16));
+    const revoked = await repository.revokeDevice({
+      ownerId,
+      documentId,
+      deviceId: deviceB.device_id,
+      revocationId,
+      expectedActiveKeyVersion: 1,
+      expectedRotationId: "",
+      expectedRosterHash: rosterHash,
+      cutover,
+    });
+    const retry = await repository.revokeDevice({
+      ownerId,
+      documentId,
+      deviceId: deviceB.device_id,
+      revocationId,
+      expectedActiveKeyVersion: 1,
+      expectedRotationId: "",
+      expectedRosterHash: rosterHash,
+      cutover,
+    });
+    expect(retry.status).toBe("read_back");
+    expect(retry.device).toEqual(revoked.device);
+    expect(retry.keyState).toEqual(revoked.keyState);
+    expect(retry.cutover).toEqual(revoked.cutover);
+    const altered = await captureError(() =>
       repository.revokeDevice({
         ownerId,
         documentId,
         deviceId: deviceB.device_id,
-        revocationId: b64url(bytes(0x99, 16)),
+        revocationId,
         expectedActiveKeyVersion: 1,
         expectedRotationId: "",
         expectedRosterHash: rosterHash,
-        cutover: {
-          callerDeviceId: deviceA.device_id,
-          rotationId: rotationIdOne,
-          rosterHash: request.rosterHash,
-          survivors: request.survivors,
-          wraps: request.wraps,
-          memberships: request.memberships,
-          confirmations: request.confirmations,
-          transition: request.transition,
-        },
+        cutover: { ...cutover, rotationId: rotationIdTwo },
       }),
     );
-    expect(included).toMatchObject({ code: "roster_mismatch" });
-    expect((await deviceBy(deviceB.device_id)).state).toBe("active");
-    expect(await countRows("document_epochs")).toBe(1);
+    expect(altered).toMatchObject({ code: "rotation_conflict" });
+    const differentId = await captureError(() =>
+      repository.revokeDevice({
+        ownerId,
+        documentId,
+        deviceId: deviceB.device_id,
+        revocationId: b64url(bytes(0x9a, 16)),
+        expectedActiveKeyVersion: 1,
+        expectedRotationId: "",
+        expectedRosterHash: rosterHash,
+        cutover,
+      }),
+    );
+    expect(differentId).toMatchObject({ code: "roster_mismatch" });
   });
 
   it("pauses writes in one batch and clears the pause only through rotation", async () => {
@@ -1617,7 +2392,7 @@ describe("revocation", () => {
       ownerId,
       documentId,
       deviceId: deviceB.device_id,
-      revocationId: b64url(bytes(0x9a, 16)),
+      revocationId: b64url(bytes(0x9b, 16)),
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
       expectedRosterHash: rosterHash,
@@ -1644,7 +2419,6 @@ describe("revocation", () => {
       repository,
       await rotationRequest({
         survivors: [deviceA],
-        rosterHash: digestText(0x36),
         expectedRosterHash: rosterHash,
       }),
     );
@@ -1666,7 +2440,7 @@ describe("revocation", () => {
         ownerId,
         documentId,
         deviceId: deviceA.device_id,
-        revocationId: b64url(bytes(0x9b, 16)),
+        revocationId: b64url(bytes(0x9c, 16)),
         expectedActiveKeyVersion: 1,
         expectedRotationId: "",
         expectedRosterHash: rosterHash,
@@ -1677,7 +2451,7 @@ describe("revocation", () => {
       ownerId,
       documentId,
       deviceId: deviceA.device_id,
-      revocationId: b64url(bytes(0x9b, 16)),
+      revocationId: b64url(bytes(0x9c, 16)),
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
       expectedRosterHash: rosterHash,
@@ -1691,37 +2465,86 @@ describe("revocation", () => {
     expect(await countRows("key_confirmations")).toBe(1);
     expect(await countRows("device_key_envelopes")).toBe(1);
     expect(await countRows("document_epochs")).toBe(1);
+    const retry = await repository.revokeDevice({
+      ownerId,
+      documentId,
+      deviceId: deviceA.device_id,
+      revocationId: b64url(bytes(0x9c, 16)),
+      expectedActiveKeyVersion: 1,
+      expectedRotationId: "",
+      expectedRosterHash: rosterHash,
+      acknowledgeUnrecoverable: true,
+    });
+    expect(retry.status).toBe("read_back");
+    expect(retry.device).toEqual(acknowledged.device);
+    expect(retry.keyState).toEqual(acknowledged.keyState);
   });
 
-  it("returns the committed result for a repeated revocation", async () => {
+  it("rejects a cutover that keeps the target or carries inconsistent records", async () => {
     await seedEpochOne();
     const { repository } = await context();
+    await enrollSecondDevice(repository);
     const keyState = await liveKeyState();
     const rosterHash = blobText(keyState.roster_hash);
-    await repository.revokeDevice({
+    const revocation = {
       ownerId,
       documentId,
-      deviceId: deviceA.device_id,
-      revocationId: b64url(bytes(0x9c, 16)),
+      deviceId: deviceB.device_id,
+      revocationId: b64url(bytes(0x9d, 16)),
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
       expectedRosterHash: rosterHash,
-      acknowledgeUnrecoverable: true,
-    });
-    const repeated = await repository.revokeDevice({
-      ownerId,
-      documentId,
-      deviceId: deviceA.device_id,
-      revocationId: b64url(bytes(0x9c, 16)),
-      expectedActiveKeyVersion: 1,
-      expectedRotationId: "",
+    };
+    const included = await rotationRequest({
+      rotationId: rotationIdOne,
+      survivors: [deviceA, deviceB],
       expectedRosterHash: rosterHash,
-      acknowledgeUnrecoverable: true,
     });
-    expect(repeated.status).toBe("read_back");
-    expect(repeated.device).toMatchObject({ state: "revoked" });
-    expect(repeated.keyState.write_paused).toBe(true);
+    const includedCutover = await captureError(() =>
+      repository.revokeDevice({
+        ...revocation,
+        cutover: {
+          callerDeviceId: deviceA.device_id,
+          rotationId: rotationIdOne,
+          rosterHash: included.rosterHash,
+          survivors: included.survivors,
+          wraps: included.wraps,
+          memberships: included.memberships,
+          confirmations: included.confirmations,
+          transition: included.transition,
+        },
+      }),
+    );
+    expect(includedCutover).toMatchObject({ code: "roster_mismatch" });
+
+    const mismatched = await rotationRequest({
+      rotationId: rotationIdTwo,
+      survivors: [deviceA],
+      expectedRosterHash: rosterHash,
+      transformWrap: (record) => ({
+        ...record,
+        recipient_public_key: deviceC.public_key,
+      }),
+    });
+    const mismatchedCutover = await captureError(() =>
+      repository.revokeDevice({
+        ...revocation,
+        cutover: {
+          callerDeviceId: deviceA.device_id,
+          rotationId: rotationIdTwo,
+          rosterHash: mismatched.rosterHash,
+          survivors: mismatched.survivors,
+          wraps: mismatched.wraps,
+          memberships: mismatched.memberships,
+          confirmations: mismatched.confirmations,
+          transition: mismatched.transition,
+        },
+      }),
+    );
+    expect(mismatchedCutover).toMatchObject({ code: "malformed_request" });
+    expect((await deviceBy(deviceB.device_id)).state).toBe("active");
     expect(await countRows("document_epochs")).toBe(1);
+    expect(await countRows("e2ee_operation_ledger")).toBe(0);
   });
 });
 
@@ -1816,8 +2639,9 @@ describe("isolation, caps, and rate limits", () => {
           expectedRound: 1,
           deviceId: foreignDevice.device_id,
           credentialDigest: bytes(0x9d, 32),
-          grantId,
-          grantMac: mac(0x36),
+          sessionDigest,
+          grantId: b64url(bytes(0x44, 16)),
+          grant: { manifest: {}, mac: mac(0x36) },
         }),
       () =>
         repository.cancelPairing({
@@ -1880,16 +2704,206 @@ describe("isolation, caps, and rate limits", () => {
     await seedEpochOne();
     const { repository, rateLimit } = await context();
     await revealedPairing(repository);
-    const grant = await enrollmentGrant();
+    const fixture = await grantFixture();
     for (let index = 0; index < 10; index += 1) {
       await rateLimit.enforce(
         [E2EE_RATE_LIMIT_POLICIES.pairingApprovalAccount],
         { account: ownerId },
       );
     }
-    const limited = await captureError(() => approve(repository, grant));
+    const limited = await captureError(() => approve(repository, fixture));
     expect(limited).toMatchObject({ code: "rate_limited" });
     expect(limited.retryAfter).toBeGreaterThan(0);
     expect(await countRows("pairing_grant_snapshots")).toBe(0);
+  });
+});
+
+describe("two independent D1 clients and per-step rollback", () => {
+  it("serializes two independent clients on one local database", async () => {
+    await seedEpochOne();
+    const first = (await context()).repository;
+    const second = repositoryFor(faultyDb());
+    await revealedPairing(first);
+    const fixture = await grantFixture();
+    const results = await Promise.all([
+      approve(first, fixture),
+      approve(second, fixture),
+    ]);
+    expect(results.map((result) => result.status).toSorted()).toEqual([
+      "approved",
+      "read_back",
+    ]);
+    expect((await epochByVersion(1)).share_count).toBe(2);
+    expect(await countRows("pairing_grant_snapshots")).toBe(1);
+
+    const activateFirst = (await context()).repository;
+    const activateSecond = repositoryFor(faultyDb());
+    const activations = await Promise.all([
+      activate(activateFirst, fixture),
+      activate(activateSecond, fixture),
+    ]);
+    expect(activations.map((result) => result.status).toSorted()).toEqual([
+      "activated",
+      "read_back",
+    ]);
+    expect(await countRows("device_memberships")).toBe(2);
+  });
+
+  it("rolls the whole approval back at every write boundary", async () => {
+    const first = await prepareApprovalRollback();
+    await approve(repositoryFor(env.DB), first.fixture);
+    for (let index = 0; index <= 6; index += 1) {
+      const state = await prepareApprovalRollback();
+      const error = await captureError(() =>
+        approve(repositoryFor(faultyDb({ failAt: index })), state.fixture),
+      );
+      expect(error.code).toEqual(expect.any(String));
+      expect(await transactionalState()).toEqual(state.before);
+    }
+  });
+
+  it("rolls the whole activation back at every write boundary", async () => {
+    const first = await prepareActivationRollback();
+    await activate(repositoryFor(env.DB), first.fixture);
+    for (let index = 0; index <= 24; index += 1) {
+      const state = await prepareActivationRollback();
+      const error = await captureError(() =>
+        activate(repositoryFor(faultyDb({ failAt: index })), state.fixture),
+      );
+      expect(error.code).toEqual(expect.any(String));
+      expect(await transactionalState()).toEqual(state.before);
+    }
+  });
+
+  it("rolls the whole rotation and both revocation paths back at every write boundary", async () => {
+    {
+      const first = await prepareRotationRollback();
+      await rotate(first.repository, first.request);
+    }
+    for (let index = 0; index <= 22; index += 1) {
+      const state = await prepareRotationRollback();
+      const error = await captureError(() =>
+        rotate(repositoryFor(faultyDb({ failAt: index })), state.request),
+      );
+      expect(error.code).toEqual(expect.any(String));
+      expect(await transactionalState()).toEqual(state.before);
+      expect(await countRows("e2ee_operation_ledger")).toBe(0);
+    }
+
+    {
+      const first = await preparePausedRevocationRollback();
+      await first.repository.revokeDevice({
+        ownerId,
+        documentId,
+        deviceId: deviceB.device_id,
+        revocationId: b64url(bytes(0x9e, 16)),
+        expectedActiveKeyVersion: 1,
+        expectedRotationId: "",
+        expectedRosterHash: first.rosterHash,
+      });
+    }
+    for (let index = 0; index <= 7; index += 1) {
+      const state = await preparePausedRevocationRollback();
+      const error = await captureError(() =>
+        repositoryFor(faultyDb({ failAt: index })).revokeDevice({
+          ownerId,
+          documentId,
+          deviceId: deviceB.device_id,
+          revocationId: b64url(bytes(0x9e, 16)),
+          expectedActiveKeyVersion: 1,
+          expectedRotationId: "",
+          expectedRosterHash: state.rosterHash,
+        }),
+      );
+      expect(error.code).toEqual(expect.any(String));
+      expect(await transactionalState()).toEqual(state.before);
+      expect(await countRows("e2ee_operation_ledger")).toBe(0);
+    }
+
+    {
+      const first = await prepareCutoverRevocationRollback();
+      await repositoryFor(env.DB).revokeDevice({
+        ownerId,
+        documentId,
+        deviceId: deviceB.device_id,
+        revocationId: b64url(bytes(0x9f, 16)),
+        expectedActiveKeyVersion: 1,
+        expectedRotationId: "",
+        expectedRosterHash: first.rosterHash,
+        cutover: {
+          callerDeviceId: deviceA.device_id,
+          rotationId: rotationIdOne,
+          rosterHash: first.request.rosterHash,
+          survivors: first.request.survivors,
+          wraps: first.request.wraps,
+          memberships: first.request.memberships,
+          confirmations: first.request.confirmations,
+          transition: first.request.transition,
+        },
+      });
+    }
+    for (let index = 0; index <= 24; index += 1) {
+      const state = await prepareCutoverRevocationRollback();
+      const error = await captureError(() =>
+        repositoryFor(faultyDb({ failAt: index })).revokeDevice({
+          ownerId,
+          documentId,
+          deviceId: deviceB.device_id,
+          revocationId: b64url(bytes(0x9f, 16)),
+          expectedActiveKeyVersion: 1,
+          expectedRotationId: "",
+          expectedRosterHash: state.rosterHash,
+          cutover: {
+            callerDeviceId: deviceA.device_id,
+            rotationId: rotationIdOne,
+            rosterHash: state.request.rosterHash,
+            survivors: state.request.survivors,
+            wraps: state.request.wraps,
+            memberships: state.request.memberships,
+            confirmations: state.request.confirmations,
+            transition: state.request.transition,
+          },
+        }),
+      );
+      expect(error.code).toEqual(expect.any(String));
+      expect(await transactionalState()).toEqual(state.before);
+      expect(await countRows("e2ee_operation_ledger")).toBe(0);
+    }
+  });
+
+  it("guards reveal and cancel against a participant revoked after admission", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await reserve(repository);
+    await commitBoth(repository);
+    const revealError = await captureError(() =>
+      repositoryFor(
+        faultyDb({ beforeBatch: () => revokeDeviceRow(deviceB.device_id) }),
+      ).revealPairing({
+        ownerId,
+        documentId,
+        pairingId,
+        expectedRound: 1,
+        deviceId: deviceB.device_id,
+        nonce: nonce(0x21),
+        revealMac: mac(0x22),
+      }),
+    );
+    expect(revealError).toMatchObject({ code: "device_revoked" });
+    expect((await pairingState()).new_nonce).toBeNull();
+    const cancelError = await captureError(() =>
+      repositoryFor(
+        faultyDb({ beforeBatch: () => revokeDeviceRow(deviceB.device_id) }),
+      ).cancelPairing({
+        ownerId,
+        documentId,
+        pairingId,
+        expectedRound: 1,
+        deviceId: deviceB.device_id,
+        reason: "user_cancel",
+      }),
+    );
+    expect(cancelError).toMatchObject({ code: "device_revoked" });
+    expect((await pairingState()).state).toBe("trusted_committed");
   });
 });

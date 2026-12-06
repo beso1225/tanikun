@@ -4,7 +4,9 @@
 // module is the only server-side owner of the pairing state machine and of the
 // atomic activation, rotation, and revocation batches. It stores public
 // ceremony values, ciphertext, and opaque MACs; it never decrypts a payload,
-// verifies an AEAD tag, derives a key, or recomputes a MAC.
+// verifies an AEAD tag, derives a key, or recomputes a MAC. It does compute the
+// public SHA-256 roster digest and request fingerprints that the contract makes
+// server-side obligations.
 //
 // Every conditional batch proves its own writes. A compare-and-set that loses,
 // an unexpected zero-row write, or a missing post-condition aborts the whole D1
@@ -13,21 +15,45 @@
 // mutation it checks because SQLite's `changes()` reports the previous
 // statement.
 //
+// The grant manifest is the single source of the enrollment records. Approval
+// validates the parsed manifest with the shared canonical encoder, binds its
+// header and entering transition to the pairing and the committed key state,
+// and stores the canonical bytes as the immutable snapshot. Activation requires
+// the submitted manifest to re-encode byte-for-byte to the stored snapshot and
+// materializes every membership, confirmation, and wrap from that manifest, so
+// a caller cannot commit a different record under the same grant identity.
+//
+// Rotation and revocation journal an immutable request fingerprint and the
+// committed response in `e2ee_operation_ledger`, keyed by document and
+// operation identifier. The operation identifier is therefore a durable
+// idempotency key even after a later enrollment changes the rows or a later
+// rotation closes the epoch, and it cannot be reused for a different body.
+//
 // Codes follow `docs/PHASE_6.md` exactly. The contract names a code for every
 // consumed or failed pairing state but not for a mutation that is simply early
 // (for example an approval before both reveals). Those are `malformed_request`:
 // the operation is not valid for the row's current live state, nothing changed,
-// and the client re-reads the pairing rather than retrying blindly.
+// and the client re-reads the pairing rather than retrying blindly. A reused
+// operation identifier with a different body is `rotation_conflict`, the
+// contract's rule for the same identifier carrying different records.
 //
 // The rate limiter is injected. #209 and #210 construct it with
 // `createConfiguredAuthRateLimiter`; this module never owns the
 // `AUTH_RATE_LIMIT_KEY`, and an absent limiter is a programming error rather
-// than an implicit exemption.
+// than an implicit exemption. The caller's account session digest is resolved
+// by the route and checked inside the activation batch.
 import {
   SyncError,
   requireDocumentId,
 } from "../../../packages/sync-contract/contract.mjs";
-import { E2EE_LIMITS } from "../../../packages/sync-contract/e2ee.mjs";
+import {
+  E2EE_LIMITS,
+  E2eeError,
+  encodeBase64Url,
+  encodeGrantManifest,
+  encodeRoster,
+  validateGrant,
+} from "../../../packages/sync-contract/e2ee.mjs";
 import {
   E2EE_RATE_LIMIT_POLICIES,
   E2EE_ROTATION_SPACING_MS,
@@ -44,7 +70,6 @@ import {
   membershipIdentity,
   membershipWire,
   requireConfirmation,
-  requireCount,
   requireDeviceId,
   requireDigestBytes,
   requireEpoch,
@@ -83,13 +108,14 @@ const confirmationColumns =
 const transitionColumns =
   "document_id, from_key_version, to_key_version, rotation_id, roster_hash_from, roster_hash_to, successor_key_commitment, mac_from, mac_to, created_at";
 const resetColumns = "pairing_id, from_round, to_round, reject_id, created_at";
+const ledgerColumns = "request_digest, result_json, committed_at";
 
 // `reserved`, `new_committed`, `trusted_committed`, `revealed`, and `approved`
-// are live; `activated` and the failure states are terminal. The schema also
-// allows `rejected`, which is unreachable: a human rejection returns the row to
-// a fresh `reserved` round and records the per-round rejection, its reject id,
-// and the round step in `pairing_round_resets`. A row cannot sit in `rejected`
-// and still be live for the next round.
+// are live; `activated` and the failure states are terminal. `revealed` is
+// reached only when both participants have revealed a nonce and its MAC. The
+// schema also allows `rejected`, which is unreachable: a human rejection returns
+// the row to a fresh `reserved` round and records the per-round rejection, its
+// reject id, and the round step in `pairing_round_resets`.
 const livePairingStates = Object.freeze([
   "reserved",
   "new_committed",
@@ -109,22 +135,8 @@ const cancelReasons = Object.freeze([
   "sas_mismatch",
   "grant_unverified",
 ]);
-
-// Every guard statement below raises one of these fixed NOT NULL failures. A
-// failure identifies that a guard fired; the diagnosis then re-reads the
-// committed state to name the exact lost predicate.
-const guardDetail = Object.freeze({
-  keyState: "NOT NULL constraint failed: document_key_state.updated_at",
-  version: "NOT NULL constraint failed: document_key_state.active_key_version",
-  roster: "NOT NULL constraint failed: document_key_state.roster_hash",
-  epoch: "NOT NULL constraint failed: document_key_state.pending_cutover",
-  epochBudget: "NOT NULL constraint failed: document_key_state.write_paused",
-  pairing: "NOT NULL constraint failed: pairings.attempts",
-  pairingRound: "NOT NULL constraint failed: pairings.round",
-  epochRow: "NOT NULL constraint failed: document_epochs.share_count",
-  epochRowGuard: "NOT NULL constraint failed: document_epochs.change_count",
-  closedEpoch: "epoch_closed_immutable",
-});
+const wrapAlgorithm = "AES-256-GCM";
+const wrapSuite = "P-256/HKDF-SHA-256/AES-256-GCM";
 
 function sameBytes(left, right) {
   const a = toBytes(left);
@@ -183,13 +195,243 @@ function requireCancelReason(value) {
   return value;
 }
 
-function detailOf(error) {
-  return `${error?.message ?? ""} ${error?.cause?.message ?? ""}`;
+function requireGrantRecord(grant) {
+  try {
+    validateGrant(grant);
+  } catch (error) {
+    if (error instanceof E2eeError) throw new SyncError("malformed_request");
+    throw error;
+  }
+  return grant;
 }
 
-function guardFired(error, ...details) {
-  const detail = detailOf(error);
-  return details.some((expected) => detail.includes(expected));
+function grantManifestBytes(manifest) {
+  try {
+    return encodeGrantManifest(manifest);
+  } catch (error) {
+    if (error instanceof E2eeError) throw new SyncError("malformed_request");
+    throw error;
+  }
+}
+
+// The roster hash is the base64url SHA-256 of the canonical roster encoding.
+// The Worker hashes only public membership fields; it never derives a key.
+async function rosterDigest({ documentId, keyVersion, members }) {
+  const bytes = rosterEncoding({ documentId, keyVersion, members });
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return encodeBase64Url(new Uint8Array(hash));
+}
+
+function assertSession({ ownerId, current, session }) {
+  if (
+    !session ||
+    session.user_id !== ownerId ||
+    session.revoked_at !== null ||
+    session.expires_at <= current ||
+    session.idle_expires_at <= current
+  )
+    throw new SyncError("unauthorized");
+}
+
+// The manifest is the only source of the enrollment records. This binds its
+// header and entering transition to the pairing and the committed key state,
+// proves both roster digests, and materializes the canonical envelope rows.
+async function grantBinding({
+  documentId,
+  pairingId,
+  round,
+  newDeviceId,
+  trustedDeviceId,
+  keyState,
+  liveBaseMemberships,
+  liveBaseConfirmations,
+  liveBaseTransition,
+  newDeviceRow,
+  trustedDeviceRow,
+  grant,
+}) {
+  const manifest = grant.manifest;
+  const newDevicePublicKey = {
+    crv: newDeviceRow.public_key_crv,
+    x: newDeviceRow.public_key_x,
+    y: newDeviceRow.public_key_y,
+  };
+  const trustedPublicKey = {
+    crv: trustedDeviceRow.public_key_crv,
+    x: trustedDeviceRow.public_key_x,
+    y: trustedDeviceRow.public_key_y,
+  };
+  if (
+    manifest.document_id !== documentId ||
+    manifest.pairing_id !== pairingId ||
+    manifest.round !== round ||
+    manifest.new_device_id !== newDeviceId ||
+    manifest.trusted_device_id !== trustedDeviceId ||
+    manifest.base_key_version !== keyState.active_key_version ||
+    manifest.base_rotation_id !== keyState.rotation_id ||
+    manifest.base_roster_hash !== bytesToBase64Url(keyState.roster_hash)
+  )
+    throw new SyncError("malformed_request");
+  if (!samePublicKey(manifest.new_public_key, newDevicePublicKey))
+    throw new SyncError("device_key_conflict");
+  if (!samePublicKey(manifest.trusted_public_key, trustedPublicKey))
+    throw new SyncError("device_key_conflict");
+  if (
+    !sameIdentitySet(
+      manifest.base_memberships,
+      liveBaseMemberships,
+      membershipIdentity,
+    ) ||
+    !sameIdentitySet(
+      manifest.base_confirmations,
+      liveBaseConfirmations,
+      confirmationIdentity,
+    )
+  )
+    throw new SyncError("roster_mismatch");
+  const baseVersion = manifest.base_key_version;
+  if (baseVersion === 1) {
+    if (manifest.base_transition.length !== 0)
+      throw new SyncError("malformed_request");
+  } else if (
+    !liveBaseTransition ||
+    transitionIdentity(manifest.base_transition) !==
+      transitionIdentity(liveBaseTransition)
+  )
+    throw conflict("key_state_conflict", keyStateWire(keyState));
+  if (
+    manifest.base_confirmations[0].plaintext_cutoff_seq !==
+      keyState.plaintext_cutoff_seq ||
+    manifest.base_confirmations[0].plaintext_prefix_digest !==
+      bytesToBase64Url(keyState.plaintext_prefix_digest)
+  )
+    throw new SyncError("malformed_request");
+  const baseRosterDigest = await rosterDigest({
+    documentId,
+    keyVersion: baseVersion,
+    members: manifest.base_memberships,
+  });
+  if (baseRosterDigest !== manifest.base_roster_hash)
+    throw conflict("roster_mismatch", keyStateWire(keyState));
+  const proposedRosterDigest = await rosterDigest({
+    documentId,
+    keyVersion: baseVersion,
+    members: manifest.memberships,
+  });
+  if (proposedRosterDigest !== manifest.proposed_roster_hash)
+    throw conflict("roster_mismatch", keyStateWire(keyState));
+  const wrapped = manifest.wraps.map((entry) => {
+    const record = {
+      document_id: documentId,
+      key_version: entry.key_version,
+      device_id: newDeviceId,
+      wrap_algorithm: wrapAlgorithm,
+      suite: wrapSuite,
+      context: "enrollment",
+      sender_device_id: trustedDeviceId,
+      sender_public_key: trustedPublicKey,
+      recipient_device_id: newDeviceId,
+      recipient_public_key: newDevicePublicKey,
+      ephemeral_public_key: entry.ephemeral_public_key,
+      hkdf_salt: entry.hkdf_salt,
+      nonce: entry.nonce,
+      wrapped_key: entry.wrapped_key,
+      pairing_id: pairingId,
+      sas_transcript_binding: manifest.sas_transcript_binding,
+    };
+    requireKeyEnvelope(record);
+    return record;
+  });
+  return {
+    manifest,
+    manifestBytes: grantManifestBytes(manifest),
+    memberships: manifest.memberships,
+    confirmations: manifest.confirmations,
+    wraps: wrapped,
+    proposedRosterBytes: rosterEncoding({
+      documentId,
+      keyVersion: baseVersion,
+      members: manifest.memberships,
+    }),
+  };
+}
+
+function rotationResult({
+  keyState,
+  nextVersion,
+  nextRotationId,
+  rosterBytes,
+  shareCount,
+  wraps,
+  memberships,
+  confirmations,
+  transition,
+  current,
+}) {
+  return {
+    status: "committed",
+    keyState: keyStateWire({
+      ...keyState,
+      active_key_version: nextVersion,
+      rotation_id: nextRotationId,
+      roster_hash: rosterBytes,
+      roster_revision: keyState.roster_revision + 1,
+      write_paused: 0,
+      pending_cutover: 0,
+      updated_at: current,
+    }),
+    epoch: epochRecord({
+      document_id: keyState.document_id,
+      key_version: nextVersion,
+      created_at: current,
+      closed_at: null,
+      change_count: 0,
+      roster_hash: rosterBytes,
+      share_count: shareCount,
+    }),
+    wraps,
+    memberships,
+    confirmations,
+    transition,
+  };
+}
+
+function ledgerResult(row) {
+  try {
+    const parsed = JSON.parse(
+      new TextDecoder().decode(toBytes(row.result_json)),
+    );
+    return { ...parsed, status: "read_back" };
+  } catch {
+    throw new SyncError("temporarily_unavailable");
+  }
+}
+
+function rosterEncoding({ documentId, keyVersion, members }) {
+  try {
+    return encodeRoster({
+      document_id: documentId,
+      key_version: keyVersion,
+      members: members.map((record) => ({
+        device_id: record.device_id,
+        public_key: record.public_key,
+        mac: record.mac,
+      })),
+    });
+  } catch (error) {
+    if (error instanceof E2eeError) throw new SyncError("malformed_request");
+    throw error;
+  }
+}
+
+async function requestFingerprint(identity) {
+  const bytes = new TextEncoder().encode(JSON.stringify(identity));
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return new Uint8Array(hash);
+}
+
+function detailOf(error) {
+  return `${error?.message ?? ""} ${error?.cause?.message ?? ""}`;
 }
 
 function pairingStateRecord(row) {
@@ -296,155 +538,6 @@ function stateNotReadyError(row) {
   return new SyncError("malformed_request");
 }
 
-// The committed rotation is identified by the live rows it wrote, so an exact
-// retry needs no second ledger column: the new epoch, its wraps, its
-// memberships, its confirmations, and the entering transition are the durable
-// record. A regenerated batch produces a different identity and loses with
-// `rotation_conflict` instead of being mistaken for the committed one.
-function rotationIdentity({
-  rosterHashText,
-  wraps,
-  memberships,
-  confirmations,
-  transition,
-}) {
-  return JSON.stringify({
-    roster_hash: rosterHashText,
-    wraps: wraps.map(keyEnvelopeIdentity).toSorted(),
-    memberships: memberships.map(membershipIdentity).toSorted(),
-    confirmations: confirmations.map(confirmationIdentity).toSorted(),
-    transition: transitionIdentity(transition),
-  });
-}
-
-// Approval and activation share one structural check of the frozen grant's
-// record sets. The Worker compares the committed base records byte for byte,
-// requires the proposed set to add exactly the new device's `enrolled`
-// membership, and requires one proposed confirmation per proposed member under
-// the proposed roster hash. It never authenticates a MAC and never recomputes a
-// roster hash; the client does both under keys the Worker never holds.
-function assertEnrollmentSets({
-  documentId,
-  keyVersion,
-  newDeviceId,
-  trustedDeviceId,
-  pairingId,
-  proposedRosterHashText,
-  cutoff,
-  prefixDigestText,
-  newDevicePublicKey,
-  liveBaseMemberships,
-  liveBaseConfirmations,
-  baseMemberships,
-  baseConfirmations,
-  memberships,
-  confirmations,
-}) {
-  if (
-    !Array.isArray(baseMemberships) ||
-    baseMemberships.length === 0 ||
-    !Array.isArray(baseConfirmations) ||
-    baseConfirmations.length === 0 ||
-    !Array.isArray(memberships) ||
-    !Array.isArray(confirmations)
-  )
-    throw new SyncError("malformed_request");
-  if (memberships.length > E2EE_LIMITS.maxDevices)
-    throw new SyncError("device_limit_exceeded");
-  for (const record of baseMemberships) {
-    requireMembership(record);
-    if (record.document_id !== documentId || record.key_version !== keyVersion)
-      throw new SyncError("malformed_request");
-  }
-  for (const record of baseConfirmations) {
-    requireConfirmation(record);
-    if (
-      record.document_id !== documentId ||
-      record.key_version !== keyVersion ||
-      record.plaintext_cutoff_seq !== cutoff ||
-      record.plaintext_prefix_digest !== prefixDigestText
-    )
-      throw new SyncError("malformed_request");
-  }
-  if (!uniqueDeviceIds(baseMemberships) || !uniqueDeviceIds(baseConfirmations))
-    throw new SyncError("malformed_request");
-  if (
-    !sameIdentitySet(
-      baseMemberships,
-      liveBaseMemberships,
-      membershipIdentity,
-    ) ||
-    !sameIdentitySet(
-      baseConfirmations,
-      liveBaseConfirmations,
-      confirmationIdentity,
-    )
-  )
-    throw new SyncError("roster_mismatch");
-  if (memberships.length !== baseMemberships.length + 1)
-    throw new SyncError("roster_mismatch");
-  for (const record of memberships) {
-    requireMembership(record);
-    if (record.document_id !== documentId || record.key_version !== keyVersion)
-      throw new SyncError("malformed_request");
-  }
-  if (!uniqueDeviceIds(memberships)) throw new SyncError("malformed_request");
-  const enrolled = memberships.filter(
-    (record) => record.device_id === newDeviceId,
-  );
-  if (
-    enrolled.length !== 1 ||
-    enrolled[0].role !== "enrolled" ||
-    enrolled[0].approver_device_id !== trustedDeviceId ||
-    enrolled[0].pairing_id !== pairingId
-  )
-    throw new SyncError("roster_mismatch");
-  if (!samePublicKey(enrolled[0].public_key, newDevicePublicKey))
-    throw new SyncError("device_key_conflict");
-  const baseIds = new Set(baseMemberships.map((record) => record.device_id));
-  for (const record of memberships) {
-    if (record.device_id === newDeviceId) continue;
-    if (!baseIds.has(record.device_id)) throw new SyncError("roster_mismatch");
-    const base = baseMemberships.find(
-      (candidate) => candidate.device_id === record.device_id,
-    );
-    if (membershipIdentity(base) !== membershipIdentity(record))
-      throw new SyncError("roster_mismatch");
-  }
-  if (
-    confirmations.length !== memberships.length ||
-    !uniqueDeviceIds(confirmations)
-  )
-    throw new SyncError("roster_mismatch");
-  const membershipIds = new Set(memberships.map((record) => record.device_id));
-  for (const record of confirmations) {
-    requireConfirmation(record);
-    if (
-      record.document_id !== documentId ||
-      record.key_version !== keyVersion ||
-      record.context !== "enrollment" ||
-      record.roster_hash !== proposedRosterHashText ||
-      record.plaintext_cutoff_seq !== cutoff ||
-      record.plaintext_prefix_digest !== prefixDigestText ||
-      !membershipIds.has(record.device_id)
-    )
-      throw new SyncError("malformed_request");
-  }
-  return { enrolled: enrolled[0], memberships, confirmations };
-}
-
-function readBackRotation(committed) {
-  return {
-    status: "read_back",
-    keyState: committed.keyState,
-    epoch: committed.epoch,
-    wraps: committed.wraps,
-    memberships: committed.memberships,
-    confirmations: committed.confirmations,
-    transition: committed.transition,
-  };
-}
-
 function requireRotationShape({
   survivors,
   wraps,
@@ -458,12 +551,6 @@ function requireRotationShape({
     !Array.isArray(confirmations)
   )
     throw new SyncError("malformed_request");
-  return {
-    survivorCount: survivors.length,
-    wrapCount: wraps.length,
-    membershipCount: memberships.length,
-    confirmationCount: confirmations.length,
-  };
 }
 
 function matchesSnapshot(
@@ -492,7 +579,7 @@ function matchesSnapshot(
 }
 
 function activationGuardSql() {
-  return "UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND (active_key_version <> ?2 OR rotation_id <> ?3 OR roster_hash <> ?4 OR write_paused = 1 OR NOT EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL) OR NOT EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?5 AND t.owner_id = ?6 AND t.state = 'active') OR NOT EXISTS (SELECT 1 FROM devices n WHERE n.device_id = ?7 AND n.owner_id = ?6 AND n.state = 'pending'))";
+  return "UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND (active_key_version <> ?2 OR rotation_id <> ?3 OR roster_hash <> ?4 OR write_paused = 1 OR NOT EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL) OR NOT EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?5 AND t.owner_id = ?6 AND t.state = 'active') OR NOT EXISTS (SELECT 1 FROM devices n WHERE n.device_id = ?7 AND n.owner_id = ?6 AND n.state = 'pending') OR NOT EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?8 AND s.user_id = ?6 AND s.revoked_at IS NULL AND s.expires_at > ?9 AND s.idle_expires_at > ?9) OR NOT EXISTS (SELECT 1 FROM pairing_grant_snapshots g WHERE g.pairing_id = ?10 AND g.grant_id = ?11 AND g.manifest_mac = ?12 AND g.expires_at > ?9))";
 }
 
 export function createE2eeTransactionRepository(
@@ -592,6 +679,23 @@ export function createE2eeTransactionRepository(
     );
   }
 
+  function sessionRow(ownerId, sessionDigest) {
+    return read(
+      "SELECT digest, user_id, expires_at, idle_expires_at, revoked_at FROM sessions WHERE digest = ?1 AND user_id = ?2",
+      sessionDigest,
+      ownerId,
+    );
+  }
+
+  function ledgerRow(documentId, kind, operationId) {
+    return read(
+      `SELECT ${ledgerColumns} FROM e2ee_operation_ledger WHERE document_id = ?1 AND operation_kind = ?2 AND operation_id = ?3`,
+      documentId,
+      kind,
+      operationId,
+    );
+  }
+
   async function membershipWires(documentId, keyVersion) {
     const rows = await readAll(
       `SELECT ${membershipColumns} FROM device_memberships WHERE document_id = ?1 AND key_version = ?2 ORDER BY device_id`,
@@ -645,20 +749,23 @@ export function createE2eeTransactionRepository(
     }
   }
 
-  async function expirePairing(row, current) {
+  // An expired reservation is a terminal transition, but only for the round the
+  // caller actually fenced. A stale request never rewrites the row.
+  async function expirePairing(row, round, current) {
     const placeholders = livePairingStates
-      .map((_, index) => `?${5 + index}`)
+      .map((_, index) => `?${6 + index}`)
       .join(", ");
     try {
       await db
         .prepare(
-          `UPDATE pairings SET state = 'expired', updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state IN (${placeholders}) AND expires_at <= ?4`,
+          `UPDATE pairings SET state = 'expired', updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND round = ?5 AND state IN (${placeholders}) AND expires_at <= ?4`,
         )
         .bind(
           row.pairing_id,
           row.document_id,
           row.owner_id,
           current,
+          round,
           ...livePairingStates,
         )
         .run();
@@ -668,8 +775,8 @@ export function createE2eeTransactionRepository(
     throw new SyncError("pairing_expired");
   }
 
-  // Admission, the exact reject read-back, the stale-round fence, and the
-  // server-time expiry check run in that order for every pairing mutation.
+  // Admission fences the round before any state check or expiration write, so a
+  // stale request changes nothing. The write boundary repeats both predicates.
   async function admission({
     ownerId,
     documentId,
@@ -681,9 +788,9 @@ export function createE2eeTransactionRepository(
     requirePairingId(pairingId);
     const round = requireRound(expectedRound);
     const row = await requirePairingRow(ownerId, documentId, pairingId);
-    if (isLivePairingState(row.state) && row.expires_at <= current)
-      await expirePairing(row, current);
     if (row.round !== round) throw new SyncError("pairing_round_stale");
+    if (isLivePairingState(row.state) && row.expires_at <= current)
+      await expirePairing(row, round, current);
     return row;
   }
 
@@ -703,6 +810,52 @@ export function createE2eeTransactionRepository(
       .bind(documentId);
   }
 
+  function ledgerGuardStatement(documentId) {
+    return db
+      .prepare(
+        "UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND changes() = 0",
+      )
+      .bind(documentId);
+  }
+
+  function ledgerInsertStatement({
+    documentId,
+    kind,
+    operationId,
+    fingerprint,
+    result,
+    current,
+  }) {
+    return db
+      .prepare(
+        "INSERT INTO e2ee_operation_ledger (document_id, operation_kind, operation_id, request_digest, result_json, committed_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE NOT EXISTS (SELECT 1 FROM e2ee_operation_ledger WHERE document_id = ?1 AND operation_kind = ?2 AND operation_id = ?3)",
+      )
+      .bind(
+        documentId,
+        kind,
+        operationId,
+        fingerprint,
+        new TextEncoder().encode(JSON.stringify(result)),
+        current,
+      );
+  }
+
+  async function exactLedgerRetry({
+    documentId,
+    kind,
+    operationId,
+    fingerprint,
+    keyState,
+  }) {
+    const row = await ledgerRow(documentId, kind, operationId);
+    if (!row) return null;
+    if (sameBytes(row.request_digest, fingerprint)) return ledgerResult(row);
+    throw conflict(
+      "rotation_conflict",
+      keyState ? keyStateWire(keyState) : null,
+    );
+  }
+
   async function diagnosePairingMutation({
     ownerId,
     documentId,
@@ -713,9 +866,9 @@ export function createE2eeTransactionRepository(
   }) {
     const row = await pairingRow(ownerId, documentId, pairingId);
     if (!row) throw new SyncError("not_found");
-    if (isLivePairingState(row.state) && row.expires_at <= current)
-      await expirePairing(row, current);
     if (row.round !== expectedRound) throw new SyncError("pairing_round_stale");
+    if (isLivePairingState(row.state) && row.expires_at <= current)
+      await expirePairing(row, expectedRound, current);
     const device = deviceId ? await deviceRow(ownerId, deviceId) : null;
     if (deviceId && !device) throw new SyncError("not_found");
     if (device?.state === "revoked") throw new SyncError("device_revoked");
@@ -726,6 +879,31 @@ export function createE2eeTransactionRepository(
     }
     if (device?.state === "pending") throw new SyncError("device_pending");
     throw stateNotReadyError(row);
+  }
+
+  // The recorded reject result is valid only for the pinned participant's exact
+  // retry: the same reject id and the original round. It is a read, so it runs
+  // before the stale-round fence but after caller authorization.
+  async function exactRejectResult({ pairingId, row, round, rejectId }) {
+    if (
+      row.state === "failed_attempts" &&
+      row.terminal_reject_id === rejectId &&
+      row.round === round
+    )
+      return { status: "terminal", pairing: pairingStateRecord(row) };
+    const stored = await read(
+      `SELECT ${resetColumns} FROM pairing_round_resets WHERE pairing_id = ?1 AND from_round = ?2 AND reject_id = ?3`,
+      pairingId,
+      round,
+      rejectId,
+    );
+    if (stored)
+      return {
+        status: "reset",
+        pairing: pairingStateRecord(row),
+        reset: resetRecord(stored),
+      };
+    return null;
   }
 
   async function pairingMutationResult(ownerId, documentId, pairingId) {
@@ -756,69 +934,7 @@ export function createE2eeTransactionRepository(
     };
   }
 
-  async function readCommittedRotation({ documentId, nextVersion }) {
-    const keyState = await keyStateRow(documentId);
-    if (!keyState || keyState.active_key_version !== nextVersion) return null;
-    const epoch = await epochRow(documentId, nextVersion);
-    if (!epoch) return null;
-    const wraps = await envelopeWires(documentId, nextVersion);
-    const memberships = await membershipWires(documentId, nextVersion);
-    const confirmations = await confirmationWires(documentId, nextVersion);
-    const transition = await transitionWireRow(documentId, nextVersion);
-    if (
-      !transition ||
-      memberships.length === 0 ||
-      confirmations.length === 0 ||
-      wraps.length === 0
-    )
-      return null;
-    return {
-      keyState: keyStateWire(keyState),
-      epoch: epochRecord(epoch),
-      wraps,
-      memberships,
-      confirmations,
-      transition,
-      identity: rotationIdentity({
-        rosterHashText: bytesToBase64Url(epoch.roster_hash),
-        wraps,
-        memberships,
-        confirmations,
-        transition,
-      }),
-    };
-  }
-
-  async function committedRotationRetry({
-    documentId,
-    nextVersion,
-    nextRotationId,
-    requested,
-  }) {
-    const committed = await readCommittedRotation({ documentId, nextVersion });
-    if (
-      committed &&
-      committed.keyState.rotation_id === nextRotationId &&
-      committed.identity === requested
-    )
-      return readBackRotation(committed);
-    return null;
-  }
-
-  async function assertRotationSpacing({
-    documentId,
-    expectedVersion,
-    current,
-  }) {
-    if (expectedVersion <= 1) return;
-    const previous = await epochRow(documentId, expectedVersion - 1);
-    if (!previous || previous.closed_at === null) return;
-    const deadline = previous.closed_at + E2EE_ROTATION_SPACING_MS;
-    if (current >= deadline) return;
-    throw rateLimited(Math.ceil((deadline - current) / 1000));
-  }
-
-  async function validateRotationSets({
+  async function assertRotationSets({
     ownerId,
     documentId,
     deviceId,
@@ -832,6 +948,7 @@ export function createE2eeTransactionRepository(
     memberships,
     confirmations,
     transition,
+    keyState,
     revokingDeviceId = null,
   }) {
     if (survivors.length === 0) throw new SyncError("malformed_request");
@@ -876,6 +993,7 @@ export function createE2eeTransactionRepository(
     const devices = await Promise.all(
       fromRoster.map((record) => deviceRow(ownerId, record.device_id)),
     );
+    const keyByDevice = new Map();
     for (let index = 0; index < fromRoster.length; index += 1) {
       const record = fromRoster[index];
       const row = devices[index];
@@ -883,17 +1001,35 @@ export function createE2eeTransactionRepository(
       if (survivor) {
         if (!row || row.state !== "active")
           throw new SyncError("roster_mismatch");
+        keyByDevice.set(record.device_id, {
+          crv: row.public_key_crv,
+          x: row.public_key_x,
+          y: row.public_key_y,
+        });
       } else if (record.device_id !== revokingDeviceId) {
         if (!row || row.state !== "revoked")
           throw new SyncError("roster_mismatch");
       }
     }
 
-    const deviceKey = {
-      crv: device.public_key_crv,
-      x: device.public_key_x,
-      y: device.public_key_y,
-    };
+    // The committed roster hash must be the canonical digest of the from-epoch
+    // memberships, and the proposed hash the canonical digest of the new set.
+    const fromDigest = await rosterDigest({
+      documentId,
+      keyVersion: expectedVersion,
+      members: fromRoster,
+    });
+    if (fromDigest !== expectedRosterHashText)
+      throw conflict("roster_mismatch", keyStateWire(keyState));
+    const proposedDigest = await rosterDigest({
+      documentId,
+      keyVersion: nextVersion,
+      members: memberships,
+    });
+    if (proposedDigest !== rosterHashText)
+      throw conflict("roster_mismatch", keyStateWire(keyState));
+
+    const deviceKey = keyByDevice.get(deviceId);
     if (!uniqueDeviceIds(memberships) || !uniqueDeviceIds(confirmations))
       throw new SyncError("malformed_request");
     if (
@@ -912,6 +1048,13 @@ export function createE2eeTransactionRepository(
         record.pairing_id !== ""
       )
         throw new SyncError("malformed_request");
+      if (!samePublicKey(record.public_key, keyByDevice.get(record.device_id)))
+        throw new SyncError("device_key_conflict");
+    }
+    if (deviceKey && memberships.length > 0) {
+      const own = memberships.find((record) => record.device_id === deviceId);
+      if (!own || !samePublicKey(own.public_key, deviceKey))
+        throw new SyncError("device_key_conflict");
     }
     if (
       new Set(confirmations.map((record) => record.device_id)).size !==
@@ -925,9 +1068,14 @@ export function createE2eeTransactionRepository(
         record.document_id !== documentId ||
         record.key_version !== nextVersion ||
         record.context !== "rotation" ||
-        record.roster_hash !== rosterHashText
+        record.roster_hash !== rosterHashText ||
+        record.plaintext_cutoff_seq !== keyState.plaintext_cutoff_seq ||
+        record.plaintext_prefix_digest !==
+          bytesToBase64Url(keyState.plaintext_prefix_digest)
       )
         throw new SyncError("malformed_request");
+      if (!samePublicKey(record.public_key, keyByDevice.get(record.device_id)))
+        throw new SyncError("device_key_conflict");
     }
     if (
       new Set(wraps.map((record) => record.device_id)).size !==
@@ -947,6 +1095,13 @@ export function createE2eeTransactionRepository(
       )
         throw new SyncError("malformed_request");
       if (!samePublicKey(wrap.sender_public_key, deviceKey))
+        throw new SyncError("device_key_conflict");
+      if (
+        !samePublicKey(
+          wrap.recipient_public_key,
+          keyByDevice.get(wrap.device_id),
+        )
+      )
         throw new SyncError("device_key_conflict");
     }
     return { survivors: [...survivors], rosterHashText };
@@ -1001,6 +1156,8 @@ export function createE2eeTransactionRepository(
     memberships,
     confirmations,
     transition,
+    keyState,
+    ledger,
     leadingStatements = [],
     fromRosterIds = [],
   }) {
@@ -1020,6 +1177,15 @@ export function createE2eeTransactionRepository(
           expectedVersion,
           expectedRotationId,
         ),
+      ledgerInsertStatement({
+        documentId,
+        kind: ledger.kind,
+        operationId: ledger.operationId,
+        fingerprint: ledger.fingerprint,
+        result: ledger.result,
+        current,
+      }),
+      ledgerGuardStatement(documentId),
     ];
     statements.push(...leadingStatements);
     // Survivor predicate: every survivor is an active member, and every omitted
@@ -1172,7 +1338,7 @@ export function createE2eeTransactionRepository(
       statements.push(
         db
           .prepare(
-            "INSERT INTO key_confirmations (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, context, roster_hash, plaintext_cutoff_seq, plaintext_prefix_digest, mac, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?2 AND k.roster_hash = ?8) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL)",
+            "INSERT INTO key_confirmations (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, context, roster_hash, plaintext_cutoff_seq, plaintext_prefix_digest, mac, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 WHERE EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?2 AND k.roster_hash = ?8 AND k.plaintext_cutoff_seq = ?9 AND k.plaintext_prefix_digest = ?10) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL)",
           )
           .bind(
             documentId,
@@ -1183,8 +1349,8 @@ export function createE2eeTransactionRepository(
             record.public_key.y,
             record.context,
             rosterBytes,
-            requireCount(record.plaintext_cutoff_seq),
-            requireDigestBytes(record.plaintext_prefix_digest),
+            keyState.plaintext_cutoff_seq,
+            new Uint8Array(keyState.plaintext_prefix_digest),
             requireDigestBytes(record.mac, "confirmation_mac"),
             current,
           ),
@@ -1233,43 +1399,10 @@ export function createE2eeTransactionRepository(
     expectedVersion,
     expectedRotationId,
     expectedRosterBytes,
-    nextVersion,
-    nextRotationId,
-    requested,
     revocationTargetId,
     acknowledge,
     error,
   }) {
-    const committed = await readCommittedRotation({
-      documentId,
-      nextVersion,
-    });
-    if (committed?.keyState.rotation_id === nextRotationId) {
-      if (committed.identity === requested) return readBackRotation(committed);
-      throw conflict("rotation_conflict", committed.keyState);
-    }
-    const guarded =
-      guardFired(
-        error,
-        guardDetail.keyState,
-        guardDetail.version,
-        guardDetail.roster,
-        guardDetail.epoch,
-        guardDetail.epochBudget,
-        guardDetail.epochRow,
-        guardDetail.epochRowGuard,
-        guardDetail.closedEpoch,
-      ) ||
-      detailOf(error).includes("UNIQUE constraint failed: document_epochs") ||
-      detailOf(error).includes(
-        "UNIQUE constraint failed: device_key_envelopes",
-      ) ||
-      detailOf(error).includes(
-        "UNIQUE constraint failed: device_memberships",
-      ) ||
-      detailOf(error).includes("UNIQUE constraint failed: key_confirmations") ||
-      detailOf(error).includes("UNIQUE constraint failed: epoch_transitions");
-    if (!guarded) return null;
     const keyState = await keyStateRow(documentId);
     if (!keyState) throw new SyncError("key_not_initialized");
     if (
@@ -1290,10 +1423,20 @@ export function createE2eeTransactionRepository(
       );
       if (active.length === 1) throw new SyncError("last_device_revocation");
     }
-    throw conflict("roster_mismatch", keyStateWire(keyState));
+    throw storageError(error, [
+      ["NOT NULL constraint failed: document_epochs", "rotation_conflict"],
+      ["epoch_closed_immutable", "rotation_conflict"],
+      ["UNIQUE constraint failed: document_epochs", "rotation_conflict"],
+      ["UNIQUE constraint failed: device_key_envelopes", "roster_mismatch"],
+      ["UNIQUE constraint failed: device_memberships", "roster_mismatch"],
+      ["UNIQUE constraint failed: key_confirmations", "roster_mismatch"],
+      ["UNIQUE constraint failed: epoch_transitions", "rotation_conflict"],
+      ["UNIQUE constraint failed: e2ee_operation_ledger", "rotation_conflict"],
+      ["ledger_immutable", "rotation_conflict"],
+    ]);
   }
 
-  async function revokeReadBack({ ownerId, documentId, deviceId }) {
+  async function revokedDeviceResult({ ownerId, documentId, deviceId }) {
     const device = await deviceRow(ownerId, deviceId);
     if (!device) throw new SyncError("not_found");
     const keyState = await keyStateRow(documentId);
@@ -1320,7 +1463,7 @@ export function createE2eeTransactionRepository(
     const target = await deviceRow(ownerId, deviceId);
     if (!target) throw new SyncError("not_found");
     if (target.state === "revoked")
-      return revokeReadBack({ ownerId, documentId, deviceId });
+      return revokedDeviceResult({ ownerId, documentId, deviceId });
     if (!keyState) throw new SyncError("key_not_initialized");
     if (
       keyState.active_key_version !== expectedVersion ||
@@ -1337,7 +1480,11 @@ export function createE2eeTransactionRepository(
     );
     if (active.length === 1 && acknowledge === 0)
       throw new SyncError("last_device_revocation");
-    throw error;
+    throw storageError(error, [
+      ["NOT NULL constraint failed: document_epochs", "rotation_conflict"],
+      ["ledger_immutable", "rotation_conflict"],
+      ["UNIQUE constraint failed: e2ee_operation_ledger", "rotation_conflict"],
+    ]);
   }
 
   async function diagnoseApprovalFailure({
@@ -1347,31 +1494,26 @@ export function createE2eeTransactionRepository(
     deviceId,
     expectedRound,
     current,
-    epochVersion,
-    baseRotationId,
-    baseRosterBytes,
+    identity,
   }) {
     const row = await pairingRow(ownerId, documentId, pairingId);
     if (!row) throw new SyncError("not_found");
     if (row.round !== expectedRound) throw new SyncError("pairing_round_stale");
     if (isLivePairingState(row.state) && row.expires_at <= current)
-      await expirePairing(row, current);
+      await expirePairing(row, expectedRound, current);
     const keyState = await keyStateRow(documentId);
     const keyStateWireValue = keyState ? keyStateWire(keyState) : null;
     if (row.state === "approved") {
       const stored = await snapshotRow(ownerId, documentId, pairingId);
-      if (
-        stored &&
-        stored.base_key_version === epochVersion &&
-        stored.base_rotation_id === baseRotationId &&
-        sameBytes(stored.base_roster_hash, baseRosterBytes)
-      )
+      if (stored && matchesSnapshot(stored, identity))
         return {
           status: "read_back",
           pairing: pairingStateRecord(row),
           snapshot: snapshotRecord(stored),
           keyState: keyStateWireValue,
-          epoch: epochRecord(await epochRow(documentId, epochVersion)),
+          epoch: epochRecord(
+            await epochRow(documentId, stored.base_key_version),
+          ),
         };
       throw conflict("key_state_conflict", keyStateWireValue);
     }
@@ -1380,12 +1522,12 @@ export function createE2eeTransactionRepository(
     if (!keyState) throw new SyncError("key_not_initialized");
     if (keyState.write_paused === 1) throw new SyncError("write_paused");
     if (
-      keyState.active_key_version !== epochVersion ||
-      keyState.rotation_id !== baseRotationId ||
-      !sameBytes(keyState.roster_hash, baseRosterBytes)
+      keyState.active_key_version !== identity.baseKeyVersion ||
+      keyState.rotation_id !== identity.baseRotationId ||
+      !sameBytes(keyState.roster_hash, identity.baseRosterBytes)
     )
       throw conflict("key_state_conflict", keyStateWireValue);
-    const epoch = await epochRow(documentId, epochVersion);
+    const epoch = await epochRow(documentId, identity.baseKeyVersion);
     if (!epoch || epoch.closed_at !== null)
       throw conflict("key_state_conflict", keyStateWireValue);
     if (epoch.share_count >= E2EE_LIMITS.maxActiveEpochShares)
@@ -1406,28 +1548,32 @@ export function createE2eeTransactionRepository(
     pairingId,
     deviceId,
     expectedRound,
-    stored,
-    presentedDigest,
-    current,
+    sessionDigest,
+    credentialDigest,
+    presentedMac,
     error,
   }) {
+    const current = currentTime();
     const row = await pairingRow(ownerId, documentId, pairingId);
     if (!row) throw new SyncError("not_found");
     const keyState = await keyStateRow(documentId);
     const keyStateWireValue = keyState ? keyStateWire(keyState) : null;
     if (row.state === "activated" && row.new_device_id === deviceId) {
       const device = await deviceRow(ownerId, deviceId);
+      const fresh = await snapshotRow(ownerId, documentId, pairingId);
       if (
         device?.state === "active" &&
-        sameBytes(device.credential_digest, presentedDigest) &&
-        device.credential_expires_at > current
+        sameBytes(device.credential_digest, credentialDigest) &&
+        device.credential_expires_at > current &&
+        fresh &&
+        fresh.expires_at > current
       )
         return {
           status: "read_back",
           ...(await activationReadBack({
             documentId,
             row,
-            stored,
+            stored: fresh,
             device,
             keyState,
           })),
@@ -1435,18 +1581,27 @@ export function createE2eeTransactionRepository(
     }
     if (row.round !== expectedRound) throw new SyncError("pairing_round_stale");
     if (isLivePairingState(row.state) && row.expires_at <= current)
-      await expirePairing(row, current);
+      await expirePairing(row, expectedRound, current);
     if (!isLivePairingState(row.state)) throw new SyncError("pairing_replayed");
     if (row.state !== "approved") throw stateNotReadyError(row);
+    const session = await sessionRow(ownerId, sessionDigest);
+    assertSession({ ownerId, current, session });
     if (!keyState) throw new SyncError("key_not_initialized");
     if (keyState.write_paused === 1) throw new SyncError("write_paused");
+    const fresh = await snapshotRow(ownerId, documentId, pairingId);
     if (
-      keyState.active_key_version !== stored.base_key_version ||
-      keyState.rotation_id !== stored.base_rotation_id ||
-      !sameBytes(keyState.roster_hash, stored.base_roster_hash)
+      !fresh ||
+      fresh.expires_at <= current ||
+      !sameBytes(fresh.manifest_mac, presentedMac)
     )
       throw conflict("key_state_conflict", keyStateWireValue);
-    const epoch = await epochRow(documentId, stored.base_key_version);
+    if (
+      keyState.active_key_version !== fresh.base_key_version ||
+      keyState.rotation_id !== fresh.base_rotation_id ||
+      !sameBytes(keyState.roster_hash, fresh.base_roster_hash)
+    )
+      throw conflict("key_state_conflict", keyStateWireValue);
+    const epoch = await epochRow(documentId, fresh.base_key_version);
     if (!epoch || epoch.closed_at !== null)
       throw conflict("key_state_conflict", keyStateWireValue);
     if (row.trusted_device_id) {
@@ -1457,11 +1612,24 @@ export function createE2eeTransactionRepository(
     const device = await deviceRow(ownerId, deviceId);
     if (device?.state === "revoked") throw new SyncError("device_revoked");
     if (device?.state !== "pending") throw new SyncError("device_pending");
-    if (
-      detailOf(error).includes("UNIQUE constraint failed: device_key_envelopes")
-    )
-      throw conflict("key_state_conflict", keyStateWireValue);
-    throw error;
+    throw storageError(error, [
+      ["UNIQUE constraint failed: device_key_envelopes", "key_state_conflict"],
+      ["UNIQUE constraint failed: device_memberships", "key_state_conflict"],
+      ["UNIQUE constraint failed: key_confirmations", "key_state_conflict"],
+    ]);
+  }
+
+  async function assertRotationSpacing({
+    documentId,
+    expectedVersion,
+    current,
+  }) {
+    if (expectedVersion <= 1) return;
+    const previous = await epochRow(documentId, expectedVersion - 1);
+    if (!previous || previous.closed_at === null) return;
+    const deadline = previous.closed_at + E2EE_ROTATION_SPACING_MS;
+    if (current >= deadline) return;
+    throw rateLimited(Math.ceil((deadline - current) / 1000));
   }
 
   return {
@@ -1534,9 +1702,8 @@ export function createE2eeTransactionRepository(
       const device = await deviceRow(ownerId, deviceId);
       if (!device) throw new SyncError("not_found");
       if (device.state === "revoked") throw new SyncError("device_revoked");
-      if (isNew && device.state !== "pending")
-        throw new SyncError("device_pending");
       if (isNew) {
+        if (device.state !== "pending") throw new SyncError("device_pending");
         if (row.state === "new_committed") {
           if (sameBytes(row.new_commitment, bytes))
             return { status: "committed", pairing: pairingStateRecord(row) };
@@ -1590,17 +1757,15 @@ export function createE2eeTransactionRepository(
           ];
       try {
         await db.batch(statements);
-      } catch (error) {
-        if (guardFired(error, guardDetail.pairing))
-          return diagnosePairingMutation({
-            ownerId,
-            documentId,
-            pairingId,
-            deviceId,
-            expectedRound: row.round,
-            current,
-          });
-        throw error;
+      } catch {
+        return diagnosePairingMutation({
+          ownerId,
+          documentId,
+          pairingId,
+          deviceId,
+          expectedRound: row.round,
+          current,
+        });
       }
       return {
         status: "committed",
@@ -1608,9 +1773,10 @@ export function createE2eeTransactionRepository(
       };
     },
 
-    // Both sides reveal a nonce and its reveal MAC. The first reveal moves the
-    // row to `revealed`; the second fills the other pair. A revealed value is
-    // never replaced.
+    // Both sides reveal a nonce and its reveal MAC. The first reveal fills its
+    // own slot and stays in `trusted_committed`; the row becomes `revealed` only
+    // when the other slot already holds its complete pair, so no decision can be
+    // recorded before both peers revealed. A revealed value is never replaced.
     async revealPairing({
       ownerId,
       documentId,
@@ -1638,12 +1804,6 @@ export function createE2eeTransactionRepository(
       const device = await deviceRow(ownerId, deviceId);
       if (!device) throw new SyncError("not_found");
       if (device.state === "revoked") throw new SyncError("device_revoked");
-      if (isNew && device.state !== "pending")
-        throw new SyncError("device_pending");
-      if (isTrusted && device.state !== "active")
-        throw new SyncError("device_pending");
-      if (row.state !== "trusted_committed" && row.state !== "revealed")
-        throw stateNotReadyError(row);
       const storedNonce = isNew ? row.new_nonce : row.trusted_nonce;
       const storedMac = isNew ? row.new_reveal_mac : row.trusted_reveal_mac;
       if (storedNonce !== null) {
@@ -1654,39 +1814,44 @@ export function createE2eeTransactionRepository(
           return { status: "revealed", pairing: pairingStateRecord(row) };
         throw new SyncError("pairing_replayed");
       }
+      if (row.state !== "trusted_committed") throw stateNotReadyError(row);
       const assignments = isNew
         ? "new_nonce = ?4, new_reveal_mac = ?5"
         : "trusted_nonce = ?4, trusted_reveal_mac = ?5";
       const emptySlot = isNew ? "new_nonce IS NULL" : "trusted_nonce IS NULL";
-      const statements = [
-        db
-          .prepare(
-            `UPDATE pairings SET ${assignments}, state = CASE WHEN state = 'trusted_committed' THEN 'revealed' ELSE state END, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state IN ('trusted_committed', 'revealed') AND round = ?7 AND expires_at > ?6 AND new_commitment IS NOT NULL AND trusted_commitment IS NOT NULL AND ${emptySlot} AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?2 AND d.owner_id = ?3)`,
-          )
-          .bind(
-            row.pairing_id,
-            documentId,
-            ownerId,
-            nonceBytes,
-            macBytes,
-            current,
-            row.round,
-          ),
-        pairingGuardStatement(pairingId),
-      ];
+      const otherComplete = isNew
+        ? "trusted_nonce IS NOT NULL AND trusted_reveal_mac IS NOT NULL"
+        : "new_nonce IS NOT NULL AND new_reveal_mac IS NOT NULL";
+      const participant = isNew
+        ? "new_device_id = ?8 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?8 AND v.owner_id = ?3 AND v.state = 'pending')"
+        : "trusted_device_id = ?8 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?8 AND v.owner_id = ?3 AND v.state = 'active')";
       try {
-        await db.batch(statements);
-      } catch (error) {
-        if (guardFired(error, guardDetail.pairing))
-          return diagnosePairingMutation({
-            ownerId,
-            documentId,
-            pairingId,
-            deviceId,
-            expectedRound: row.round,
-            current,
-          });
-        throw error;
+        await db.batch([
+          db
+            .prepare(
+              `UPDATE pairings SET ${assignments}, state = CASE WHEN ${otherComplete} THEN 'revealed' ELSE state END, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'trusted_committed' AND round = ?7 AND expires_at > ?6 AND new_commitment IS NOT NULL AND trusted_commitment IS NOT NULL AND ${emptySlot} AND ${participant}`,
+            )
+            .bind(
+              row.pairing_id,
+              documentId,
+              ownerId,
+              nonceBytes,
+              macBytes,
+              current,
+              row.round,
+              deviceId,
+            ),
+          pairingGuardStatement(pairingId),
+        ]);
+      } catch {
+        return diagnosePairingMutation({
+          ownerId,
+          documentId,
+          pairingId,
+          deviceId,
+          expectedRound: row.round,
+          current,
+        });
       }
       return {
         status: "revealed",
@@ -1695,14 +1860,13 @@ export function createE2eeTransactionRepository(
     },
 
     // Only the pinned trusted active device reports a human comparison failure.
-    // A rejection below three commits a fresh reserved round plus the durable
-    // (pairing, from round, to round, reject id) reset record and returns that
-    // reset. The third rejection commits the terminal `failed_attempts` row with
-    // its reject id and reports `attempts_exceeded`, exactly as the contract's
-    // error table describes. An exact retry with the same reject id returns the
-    // recorded result before the stale-round fence, with no attempt and no
-    // share; that is the only path on which a rejection reads back instead of
-    // throwing.
+    // A rejection is valid only on a complete `revealed` round whose attempt
+    // count is exactly round - 1, because the humans can compare only after
+    // both reveals. A rejection below three commits a fresh reserved round plus
+    // the durable reset record; the third commits the terminal row and reports
+    // `attempts_exceeded`. An exact retry with the same reject id and original
+    // round returns the recorded result before the stale-round fence, after the
+    // caller is authorized.
     async rejectPairing({
       ownerId,
       documentId,
@@ -1717,46 +1881,51 @@ export function createE2eeTransactionRepository(
       const round = requireRound(expectedRound);
       const id = requireRejectId(rejectId);
       requireDeviceId(deviceId);
-      let row = await requirePairingRow(ownerId, documentId, pairingId);
-      if (row.state === "failed_attempts" && row.terminal_reject_id === id)
-        return { status: "terminal", pairing: pairingStateRecord(row) };
-      const resetRow = await read(
-        `SELECT ${resetColumns} FROM pairing_round_resets WHERE pairing_id = ?1 AND from_round = ?2 AND reject_id = ?3`,
-        pairingId,
-        round,
-        id,
-      );
-      if (resetRow)
-        return {
-          status: "reset",
-          pairing: pairingStateRecord(row),
-          reset: resetRecord(resetRow),
-        };
-      if (row.round !== round) throw new SyncError("pairing_round_stale");
-      if (isLivePairingState(row.state) && row.expires_at <= current)
-        await expirePairing(row, current);
+      const row = await requirePairingRow(ownerId, documentId, pairingId);
       if (row.trusted_device_id !== deviceId) throw new SyncError("not_found");
       const device = await deviceRow(ownerId, deviceId);
       if (!device) throw new SyncError("not_found");
       if (device.state === "revoked") throw new SyncError("device_revoked");
       if (device.state !== "active") throw new SyncError("device_pending");
+
+      const exact = await exactRejectResult({
+        ownerId,
+        documentId,
+        pairingId,
+        row,
+        round,
+        rejectId: id,
+      });
+      if (exact) return exact;
+      if (row.round !== round) throw new SyncError("pairing_round_stale");
+      if (isLivePairingState(row.state) && row.expires_at <= current)
+        await expirePairing(row, round, current);
       if (row.state === "failed_attempts")
         throw new SyncError("attempts_exceeded");
       if (!isLivePairingState(row.state))
         throw new SyncError("pairing_replayed");
+      if (
+        row.state !== "revealed" ||
+        row.new_nonce === null ||
+        row.new_reveal_mac === null ||
+        row.trusted_nonce === null ||
+        row.trusted_reveal_mac === null ||
+        row.attempts !== round - 1
+      )
+        throw stateNotReadyError(row);
 
-      if (row.round === E2EE_LIMITS.pairingAttempts) {
+      if (round === E2EE_LIMITS.pairingAttempts) {
         try {
           await db.batch([
             db
               .prepare(
-                "UPDATE pairings SET state = 'failed_attempts', attempts = ?4, terminal_reject_id = ?5, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state IN ('reserved', 'new_committed', 'trusted_committed', 'revealed') AND round = ?4 AND attempts = ?4 - 1 AND expires_at > ?6 AND trusted_device_id = ?7 AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?2 AND d.owner_id = ?3) AND EXISTS (SELECT 1 FROM devices a WHERE a.device_id = ?7 AND a.owner_id = ?3 AND a.state = 'active')",
+                "UPDATE pairings SET state = 'failed_attempts', attempts = ?4, terminal_reject_id = ?5, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'revealed' AND round = ?4 AND attempts = ?4 - 1 AND new_nonce IS NOT NULL AND new_reveal_mac IS NOT NULL AND trusted_nonce IS NOT NULL AND trusted_reveal_mac IS NOT NULL AND expires_at > ?6 AND trusted_device_id = ?7 AND EXISTS (SELECT 1 FROM devices a WHERE a.device_id = ?7 AND a.owner_id = ?3 AND a.state = 'active')",
               )
               .bind(
                 row.pairing_id,
                 documentId,
                 ownerId,
-                row.round,
+                round,
                 id,
                 current,
                 deviceId,
@@ -1764,10 +1933,16 @@ export function createE2eeTransactionRepository(
             pairingGuardStatement(pairingId),
           ]);
         } catch (error) {
-          row = await pairingRow(ownerId, documentId, pairingId);
-          if (row?.state === "failed_attempts")
-            throw new SyncError("attempts_exceeded");
-          throw error;
+          const retry = await exactRejectResult({
+            ownerId,
+            documentId,
+            pairingId,
+            row: await requirePairingRow(ownerId, documentId, pairingId),
+            round,
+            rejectId: id,
+          });
+          if (retry) return retry;
+          throw storageError(error);
         }
         throw new SyncError("attempts_exceeded");
       }
@@ -1776,48 +1951,40 @@ export function createE2eeTransactionRepository(
         await db.batch([
           db
             .prepare(
-              "INSERT INTO pairing_round_resets (pairing_id, from_round, to_round, reject_id, created_at) SELECT ?1, ?2, ?2 + 1, ?3, ?4 WHERE EXISTS (SELECT 1 FROM pairings p WHERE p.pairing_id = ?1 AND p.document_id = ?5 AND p.owner_id = ?6 AND p.round = ?2 AND p.trusted_device_id = ?7 AND p.state IN ('reserved', 'new_committed', 'trusted_committed', 'revealed'))",
+              "INSERT INTO pairing_round_resets (pairing_id, from_round, to_round, reject_id, created_at) SELECT ?1, ?2, ?2 + 1, ?3, ?4 WHERE EXISTS (SELECT 1 FROM pairings p WHERE p.pairing_id = ?1 AND p.document_id = ?5 AND p.owner_id = ?6 AND p.round = ?2 AND p.state = 'revealed' AND p.attempts = ?2 - 1 AND p.trusted_device_id = ?7 AND p.new_nonce IS NOT NULL AND p.new_reveal_mac IS NOT NULL AND p.trusted_nonce IS NOT NULL AND p.trusted_reveal_mac IS NOT NULL)",
             )
-            .bind(
-              pairingId,
-              row.round,
-              id,
-              current,
-              documentId,
-              ownerId,
-              deviceId,
-            ),
+            .bind(pairingId, round, id, current, documentId, ownerId, deviceId),
           db
             .prepare(
-              "UPDATE pairings SET state = 'reserved', round = round + 1, attempts = attempts + 1, new_commitment = NULL, trusted_commitment = NULL, new_nonce = NULL, trusted_nonce = NULL, new_reveal_mac = NULL, trusted_reveal_mac = NULL, updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state IN ('reserved', 'new_committed', 'trusted_committed', 'revealed') AND round = ?5 AND expires_at > ?4 AND trusted_device_id = ?6 AND EXISTS (SELECT 1 FROM devices a WHERE a.device_id = ?6 AND a.owner_id = ?3 AND a.state = 'active')",
+              "UPDATE pairings SET state = 'reserved', round = round + 1, attempts = attempts + 1, new_commitment = NULL, trusted_commitment = NULL, new_nonce = NULL, trusted_nonce = NULL, new_reveal_mac = NULL, trusted_reveal_mac = NULL, updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'revealed' AND round = ?5 AND attempts = ?5 - 1 AND expires_at > ?4 AND trusted_device_id = ?6 AND EXISTS (SELECT 1 FROM devices a WHERE a.device_id = ?6 AND a.owner_id = ?3 AND a.state = 'active')",
             )
-            .bind(pairingId, documentId, ownerId, current, row.round, deviceId),
+            .bind(pairingId, documentId, ownerId, current, round, deviceId),
           pairingGuardStatement(pairingId),
         ]);
       } catch (error) {
+        const retry = await exactRejectResult({
+          ownerId,
+          documentId,
+          pairingId,
+          row: await requirePairingRow(ownerId, documentId, pairingId),
+          round,
+          rejectId: id,
+        });
+        if (retry) return retry;
         if (
           detailOf(error).includes(
             "UNIQUE constraint failed: pairing_round_resets",
           )
         )
           throw new SyncError("pairing_round_stale");
-        if (guardFired(error, guardDetail.pairing))
-          return diagnosePairingMutation({
-            ownerId,
-            documentId,
-            pairingId,
-            deviceId,
-            expectedRound: row.round,
-            current,
-          });
-        throw error;
+        throw storageError(error);
       }
       return {
         status: "reset",
         pairing: await pairingMutationResult(ownerId, documentId, pairingId),
         reset: {
-          fromRound: row.round,
-          toRound: row.round + 1,
+          fromRound: round,
+          toRound: round + 1,
           rejectId: id,
           createdAt: current,
         },
@@ -1826,7 +1993,8 @@ export function createE2eeTransactionRepository(
 
     // `user_cancel` is terminal `canceled`; the two cryptographic reasons are
     // terminal `failed` with the recorded reason. Neither charges an attempt or
-    // reclaims a share. An exact repeat returns the committed terminal row.
+    // reclaims a share. The participant role, owner, and device state are
+    // enforced inside the update, so a revoked participant cannot cancel.
     async cancelPairing({
       ownerId,
       documentId,
@@ -1861,7 +2029,7 @@ export function createE2eeTransactionRepository(
         await db.batch([
           db
             .prepare(
-              "UPDATE pairings SET state = ?4, cancel_reason = ?5, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state IN ('reserved', 'new_committed', 'trusted_committed', 'revealed', 'approved') AND round = ?7 AND expires_at > ?6 AND (new_device_id = ?8 OR trusted_device_id = ?8) AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?2 AND d.owner_id = ?3)",
+              "UPDATE pairings SET state = ?4, cancel_reason = ?5, updated_at = ?6 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state IN ('reserved', 'new_committed', 'trusted_committed', 'revealed', 'approved') AND round = ?7 AND expires_at > ?6 AND ((new_device_id = ?8 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?8 AND v.owner_id = ?3 AND v.state = 'pending')) OR (trusted_device_id = ?8 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?8 AND v.owner_id = ?3 AND v.state = 'active')))",
             )
             .bind(
               row.pairing_id,
@@ -1875,17 +2043,15 @@ export function createE2eeTransactionRepository(
             ),
           pairingGuardStatement(pairingId),
         ]);
-      } catch (error) {
-        if (guardFired(error, guardDetail.pairing))
-          return diagnosePairingMutation({
-            ownerId,
-            documentId,
-            pairingId,
-            deviceId,
-            expectedRound: row.round,
-            current,
-          });
-        throw error;
+      } catch {
+        return diagnosePairingMutation({
+          ownerId,
+          documentId,
+          pairingId,
+          deviceId,
+          expectedRound: row.round,
+          current,
+        });
       }
       return {
         status: terminalState,
@@ -1894,19 +2060,37 @@ export function createE2eeTransactionRepository(
     },
 
     // The peer observes a round reset through this read before it clears pins,
-    // the comparison gate, and any staged grant. A non-participant is
-    // indistinguishable from a foreign pairing: `not_found`.
+    // the comparison gate, and any staged grant. The pairing row and the last
+    // reset are read in one database snapshot, so a peer can never see a reset
+    // next to the preceding round's pins. A candidate trusted device may read
+    // the public state before it is pinned; a non-participant is `not_found`.
     async readPairingStatus({ ownerId, documentId, pairingId, deviceId }) {
       await ownedDocument(ownerId, documentId);
       requirePairingId(pairingId);
       requireDeviceId(deviceId);
-      const row = await requirePairingRow(ownerId, documentId, pairingId);
+      let results;
+      try {
+        results = await db.batch([
+          db
+            .prepare(
+              `SELECT ${pairingColumns} FROM pairings WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3`,
+            )
+            .bind(pairingId, documentId, ownerId),
+          db
+            .prepare(
+              `SELECT ${resetColumns} FROM pairing_round_resets WHERE pairing_id = ?1 ORDER BY from_round DESC LIMIT 1`,
+            )
+            .bind(pairingId),
+        ]);
+      } catch (error) {
+        throw storageError(error);
+      }
+      const row = results[0].results[0];
+      if (!row) throw new SyncError("not_found");
       if (
         deviceId !== row.new_device_id &&
         (row.trusted_device_id === null || deviceId !== row.trusted_device_id)
       ) {
-        // Before the trusted device is pinned, any active device of the owner
-        // is a candidate that must verify and pin the new commitment first.
         const candidate = await deviceRow(ownerId, deviceId);
         if (
           !candidate ||
@@ -1915,10 +2099,7 @@ export function createE2eeTransactionRepository(
         )
           throw new SyncError("not_found");
       }
-      const reset = await read(
-        `SELECT ${resetColumns} FROM pairing_round_resets WHERE pairing_id = ?1 ORDER BY from_round DESC LIMIT 1`,
-        pairingId,
-      );
+      const reset = results[1].results[0];
       return {
         pairing: pairingStateRecord(row),
         lastReset: reset ? resetRecord(reset) : null,
@@ -1927,9 +2108,12 @@ export function createE2eeTransactionRepository(
 
     // Approval stages one immutable grant snapshot, debits exactly one durable
     // active-epoch share, and moves the pairing to `approved`, all in one batch.
-    // It writes no live wrap, membership, or confirmation row. An exact retry
-    // returns the stored snapshot and spends no second share; a different
-    // manifest for the same pairing is `key_state_conflict` and is not stored.
+    // The parsed manifest is validated with the shared canonical encoder, its
+    // header and entering transition are bound to the pairing and committed key
+    // state, and its canonical bytes are what the snapshot stores. It writes no
+    // live wrap, membership, or confirmation row. An exact retry returns the
+    // stored snapshot; a different grant for the same pairing is
+    // `key_state_conflict` and is not stored.
     async approvePairing({
       ownerId,
       documentId,
@@ -1937,17 +2121,7 @@ export function createE2eeTransactionRepository(
       expectedRound,
       deviceId,
       grantId,
-      baseKeyVersion,
-      baseRotationId,
-      baseRosterHash,
-      proposedRosterHash,
-      manifest,
-      manifestMac,
-      proposedRoster,
-      baseMemberships,
-      baseConfirmations,
-      memberships,
-      confirmations,
+      grant,
     }) {
       const current = currentTime();
       const row = await admission({
@@ -1959,31 +2133,16 @@ export function createE2eeTransactionRepository(
       });
       requireDeviceId(deviceId);
       requireGrantId(grantId);
-      const epochVersion = requireEpoch(baseKeyVersion);
-      if (typeof baseRotationId !== "string")
-        throw new SyncError("malformed_request");
-      if (epochVersion === 1) {
-        if (baseRotationId !== "") throw new SyncError("malformed_request");
-      } else {
-        requireRotationId(baseRotationId);
-      }
-      const baseRosterBytes = requireDigestBytes(baseRosterHash, "roster_hash");
-      const proposedRosterBytes = requireDigestBytes(
-        proposedRosterHash,
-        "proposed_roster_hash",
-      );
-      const manifestBytes = toBytes(manifest);
-      const rosterBytes = toBytes(proposedRoster);
-      if (!manifestBytes || !rosterBytes)
-        throw new SyncError("malformed_request");
-      if (
-        manifestBytes.length < 1 ||
-        rosterBytes.length < 1 ||
-        manifestBytes.length > E2EE_STORAGE_LIMITS.maxManifestBytes ||
-        rosterBytes.length > E2EE_STORAGE_LIMITS.maxManifestBytes
-      )
+      const checkedGrant = requireGrantRecord(grant);
+      const manifest = checkedGrant.manifest;
+      const epochVersion = requireEpoch(manifest.base_key_version);
+      const manifestBytes = grantManifestBytes(manifest);
+      if (manifestBytes.length > E2EE_STORAGE_LIMITS.maxManifestBytes)
         throw new SyncError("request_too_large");
-      const manifestMacBytes = requireDigestBytes(manifestMac, "manifest_mac");
+      const manifestMacBytes = requireDigestBytes(
+        checkedGrant.mac,
+        "manifest_mac",
+      );
       if (row.trusted_device_id !== deviceId) throw new SyncError("not_found");
       const approver = await deviceRow(ownerId, deviceId);
       if (!approver) throw new SyncError("not_found");
@@ -1997,26 +2156,51 @@ export function createE2eeTransactionRepository(
       const keyState = await keyStateRow(documentId);
       if (!keyState) throw new SyncError("key_not_initialized");
       if (keyState.write_paused === 1) throw new SyncError("write_paused");
+      const bound = await grantBinding({
+        documentId,
+        pairingId,
+        round: row.round,
+        newDeviceId: row.new_device_id,
+        trustedDeviceId: deviceId,
+        keyState,
+        liveBaseMemberships: await membershipWires(documentId, epochVersion),
+        liveBaseConfirmations: await confirmationWires(
+          documentId,
+          epochVersion,
+        ),
+        liveBaseTransition:
+          epochVersion === 1
+            ? null
+            : await transitionWireRow(documentId, epochVersion),
+        newDeviceRow: newDevice,
+        trustedDeviceRow: approver,
+        grant: checkedGrant,
+      });
+      const identity = {
+        grantId,
+        baseKeyVersion: epochVersion,
+        baseRotationId: manifest.base_rotation_id,
+        baseRosterBytes: requireDigestBytes(
+          manifest.base_roster_hash,
+          "roster_hash",
+        ),
+        proposedRosterBytes: requireDigestBytes(
+          manifest.proposed_roster_hash,
+          "proposed_roster_hash",
+        ),
+        manifestBytes: bound.manifestBytes,
+        manifestMacBytes,
+        rosterBytes: bound.proposedRosterBytes,
+      };
       if (row.state === "approved") {
         const stored = await snapshotRow(ownerId, documentId, pairingId);
-        if (
-          stored &&
-          matchesSnapshot(stored, {
-            grantId,
-            baseKeyVersion: epochVersion,
-            baseRotationId,
-            baseRosterBytes,
-            proposedRosterBytes,
-            manifestBytes,
-            manifestMacBytes,
-            rosterBytes,
-          })
-        )
+        if (stored && matchesSnapshot(stored, identity))
           return {
             status: "read_back",
             pairing: pairingStateRecord(row),
             snapshot: snapshotRecord(stored),
             keyState: keyStateWire(keyState),
+            epoch: epochRecord(await epochRow(documentId, epochVersion)),
           };
         throw conflict("key_state_conflict", keyStateWire(keyState));
       }
@@ -2025,8 +2209,8 @@ export function createE2eeTransactionRepository(
       if (row.state !== "revealed") throw stateNotReadyError(row);
       if (
         keyState.active_key_version !== epochVersion ||
-        keyState.rotation_id !== baseRotationId ||
-        !sameBytes(keyState.roster_hash, baseRosterBytes)
+        keyState.rotation_id !== manifest.base_rotation_id ||
+        !sameBytes(keyState.roster_hash, identity.baseRosterBytes)
       )
         throw conflict("key_state_conflict", keyStateWire(keyState));
       const epoch = await epochRow(documentId, epochVersion);
@@ -2034,30 +2218,6 @@ export function createE2eeTransactionRepository(
         throw conflict("key_state_conflict", keyStateWire(keyState));
       if (epoch.share_count >= E2EE_LIMITS.maxActiveEpochShares)
         throw new SyncError("epoch_budget_exhausted");
-      assertEnrollmentSets({
-        documentId,
-        keyVersion: epochVersion,
-        newDeviceId: row.new_device_id,
-        trustedDeviceId: deviceId,
-        pairingId,
-        proposedRosterHashText: bytesToBase64Url(proposedRosterBytes),
-        cutoff: keyState.plaintext_cutoff_seq,
-        prefixDigestText: bytesToBase64Url(keyState.plaintext_prefix_digest),
-        newDevicePublicKey: {
-          crv: newDevice.public_key_crv,
-          x: newDevice.public_key_x,
-          y: newDevice.public_key_y,
-        },
-        liveBaseMemberships: await membershipWires(documentId, epochVersion),
-        liveBaseConfirmations: await confirmationWires(
-          documentId,
-          epochVersion,
-        ),
-        baseMemberships,
-        baseConfirmations,
-        memberships,
-        confirmations,
-      });
       await admit([E2EE_RATE_LIMIT_POLICIES.pairingApprovalAccount], {
         account: ownerId,
       });
@@ -2068,7 +2228,7 @@ export function createE2eeTransactionRepository(
         results = await db.batch([
           db
             .prepare(
-              "INSERT INTO pairing_grant_snapshots (grant_id, pairing_id, document_id, owner_id, base_key_version, base_rotation_id, base_roster_hash, proposed_roster_hash, manifest, manifest_mac, proposed_roster, created_at, expires_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 WHERE EXISTS (SELECT 1 FROM pairings p WHERE p.pairing_id = ?2 AND p.document_id = ?3 AND p.owner_id = ?4 AND p.state = 'revealed' AND p.round = ?14 AND p.expires_at > ?12 AND p.trusted_device_id = ?15) AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?3 AND d.owner_id = ?4) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?3 AND k.active_key_version = ?5 AND k.rotation_id = ?6 AND k.roster_hash = ?7 AND k.write_paused = 0) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?3 AND e.key_version = ?5 AND e.closed_at IS NULL AND e.share_count < ?17) AND EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?15 AND t.owner_id = ?4 AND t.state = 'active') AND EXISTS (SELECT 1 FROM devices n WHERE n.device_id = ?16 AND n.owner_id = ?4 AND n.state = 'pending')",
+              "INSERT INTO pairing_grant_snapshots (grant_id, pairing_id, document_id, owner_id, base_key_version, base_rotation_id, base_roster_hash, proposed_roster_hash, manifest, manifest_mac, proposed_roster, created_at, expires_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 WHERE EXISTS (SELECT 1 FROM pairings p WHERE p.pairing_id = ?2 AND p.document_id = ?3 AND p.owner_id = ?4 AND p.state = 'revealed' AND p.round = ?14 AND p.expires_at > ?12 AND p.trusted_device_id = ?15 AND p.new_nonce IS NOT NULL AND p.new_reveal_mac IS NOT NULL AND p.trusted_nonce IS NOT NULL AND p.trusted_reveal_mac IS NOT NULL AND p.attempts = p.round - 1) AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?3 AND d.owner_id = ?4) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?3 AND k.active_key_version = ?5 AND k.rotation_id = ?6 AND k.roster_hash = ?7 AND k.write_paused = 0) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?3 AND e.key_version = ?5 AND e.closed_at IS NULL AND e.share_count < ?17) AND EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?15 AND t.owner_id = ?4 AND t.state = 'active' AND t.public_key_x = ?18 AND t.public_key_y = ?19) AND EXISTS (SELECT 1 FROM devices n WHERE n.device_id = ?16 AND n.owner_id = ?4 AND n.state = 'pending' AND n.public_key_x = ?20 AND n.public_key_y = ?21)",
             )
             .bind(
               grantId,
@@ -2076,18 +2236,22 @@ export function createE2eeTransactionRepository(
               documentId,
               ownerId,
               epochVersion,
-              baseRotationId,
-              baseRosterBytes,
-              proposedRosterBytes,
-              manifestBytes,
+              manifest.base_rotation_id,
+              identity.baseRosterBytes,
+              identity.proposedRosterBytes,
+              bound.manifestBytes,
               manifestMacBytes,
-              rosterBytes,
+              bound.proposedRosterBytes,
               current,
               snapshotExpiry,
               row.round,
               deviceId,
               row.new_device_id,
               E2EE_LIMITS.maxActiveEpochShares,
+              manifest.trusted_public_key.x,
+              manifest.trusted_public_key.y,
+              manifest.new_public_key.x,
+              manifest.new_public_key.y,
             ),
           db
             .prepare(
@@ -2111,19 +2275,7 @@ export function createE2eeTransactionRepository(
             .bind(pairingId, documentId, ownerId, current, row.round),
           keyStateGuardStatement(documentId),
         ]);
-      } catch (error) {
-        const guarded =
-          guardFired(
-            error,
-            guardDetail.pairingRound,
-            guardDetail.epochRow,
-            guardDetail.keyState,
-          ) ||
-          detailOf(error).includes(
-            "UNIQUE constraint failed: pairing_grant_snapshots",
-          ) ||
-          detailOf(error).includes("grant_expiry_mismatch");
-        if (!guarded) throw error;
+      } catch {
         return diagnoseApprovalFailure({
           ownerId,
           documentId,
@@ -2131,9 +2283,7 @@ export function createE2eeTransactionRepository(
           deviceId,
           expectedRound: row.round,
           current,
-          epochVersion,
-          baseRotationId,
-          baseRosterBytes,
+          identity,
         });
       }
       if (results[0].meta.changes !== 1)
@@ -2144,9 +2294,7 @@ export function createE2eeTransactionRepository(
           deviceId,
           expectedRound: row.round,
           current,
-          epochVersion,
-          baseRotationId,
-          baseRosterBytes,
+          identity,
         });
       const stored = await snapshotRow(ownerId, documentId, pairingId);
       const updated = await requirePairingRow(ownerId, documentId, pairingId);
@@ -2165,12 +2313,16 @@ export function createE2eeTransactionRepository(
 
     // One atomic activation. The batch rechecks the base compare-and-set, the
     // pause flag, the approver's active state, the pending new device, its
-    // retained credential, the grant snapshot, and the epoch. It then inserts
-    // the proposed memberships first, replaces the confirmation set under the
-    // proposed roster hash, inserts the final wraps, marks the device active, and
-    // consumes the pairing. A failure at any step rolls the whole batch back.
-    // The exact retry is a read-back by pairing identifier and grant MAC, before
-    // the pending-only gate, and consumes nothing again.
+    // retained credential, the live account session, the exact unexpired
+    // snapshot, and the base epoch. The submitted manifest must re-encode
+    // byte-for-byte to the stored snapshot, and every live record is
+    // materialized from it. The batch inserts the enrolled membership first,
+    // replaces the confirmation set under the proposed roster hash, inserts the
+    // wraps into every retained epoch (including closed ones, without touching
+    // their rows or share counts), marks the device active, and consumes the
+    // pairing. A failure at any step rolls the whole batch back. The exact retry
+    // is a read-back by pairing identifier and grant MAC while the snapshot is
+    // unexpired, and consumes nothing again.
     async activateDeviceFromGrant({
       ownerId,
       documentId,
@@ -2178,13 +2330,9 @@ export function createE2eeTransactionRepository(
       expectedRound,
       deviceId,
       credentialDigest,
+      sessionDigest,
       grantId,
-      grantMac,
-      baseMemberships,
-      baseConfirmations,
-      memberships,
-      confirmations,
-      wraps,
+      grant,
     }) {
       const current = currentTime();
       const row = await admission({
@@ -2196,7 +2344,11 @@ export function createE2eeTransactionRepository(
       });
       requireDeviceId(deviceId);
       requireGrantId(grantId);
-      const presentedMac = requireDigestBytes(grantMac, "grant_mac");
+      const checkedGrant = requireGrantRecord(grant);
+      const presentedMac = requireDigestBytes(checkedGrant.mac, "grant_mac");
+      const sessionBytes = requireDigestBytes(sessionDigest, "session_digest");
+      const session = await sessionRow(ownerId, sessionBytes);
+      assertSession({ ownerId, current, session });
       if (row.new_device_id !== deviceId) throw new SyncError("not_found");
       const device = await deviceRow(ownerId, deviceId);
       if (!device) throw new SyncError("not_found");
@@ -2214,6 +2366,7 @@ export function createE2eeTransactionRepository(
       if (device.state === "active" && row.state === "activated") {
         if (
           stored &&
+          stored.expires_at > current &&
           stored.grant_id === grantId &&
           sameBytes(stored.manifest_mac, presentedMac)
         )
@@ -2244,6 +2397,8 @@ export function createE2eeTransactionRepository(
         throw conflict("key_state_conflict", keyStateWire(keyState));
       if (!sameBytes(stored.manifest_mac, presentedMac))
         throw conflict("key_state_conflict", keyStateWire(keyState));
+      if (stored.expires_at <= current)
+        throw conflict("key_state_conflict", keyStateWire(keyState));
       const epochVersion = stored.base_key_version;
       if (
         keyState.active_key_version !== epochVersion ||
@@ -2259,67 +2414,40 @@ export function createE2eeTransactionRepository(
       if (!approver) throw new SyncError("not_found");
       if (approver.state === "revoked") throw new SyncError("device_revoked");
       if (approver.state !== "active") throw new SyncError("device_pending");
-      const proposedRosterHashText = bytesToBase64Url(
-        stored.proposed_roster_hash,
-      );
-      assertEnrollmentSets({
+      const bound = await grantBinding({
         documentId,
-        keyVersion: epochVersion,
+        pairingId,
+        round: row.round,
         newDeviceId: deviceId,
         trustedDeviceId: row.trusted_device_id,
-        pairingId,
-        proposedRosterHashText,
-        cutoff: keyState.plaintext_cutoff_seq,
-        prefixDigestText: bytesToBase64Url(keyState.plaintext_prefix_digest),
-        newDevicePublicKey: {
-          crv: device.public_key_crv,
-          x: device.public_key_x,
-          y: device.public_key_y,
-        },
+        keyState,
         liveBaseMemberships: await membershipWires(documentId, epochVersion),
         liveBaseConfirmations: await confirmationWires(
           documentId,
           epochVersion,
         ),
-        baseMemberships,
-        baseConfirmations,
-        memberships,
-        confirmations,
+        liveBaseTransition:
+          epochVersion === 1
+            ? null
+            : await transitionWireRow(documentId, epochVersion),
+        newDeviceRow: device,
+        trustedDeviceRow: approver,
+        grant: checkedGrant,
       });
-      if (!Array.isArray(wraps) || wraps.length !== epochVersion)
-        throw new SyncError("malformed_request");
-      const approverKey = {
-        crv: approver.public_key_crv,
-        x: approver.public_key_x,
-        y: approver.public_key_y,
-      };
-      const deviceKey = {
-        crv: device.public_key_crv,
-        x: device.public_key_x,
-        y: device.public_key_y,
-      };
-      const versions = new Set();
-      for (const wrap of wraps) {
-        requireKeyEnvelope(wrap);
-        if (
-          wrap.document_id !== documentId ||
-          wrap.device_id !== deviceId ||
-          wrap.recipient_device_id !== deviceId ||
-          wrap.sender_device_id !== row.trusted_device_id ||
-          wrap.context !== "enrollment" ||
-          wrap.pairing_id !== pairingId
+      if (!sameBytes(stored.manifest, bound.manifestBytes))
+        throw conflict("key_state_conflict", keyStateWire(keyState));
+      if (
+        !sameBytes(stored.proposed_roster, bound.proposedRosterBytes) ||
+        !sameBytes(
+          stored.proposed_roster_hash,
+          requireDigestBytes(
+            bound.manifest.proposed_roster_hash,
+            "proposed_roster_hash",
+          ),
         )
-          throw new SyncError("malformed_request");
-        if (
-          !samePublicKey(wrap.recipient_public_key, deviceKey) ||
-          !samePublicKey(wrap.sender_public_key, approverKey)
-        )
-          throw new SyncError("device_key_conflict");
-        versions.add(wrap.key_version);
-      }
-      for (let version = 1; version <= epochVersion; version += 1) {
-        if (!versions.has(version)) throw new SyncError("malformed_request");
-      }
+      )
+        throw conflict("key_state_conflict", keyStateWire(keyState));
+      const writeTime = currentTime();
       const baseRosterBytes = new Uint8Array(stored.base_roster_hash);
       const proposedRosterBytes = new Uint8Array(stored.proposed_roster_hash);
       const guardBinds = [
@@ -2330,12 +2458,17 @@ export function createE2eeTransactionRepository(
         row.trusted_device_id,
         ownerId,
         deviceId,
+        sessionBytes,
+        writeTime,
+        pairingId,
+        stored.grant_id,
+        presentedMac,
       ];
       const statements = [db.prepare(activationGuardSql()).bind(...guardBinds)];
       // Only the new device's `enrolled` membership is written. The base
       // memberships already exist byte-equal under the same base roster hash,
       // which the batch's leading guard proves.
-      for (const record of memberships.filter(
+      for (const record of bound.memberships.filter(
         (candidate) => candidate.device_id === deviceId,
       )) {
         statements.push(
@@ -2363,7 +2496,7 @@ export function createE2eeTransactionRepository(
           .prepare(
             "UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND (SELECT COUNT(*) FROM device_memberships m WHERE m.document_id = ?1 AND m.key_version = ?2) <> ?3",
           )
-          .bind(documentId, epochVersion, memberships.length),
+          .bind(documentId, epochVersion, bound.memberships.length),
       );
       const replacement =
         await sideRecords.confirmationSetReplacementStatements({
@@ -2372,14 +2505,14 @@ export function createE2eeTransactionRepository(
           keyVersion: epochVersion,
           expectedRosterHash: baseRosterBytes,
           rosterHash: proposedRosterBytes,
-          confirmations,
+          confirmations: bound.confirmations,
         });
       statements.push(...replacement.statements);
-      for (const wrap of wraps) {
+      for (const wrap of bound.wraps) {
         statements.push(
           db
             .prepare(
-              "INSERT INTO device_key_envelopes (document_id, key_version, device_id, wrap_algorithm, suite, context, sender_device_id, sender_public_key_crv, sender_public_key_x, sender_public_key_y, recipient_device_id, recipient_public_key_crv, recipient_public_key_x, recipient_public_key_y, ephemeral_public_key_crv, ephemeral_public_key_x, ephemeral_public_key_y, hkdf_salt, nonce, wrapped_key, pairing_id, sas_transcript_binding, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23 WHERE EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?2 AND k.roster_hash = ?24 AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL))",
+              "INSERT INTO device_key_envelopes (document_id, key_version, device_id, wrap_algorithm, suite, context, sender_device_id, sender_public_key_crv, sender_public_key_x, sender_public_key_y, recipient_device_id, recipient_public_key_crv, recipient_public_key_x, recipient_public_key_y, ephemeral_public_key_crv, ephemeral_public_key_x, ephemeral_public_key_y, hkdf_salt, nonce, wrapped_key, pairing_id, sas_transcript_binding, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23 WHERE EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?1 AND k.active_key_version = ?24 AND k.roster_hash = ?25) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2)",
             )
             .bind(
               documentId,
@@ -2405,6 +2538,7 @@ export function createE2eeTransactionRepository(
               wrap.pairing_id,
               sasBindingColumn(wrap),
               current,
+              epochVersion,
               proposedRosterBytes,
             ),
         );
@@ -2419,7 +2553,7 @@ export function createE2eeTransactionRepository(
           .prepare(
             "UPDATE devices SET state = 'active', activated_at = ?3 WHERE device_id = ?1 AND owner_id = ?2 AND state = 'pending' AND credential_digest = ?4 AND credential_expires_at > ?5",
           )
-          .bind(deviceId, ownerId, current, presentedDigest, current),
+          .bind(deviceId, ownerId, writeTime, presentedDigest, writeTime),
         db
           .prepare(
             "UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND changes() = 0",
@@ -2427,9 +2561,9 @@ export function createE2eeTransactionRepository(
           .bind(documentId),
         db
           .prepare(
-            "UPDATE pairings SET state = 'activated', updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'approved' AND round = ?5",
+            "UPDATE pairings SET state = 'activated', updated_at = ?4 WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3 AND state = 'approved' AND round = ?5 AND expires_at > ?4",
           )
-          .bind(pairingId, documentId, ownerId, current, row.round),
+          .bind(pairingId, documentId, ownerId, writeTime, row.round),
         db
           .prepare(
             "UPDATE pairings SET state = NULL WHERE pairings.pairing_id = ?1 AND changes() = 0",
@@ -2443,7 +2577,7 @@ export function createE2eeTransactionRepository(
             documentId,
             epochVersion,
             proposedRosterBytes,
-            confirmations.length,
+            bound.confirmations.length,
             deviceId,
             pairingId,
           ),
@@ -2457,9 +2591,9 @@ export function createE2eeTransactionRepository(
           pairingId,
           deviceId,
           expectedRound: row.round,
-          stored,
-          presentedDigest,
-          current,
+          sessionDigest: sessionBytes,
+          credentialDigest: presentedDigest,
+          presentedMac,
           error,
         });
       }
@@ -2475,13 +2609,15 @@ export function createE2eeTransactionRepository(
       };
     },
 
-    // One rotation batch: version/rotation and roster compare-and-set, the
-    // survivor predicate with every omitted member revoked and every survivor
-    // active, one wrap, membership, and confirmation per survivor, the dual-MAC
-    // transition, the closed previous epoch, the new epoch row with one share per
-    // survivor, both roster hashes, the rotation identifier, and the cleared
-    // pause flags. The exact committed retry is a read-back; a regenerated batch
-    // loses with `rotation_conflict` and the first winner stays committed.
+    // One rotation batch: the ledger fence, the version/rotation and roster
+    // compare-and-set, the survivor predicate with every omitted member revoked
+    // and every survivor active with its pinned key, the canonical roster
+    // digest, one wrap, membership, and confirmation per survivor, the dual-MAC
+    // transition, the closed previous epoch, the new epoch row with one share
+    // per survivor, both roster hashes, the rotation identifier, and the cleared
+    // pause flags. The exact committed retry is the immutable ledger read-back;
+    // a regenerated batch loses with `rotation_conflict` and the first winner
+    // stays committed.
     async rotateDocumentEpoch({
       ownerId,
       documentId,
@@ -2518,33 +2654,42 @@ export function createE2eeTransactionRepository(
       if (nextVersion > E2EE_LIMITS.maxRetainedEpochs)
         throw new SyncError("epoch_limit_exceeded");
       requireRotationShape({ survivors, wraps, memberships, confirmations });
+      for (const wrap of wraps) requireKeyEnvelope(wrap);
+      for (const record of memberships) requireMembership(record);
+      for (const record of confirmations) requireConfirmation(record);
+      requireTransition(transition);
       const keyState = await keyStateRow(documentId);
       if (!keyState) throw new SyncError("key_not_initialized");
+      const fingerprint = await requestFingerprint({
+        kind: "rotation",
+        expectedActiveKeyVersion: expectedVersion,
+        expectedRotationId,
+        expectedRosterHash: bytesToBase64Url(expectedRosterBytes),
+        rotationId: nextRotationId,
+        rosterHash: bytesToBase64Url(rosterBytes),
+        survivors: [...survivors].toSorted(),
+        wraps: wraps.map(keyEnvelopeIdentity).toSorted(),
+        memberships: memberships.map(membershipIdentity).toSorted(),
+        confirmations: confirmations.map(confirmationIdentity).toSorted(),
+        transition: transitionIdentity(transition),
+      });
+      const ledgerRetry = await exactLedgerRetry({
+        documentId,
+        kind: "rotation",
+        operationId: nextRotationId,
+        fingerprint,
+        keyState,
+      });
+      if (ledgerRetry) return ledgerRetry;
       if (
         keyState.active_key_version !== expectedVersion ||
         keyState.rotation_id !== expectedRotationId
-      ) {
-        // A retry may have lost the response after the first commit. Only the
-        // exact committed batch reads back; anything else is a lost CAS.
-        const retry = await committedRotationRetry({
-          documentId,
-          nextVersion,
-          nextRotationId,
-          requested: rotationIdentity({
-            rosterHashText: bytesToBase64Url(rosterBytes),
-            wraps,
-            memberships,
-            confirmations,
-            transition,
-          }),
-        });
-        if (retry) return retry;
+      )
         throw conflict("rotation_conflict", keyStateWire(keyState));
-      }
       if (!sameBytes(keyState.roster_hash, expectedRosterBytes))
         throw conflict("roster_mismatch", keyStateWire(keyState));
       const fromRoster = await membershipWires(documentId, expectedVersion);
-      const input = await validateRotationSets({
+      const input = await assertRotationSets({
         ownerId,
         documentId,
         deviceId,
@@ -2558,13 +2703,19 @@ export function createE2eeTransactionRepository(
         memberships,
         confirmations,
         transition,
+        keyState,
       });
-      const requested = rotationIdentity({
-        rosterHashText: bytesToBase64Url(rosterBytes),
+      const result = rotationResult({
+        keyState,
+        nextVersion,
+        nextRotationId,
+        rosterBytes,
+        shareCount: input.survivors.length,
         wraps,
         memberships,
         confirmations,
         transition,
+        current,
       });
       await admit([E2EE_RATE_LIMIT_POLICIES.epochRotationDocument], {
         account: documentId,
@@ -2585,35 +2736,41 @@ export function createE2eeTransactionRepository(
         memberships,
         confirmations,
         transition,
+        keyState,
+        ledger: {
+          kind: "rotation",
+          operationId: nextRotationId,
+          fingerprint,
+          result,
+        },
         fromRosterIds: fromRoster.map((record) => record.device_id),
       });
       try {
         await db.batch(built.statements);
       } catch (error) {
-        const diagnosis = await diagnoseRotationFailure({
+        const retry = await exactLedgerRetry({
+          documentId,
+          kind: "rotation",
+          operationId: nextRotationId,
+          fingerprint,
+        });
+        if (retry) return retry;
+        throw await diagnoseRotationFailure({
           documentId,
           expectedVersion,
           expectedRotationId,
           expectedRosterBytes,
-          nextVersion,
-          nextRotationId,
-          requested,
           error,
         });
-        if (diagnosis) return diagnosis;
-        throw error;
       }
-      const next = await readCommittedRotation({ documentId, nextVersion });
-      if (!next || next.keyState.rotation_id !== nextRotationId)
-        throw new SyncError("temporarily_unavailable");
       return {
         status: "committed",
-        keyState: next.keyState,
-        epoch: next.epoch,
-        wraps: next.wraps,
-        memberships: next.memberships,
-        confirmations: next.confirmations,
-        transition: next.transition,
+        keyState: result.keyState,
+        epoch: result.epoch,
+        wraps,
+        memberships,
+        confirmations,
+        transition,
       };
     },
 
@@ -2622,14 +2779,10 @@ export function createE2eeTransactionRepository(
     // rotation; otherwise the batch commits the revocation with `write_paused`
     // and `pending_cutover` so every new append is rejected until a rotation
     // completes. Either way the target receives no new-epoch wrap. The last
-    // active device needs `acknowledge_unrecoverable`.
-    //
-    // The committed revocation is identified by the target's terminal row rather
-    // than by `revocation_id`: #205's schema has no revocation ledger and #206
-    // may not migrate, so a repeat is recognized by `state = 'revoked'`. A repeat
-    // is a no-write read-back of the committed result; a client that paused and
-    // later prepared a cutover clears the pause with `rotateDocumentEpoch`, which
-    // is the documented recovery path.
+    // active device needs `acknowledge_unrecoverable`. The committed result and
+    // the request fingerprint are journaled by `revocation_id`, so an exact
+    // retry returns the same revocation-shaped result, including a committed
+    // cutover, and a different body under the same id is a conflict.
     async revokeDevice({
       ownerId,
       documentId,
@@ -2657,13 +2810,63 @@ export function createE2eeTransactionRepository(
         expectedRosterHash,
         "roster_hash",
       );
+      let nextRotationId = null;
+      let rosterBytes = null;
+      if (cutover !== null && cutover !== undefined) {
+        nextRotationId = requireRotationId(cutover.rotationId);
+        rosterBytes = requireDigestBytes(cutover.rosterHash, "roster_hash");
+        requireRotationShape({
+          survivors: cutover.survivors,
+          wraps: cutover.wraps,
+          memberships: cutover.memberships,
+          confirmations: cutover.confirmations,
+        });
+        requireDeviceId(cutover.callerDeviceId);
+        for (const wrap of cutover.wraps) requireKeyEnvelope(wrap);
+        for (const record of cutover.memberships) requireMembership(record);
+        for (const record of cutover.confirmations) requireConfirmation(record);
+        requireTransition(cutover.transition);
+      }
+      const fingerprint = await requestFingerprint({
+        kind: "revocation",
+        deviceId,
+        expectedActiveKeyVersion: expectedVersion,
+        expectedRotationId,
+        expectedRosterHash: bytesToBase64Url(expectedRosterBytes),
+        acknowledgeUnrecoverable: acknowledgeUnrecoverable === true,
+        cutover:
+          nextRotationId === null
+            ? null
+            : {
+                rotationId: nextRotationId,
+                rosterHash: bytesToBase64Url(rosterBytes),
+                callerDeviceId: cutover.callerDeviceId,
+                survivors: [...cutover.survivors].toSorted(),
+                wraps: cutover.wraps.map(keyEnvelopeIdentity).toSorted(),
+                memberships: cutover.memberships
+                  .map(membershipIdentity)
+                  .toSorted(),
+                confirmations: cutover.confirmations
+                  .map(confirmationIdentity)
+                  .toSorted(),
+                transition: transitionIdentity(cutover.transition),
+              },
+      });
+      const keyState = await keyStateRow(documentId);
+      if (!keyState) throw new SyncError("key_not_initialized");
+      const ledgerRetry = await exactLedgerRetry({
+        documentId,
+        kind: "revocation",
+        operationId: revocationId,
+        fingerprint,
+        keyState,
+      });
+      if (ledgerRetry) return ledgerRetry;
       const target = await deviceRow(ownerId, deviceId);
       if (!target) throw new SyncError("not_found");
       if (target.state === "revoked")
-        return revokeReadBack({ ownerId, documentId, deviceId });
+        throw conflict("roster_mismatch", keyStateWire(keyState));
       if (target.state !== "active") throw new SyncError("device_pending");
-      const keyState = await keyStateRow(documentId);
-      if (!keyState) throw new SyncError("key_not_initialized");
       if (
         keyState.active_key_version !== expectedVersion ||
         keyState.rotation_id !== expectedRotationId
@@ -2682,6 +2885,12 @@ export function createE2eeTransactionRepository(
       if (active.length === 1 && acknowledgeUnrecoverable !== true)
         throw new SyncError("last_device_revocation");
       const acknowledge = acknowledgeUnrecoverable === true ? 1 : 0;
+      const revokedDevice = {
+        ...target,
+        state: "revoked",
+        revoked_at: current,
+        revoked_at_key_version: expectedVersion,
+      };
       const leading = revocationStatements({
         ownerId,
         documentId,
@@ -2691,9 +2900,32 @@ export function createE2eeTransactionRepository(
         current,
       });
 
-      if (cutover === null || cutover === undefined) {
+      if (nextRotationId === null) {
         if (keyState.write_paused === 1) throw new SyncError("write_paused");
+        const result = {
+          status: "revoked",
+          device: deviceStateRecord(revokedDevice),
+          keyState: keyStateWire({
+            ...keyState,
+            write_paused: 1,
+            pending_cutover: 1,
+            updated_at: current,
+          }),
+          cutover: null,
+        };
         const statements = [
+          db
+            .prepare(
+              "INSERT INTO e2ee_operation_ledger (document_id, operation_kind, operation_id, request_digest, result_json, committed_at) SELECT ?1, 'revocation', ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM e2ee_operation_ledger WHERE document_id = ?1 AND operation_kind = 'revocation' AND operation_id = ?2)",
+            )
+            .bind(
+              documentId,
+              revocationId,
+              fingerprint,
+              new TextEncoder().encode(JSON.stringify(result)),
+              current,
+            ),
+          ledgerGuardStatement(documentId),
           ...leading,
           db
             .prepare(
@@ -2715,6 +2947,13 @@ export function createE2eeTransactionRepository(
         try {
           await db.batch(statements);
         } catch (error) {
+          const retry = await exactLedgerRetry({
+            documentId,
+            kind: "revocation",
+            operationId: revocationId,
+            fingerprint,
+          });
+          if (retry) return retry;
           return diagnoseRevocationFailure({
             ownerId,
             documentId,
@@ -2726,26 +2965,13 @@ export function createE2eeTransactionRepository(
             error,
           });
         }
-        return {
-          status: "revoked",
-          device: deviceStateRecord(await deviceRow(ownerId, deviceId)),
-          keyState: keyStateWire(await keyStateRow(documentId)),
-          cutover: null,
-        };
+        return result;
       }
 
       const nextVersion = expectedVersion + 1;
       if (nextVersion > E2EE_LIMITS.maxRetainedEpochs)
         throw new SyncError("epoch_limit_exceeded");
-      const nextRotationId = requireRotationId(cutover.rotationId);
-      const rosterBytes = requireDigestBytes(cutover.rosterHash, "roster_hash");
-      requireRotationShape({
-        survivors: cutover.survivors,
-        wraps: cutover.wraps,
-        memberships: cutover.memberships,
-        confirmations: cutover.confirmations,
-      });
-      const input = await validateRotationSets({
+      const input = await assertRotationSets({
         ownerId,
         documentId,
         deviceId: cutover.callerDeviceId,
@@ -2759,19 +2985,38 @@ export function createE2eeTransactionRepository(
         memberships: cutover.memberships,
         confirmations: cutover.confirmations,
         transition: cutover.transition,
+        keyState,
         revokingDeviceId: deviceId,
       });
-      await admit([E2EE_RATE_LIMIT_POLICIES.epochRotationDocument], {
-        account: documentId,
-      });
-      await assertRotationSpacing({ documentId, expectedVersion, current });
-      const requested = rotationIdentity({
-        rosterHashText: bytesToBase64Url(rosterBytes),
+      const rotation = rotationResult({
+        keyState,
+        nextVersion,
+        nextRotationId,
+        rosterBytes,
+        shareCount: input.survivors.length,
         wraps: cutover.wraps,
         memberships: cutover.memberships,
         confirmations: cutover.confirmations,
         transition: cutover.transition,
+        current,
       });
+      const result = {
+        status: "revoked",
+        device: deviceStateRecord(revokedDevice),
+        keyState: rotation.keyState,
+        epoch: rotation.epoch,
+        cutover: {
+          rotationId: nextRotationId,
+          wraps: cutover.wraps,
+          memberships: cutover.memberships,
+          confirmations: cutover.confirmations,
+          transition: cutover.transition,
+        },
+      };
+      await admit([E2EE_RATE_LIMIT_POLICIES.epochRotationDocument], {
+        account: documentId,
+      });
+      await assertRotationSpacing({ documentId, expectedVersion, current });
       const built = buildRotationStatements({
         ownerId,
         documentId,
@@ -2787,25 +3032,29 @@ export function createE2eeTransactionRepository(
         memberships: cutover.memberships,
         confirmations: cutover.confirmations,
         transition: cutover.transition,
+        keyState,
+        ledger: {
+          kind: "revocation",
+          operationId: revocationId,
+          fingerprint,
+          result,
+        },
         leadingStatements: leading,
         fromRosterIds: roster.map((record) => record.device_id),
       });
       try {
         await db.batch(built.statements);
       } catch (error) {
-        const diagnosis = await diagnoseRotationFailure({
+        const retry = await exactLedgerRetry({
           documentId,
-          expectedVersion,
-          expectedRotationId,
-          expectedRosterBytes,
-          nextVersion,
-          nextRotationId,
-          requested,
-          revocationTargetId: deviceId,
-          acknowledge,
-          error,
+          kind: "revocation",
+          operationId: revocationId,
+          fingerprint,
         });
-        if (diagnosis) return diagnosis;
+        if (retry) return retry;
+        const targetAfter = await deviceRow(ownerId, deviceId);
+        if (targetAfter?.state === "revoked")
+          return revokedDeviceResult({ ownerId, documentId, deviceId });
         return diagnoseRevocationFailure({
           ownerId,
           documentId,
@@ -2817,22 +3066,7 @@ export function createE2eeTransactionRepository(
           error,
         });
       }
-      const next = await readCommittedRotation({ documentId, nextVersion });
-      if (!next || next.keyState.rotation_id !== nextRotationId)
-        throw new SyncError("temporarily_unavailable");
-      return {
-        status: "revoked",
-        device: deviceStateRecord(await deviceRow(ownerId, deviceId)),
-        keyState: next.keyState,
-        epoch: next.epoch,
-        cutover: {
-          rotationId: nextRotationId,
-          wraps: next.wraps,
-          memberships: next.memberships,
-          confirmations: next.confirmations,
-          transition: next.transition,
-        },
-      };
+      return result;
     },
   };
 }
