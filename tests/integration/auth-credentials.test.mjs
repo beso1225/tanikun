@@ -117,12 +117,10 @@ async function installFakeApi(page, origin) {
         json(200, {
           session: {
             account: { handle: HANDLE, display_name: "Alice" },
-            expires_at: Date.now() + 43_200_000,
-            idle_expires_at: Date.now() + 1_800_000,
+            expires_at: NOW + 43_200_000,
+            idle_expires_at: NOW + 1_800_000,
             recent_auth: recentAuth,
-            recent_auth_expires_at: recentAuth
-              ? Date.now() + 300_000
-              : Date.now() - 1,
+            recent_auth_expires_at: recentAuth ? NOW + 300_000 : NOW - 1,
             csrf_token: CSRF,
           },
         }),
@@ -389,25 +387,81 @@ test(
     const cancellation = await page.evaluate(async () => {
       const controller = globalThis.tanikunAuthController;
       const scope = await globalThis.tanikunAuthState.currentScope();
-      const sessionBefore = JSON.stringify(controller.state.session);
+      const sessionBefore = JSON.parse(
+        JSON.stringify(controller.state.session),
+      );
       const aborter = new AbortController();
+      const originalFetch = globalThis.fetch;
+      const originalGet = IDBObjectStore.prototype.get;
+      const originalAdd = IDBRequest.prototype.addEventListener;
+      let stepUpVerified = false;
+      let releaseRead = null;
+      let pausedResolve;
+      const paused = new Promise((finish) => {
+        pausedResolve = finish;
+      });
+      globalThis.fetch = async (...args) => {
+        const response = await originalFetch(...args);
+        if (String(args[0]).includes("/api/v1/auth/step-up/verify"))
+          stepUpVerified = true;
+        return response;
+      };
+      IDBObjectStore.prototype.get = function (...args) {
+        const request = originalGet.apply(this, args);
+        if (
+          stepUpVerified &&
+          this.name === "documents" &&
+          args[0] === "auth:state"
+        ) {
+          stepUpVerified = false;
+          request.pauseFinalScopeRead = true;
+        }
+        return request;
+      };
+      IDBRequest.prototype.addEventListener = function (
+        type,
+        listener,
+        options,
+      ) {
+        if (type === "success" && this.pauseFinalScopeRead) {
+          this.pauseFinalScopeRead = false;
+          const request = this;
+          const finished = new Promise((finish) => {
+            originalAdd.call(request, "success", finish, { once: true });
+          });
+          releaseRead = async () => {
+            await finished;
+            listener.call(request, { target: request });
+          };
+          pausedResolve();
+          return;
+        }
+        return originalAdd.call(this, type, listener, options);
+      };
       let code = "no_error";
       try {
-        await controller.ensureRecentAuth(scope, {
+        const pending = controller.ensureRecentAuth(scope, {
           signal: aborter.signal,
-          beforeCommit: () => aborter.abort(),
         });
+        await paused;
+        aborter.abort();
+        await releaseRead();
+        await pending;
       } catch (error) {
         code = error.code;
+      } finally {
+        globalThis.fetch = originalFetch;
+        IDBObjectStore.prototype.get = originalGet;
+        IDBRequest.prototype.addEventListener = originalAdd;
       }
       return {
         code,
-        recentAuth: controller.state.session?.recent_auth === true,
         sessionBefore,
+        sessionAfter: JSON.parse(JSON.stringify(controller.state.session)),
       };
     });
     assert.equal(cancellation.code, "aborted");
-    assert.equal(cancellation.recentAuth, false);
+    assert.deepEqual(cancellation.sessionAfter, cancellation.sessionBefore);
 
     await openAccount(page);
     await page.waitForFunction(() =>

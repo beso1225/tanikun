@@ -1079,7 +1079,7 @@ async function freshCsrf(expected) {
   return { csrfToken: session.csrf_token };
 }
 
-async function ensureRecentAuth(expected, signal, beforeCommit) {
+async function ensureRecentAuth(expected, signal) {
   const session = await activeStatus(expected);
   if (session.recent_auth === true) return;
   const result = await authClient.stepUp({
@@ -1090,7 +1090,6 @@ async function ensureRecentAuth(expected, signal, beforeCommit) {
   if (signal?.aborted)
     throw Object.assign(new Error("aborted"), { code: "aborted" });
   await checkCeremonyScope(expected);
-  if (beforeCommit !== undefined) await beforeCommit();
   if (signal?.aborted)
     throw Object.assign(new Error("aborted"), { code: "aborted" });
   state.session = {
@@ -2262,11 +2261,7 @@ function boot() {
     refresh,
     open: openDialog,
     ensureRecentAuth: async (expected, options) =>
-      ensureRecentAuth(
-        expected ?? scopeOf(state.auth),
-        options?.signal,
-        options?.beforeCommit,
-      ),
+      ensureRecentAuth(expected ?? scopeOf(state.auth), options?.signal),
     onSyncStatus: handleSyncStatus,
   };
   globalThis.tanikunAuthController = controller;
