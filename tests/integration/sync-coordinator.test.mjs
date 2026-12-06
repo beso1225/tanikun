@@ -1730,21 +1730,41 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
     };
     tx.onerror = () => fail(tx.error);
   });
+  const eligibleId = "e".repeat(64);
   await context.syncStore.enqueue(syncScope, [
     {
       change_id: remotes[0].change_id,
       envelope: { crypto_algorithm: "none" },
       order: 0,
     },
+    {
+      change_id: eligibleId,
+      envelope: { crypto_algorithm: "none" },
+      order: 1,
+    },
   ]);
-  context.transport.setPull(() => ({
+  let reconciliation = null;
+  context.transport.setPull((_document, { after: cursorAfter = 0 } = {}) => ({
     kind: "pulled",
     document_id: documentId,
-    changes: remotes,
+    changes: cursorAfter >= remotes.length ? [] : remotes,
     next_cursor: remotes.length,
     has_more: false,
     cursor: remotes.length,
   }));
+  const pushedIds = [];
+  context.transport.push = async (_document, envelopes) => {
+    pushedIds.push(...envelopes.map((envelope) => envelope.change_id));
+    return {
+      kind: "pushed",
+      document_id: documentId,
+      cursor: remotes.length + envelopes.length,
+      accepted: envelopes.map((envelope) => ({
+        change_id: envelope.change_id,
+        server_sequence: remotes.length + 1,
+      })),
+    };
+  };
   const e2ee = fakeE2ee({
     async decodePage({ changes }) {
       return changes.map((envelope) => ({
@@ -1756,18 +1776,15 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
         ),
       }));
     },
-    async reconcileOutbox({ entries, mergedCursor }) {
-      if (mergedCursor < remotes.length)
-        return {
-          dropped: [],
-          reencoded: 0,
-          missing: 0,
-          retained: 0,
-          oversized: [],
-        };
+    async reconcileOutbox({ entries, mergedCursor, localChanges }) {
+      reconciliation = {
+        ids: entries.map((entry) => entry.change_id),
+        localChanges: localChanges.length,
+        mergedCursor,
+      };
       return {
-        dropped: entries.map((entry) => entry.change_id),
-        reencoded: 0,
+        dropped: [],
+        reencoded: entries.length,
         missing: 0,
         retained: 0,
         oversized: [],
@@ -1788,6 +1805,10 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
   const retried = await coordinator.sync();
   assert.equal(retried.kind, "synced", JSON.stringify(retried));
   assert.deepEqual(await context.syncStore.listOutbox(syncScope), []);
+  // The recovered AES ID was acknowledged before reconciliation; the separate
+  // eligible legacy row was re-encoded and uploaded in the same run.
+  assert.equal(reconciliation.localChanges, remotes.length);
+  assert.deepEqual(reconciliation.ids, [eligibleId]);
   assert.equal(
     (await context.metadataStore.read(metadataKey())).mergedCursor,
     remotes.length,

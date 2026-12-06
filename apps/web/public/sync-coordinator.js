@@ -480,9 +480,24 @@ const retryable = (result) =>
     // sealed-prefix map. Entries already inside the merged prefix are dropped
     // after the planner commit; a change that no longer exists locally is
     // dropped with a count; anything else is re-encoded under the active epoch.
+    let recoveredChangeIds = new Set();
     const reconcileOutbox = async () => {
       if (!e2ee) return null;
-      const entries = await syncStore.listOutbox(syncScope());
+      let entries = await syncStore.listOutbox(syncScope());
+      const committed = entries.filter((entry) =>
+        recoveredChangeIds.has(entry.change_id),
+      );
+      if (committed.length > 0) {
+        await withAuthMutation(() =>
+          syncStore.acknowledge(
+            syncScope(),
+            committed.map((entry) => entry.change_id),
+          ),
+        );
+        entries = entries.filter(
+          (entry) => !recoveredChangeIds.has(entry.change_id),
+        );
+      }
       if (entries.length === 0) return null;
       const metadata = await metadataStore.read(metadataKey());
       const outcome = await e2ee.reconcileOutbox({
@@ -619,6 +634,7 @@ const retryable = (result) =>
       // The persistence instance still holds the pre-recovery null snapshot.
       // Hydrate it before legacy reconciliation and any same-window save.
       await storage.load();
+      recoveredChangeIds = new Set(hashes);
       return metadataStore.read(metadataKey());
     };
 
@@ -841,6 +857,7 @@ const retryable = (result) =>
       // uploads local history. The first page root check rejects independent
       // Automerge roots instead of silently merging two histories.
       discardedMissing = 0;
+      recoveredChangeIds = new Set();
       await pullPages(maxPageChanges);
       reconciled = await reconcileOutbox();
       await scanLocalChanges();
