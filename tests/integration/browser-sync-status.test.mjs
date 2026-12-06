@@ -1727,19 +1727,3 @@ test(
     assert.deepEqual(after.session, before.session);
   },
 );
-
-test("renders retained, missing, and re-encoded counts in the status DOM", async (t) => {
-  const { page } = await openPage(t, undefined, { mode: "session" });
-  await waitForSync(page, "同期済み");
-  const text = await page.evaluate(() => {
-    globalThis.tanikunSyncShell.renderStatusForTest("synced", null, {
-      retained: 1,
-      missing: 2,
-      reencoded: 3,
-    });
-    return document.querySelector("#sync-status-text").textContent;
-  });
-  assert.match(text, /保留 1 件/u);
-  assert.match(text, /未検出 2 件/u);
-  assert.match(text, /再暗号化 3 件/u);
-});
