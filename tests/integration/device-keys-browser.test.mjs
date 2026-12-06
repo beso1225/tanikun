@@ -654,6 +654,7 @@ test("creates one bootstrap proof across tabs and retains it through installatio
           deviceId,
           credential: credentialValue,
           expiresAt: expiry,
+          credentialRevision: 0,
         }),
       {
         value: scope,
@@ -704,6 +705,7 @@ test("creates one bootstrap proof across tabs and retains it through installatio
             deviceId: "A".repeat(43),
             credential: credentialValue,
             expiresAt: expiry,
+            credentialRevision: 0,
           }),
         { value: scope, credentialValue: credential, expiry: expiresAt },
       ),
@@ -1660,6 +1662,645 @@ test("lets the opposite flow acquire first and a delayed second-tab staging proc
       await pageA.evaluate(() => localStorage.getItem("flow-a-second-staged")),
       "1",
     );
+  } finally {
+    await context.close();
+  }
+});
+
+test("drives the shipped registration flow through an injected transport", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const credential = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x81));
+    const result = await page.evaluate(
+      async ({ value, credentialValue }) => {
+        const calls = [];
+        const transport = {
+          async register(request) {
+            calls.push(request);
+            if (request.credential === undefined)
+              return {
+                device: { credential_expires_at: 1_800_000_000_000 },
+                credential: credentialValue,
+                credential_revision: 0,
+              };
+            return { device: { credential_expires_at: 1_800_000_000_000 } };
+          },
+          async renewOptions() {
+            throw new Error("unexpected renewOptions");
+          },
+          async renewConfirm() {
+            throw new Error("unexpected renewConfirm");
+          },
+          async recoveryOptions() {
+            throw new Error("unexpected recoveryOptions");
+          },
+          async recoveryVerify() {
+            throw new Error("unexpected recoveryVerify");
+          },
+          async recoveryConfirm() {
+            throw new Error("unexpected recoveryConfirm");
+          },
+        };
+        const flow = await store.registerDeviceFlow(value, {
+          transport,
+          sessionToken: "C".repeat(43),
+        });
+        return { flow, calls };
+      },
+      { value: scope, credentialValue: credential },
+    );
+    assert.equal(result.flow.status, "installed");
+    assert.equal(result.flow.credential, credential);
+    assert.equal(result.flow.revision, 0);
+    assert.equal(result.flow.acknowledged, true);
+    assert.equal(result.calls.length, 2);
+    assert.equal(result.calls[0].credential, undefined);
+    assert.equal(result.calls[1].credential, credential);
+    assert.equal(result.calls[1].registrationRecovery, undefined);
+    assert.equal(
+      (await page.evaluate((value) => store.readCredential(value), scope))
+        .credential,
+      credential,
+    );
+    assert.equal(
+      await page.evaluate(
+        (value) => store.readRegistrationRecovery(value),
+        scope,
+      ),
+      null,
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("drives the shipped renewal and recovery flows through an injected transport", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const current = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x82));
+    const renewed = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x83));
+    const recovered = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x84));
+    const rotationId = e2ee.encodeBase64Url(new Uint8Array(16).fill(0x85));
+    const recoveryId = e2ee.encodeBase64Url(new Uint8Array(16).fill(0x86));
+    const challenge = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x87));
+    const prepared = await page.evaluate(
+      (value) => store.prepareRegistration(value),
+      scope,
+    );
+    await page.evaluate(
+      ({ value, deviceId, credential, expiry }) =>
+        store.completeRegistration(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+          credentialRevision: 0,
+        }),
+      {
+        value: scope,
+        deviceId: prepared.deviceId,
+        credential: current,
+        expiry: 1_800_000_000_000,
+      },
+    );
+    const renewal = await page.evaluate(
+      async ({
+        value,
+        credentialValue,
+        renewedValue,
+        rotationValue,
+        sessionTokenValue,
+      }) => {
+        let optionsCalls = 0;
+        let confirmCalls = 0;
+        const transport = {
+          async register() {
+            throw new Error("unexpected register");
+          },
+          async renewOptions({ credential }) {
+            optionsCalls += 1;
+            if (credential !== credentialValue)
+              throw new Error("unexpected renewal credential");
+            return {
+              rotation_id: rotationValue,
+              credential: renewedValue,
+              expires_at: Date.now() + 600_000,
+            };
+          },
+          async renewConfirm({ credential, rotationId: rotation, candidate }) {
+            confirmCalls += 1;
+            if (
+              credential !== credentialValue ||
+              rotation !== rotationValue ||
+              candidate !== renewedValue
+            )
+              throw new Error("unexpected renewal confirm");
+            return {
+              device: { credential_expires_at: 1_810_000_000_000 },
+              grace_expires_at: 1_700_000_600_000,
+              credential_revision: 1,
+            };
+          },
+          async recoveryOptions() {
+            throw new Error("unexpected recoveryOptions");
+          },
+          async recoveryVerify() {
+            throw new Error("unexpected recoveryVerify");
+          },
+          async recoveryConfirm() {
+            throw new Error("unexpected recoveryConfirm");
+          },
+        };
+        const flow = await store.renewDeviceFlow(value, {
+          transport,
+          sessionToken: sessionTokenValue,
+        });
+        return { flow, optionsCalls, confirmCalls };
+      },
+      {
+        value: scope,
+        credentialValue: current,
+        renewedValue: renewed,
+        rotationValue: rotationId,
+        sessionTokenValue: e2ee.encodeBase64Url(new Uint8Array(32).fill(0x44)),
+      },
+    );
+    assert.equal(renewal.flow.status, "installed");
+    assert.equal(renewal.flow.credential, renewed);
+    assert.equal(renewal.flow.expiresAt, 1_810_000_000_000);
+    assert.equal(renewal.flow.revision, 1);
+    assert.equal(renewal.optionsCalls, 1);
+    assert.equal(renewal.confirmCalls, 1);
+    assert.equal(
+      (await page.evaluate((value) => store.readCredential(value), scope))
+        .credential,
+      renewed,
+    );
+
+    const recovery = await page.evaluate(
+      async ({
+        value,
+        challengeValue,
+        recoveryValue,
+        recoveryIdValue,
+        sessionTokenValue,
+      }) => {
+        let verifiedSignature = null;
+        const transport = {
+          async register() {
+            throw new Error("unexpected register");
+          },
+          async renewOptions() {
+            throw new Error("unexpected renewOptions");
+          },
+          async renewConfirm() {
+            throw new Error("unexpected renewConfirm");
+          },
+          async recoveryOptions() {
+            return {
+              challenge_id: "AAAAAAAAAAAAAAAAAAAAAA",
+              challenge: challengeValue,
+              expires_at: Date.now() + 300_000,
+            };
+          },
+          async recoveryVerify({ challengeId, signature }) {
+            if (challengeId !== "AAAAAAAAAAAAAAAAAAAAAA")
+              throw new Error("unexpected challenge id");
+            verifiedSignature = signature;
+            return {
+              recovery_id: recoveryIdValue,
+              credential: recoveryValue,
+              expires_at: Date.now() + 600_000,
+            };
+          },
+          async recoveryConfirm({ recoveryId: serverRecoveryId, credential }) {
+            if (
+              serverRecoveryId !== recoveryIdValue ||
+              credential !== recoveryValue
+            )
+              throw new Error("unexpected recovery confirm");
+            return {
+              device: { credential_expires_at: 1_820_000_000_000 },
+              grace_expires_at: 1_810_000_600_000,
+              credential_revision: 2,
+            };
+          },
+        };
+        const flow = await store.recoverDeviceFlow(value, {
+          transport,
+          sessionToken: sessionTokenValue,
+        });
+        return { flow, verifiedSignature };
+      },
+      {
+        value: scope,
+        challengeValue: challenge,
+        recoveryValue: recovered,
+        recoveryIdValue: recoveryId,
+        sessionTokenValue: e2ee.encodeBase64Url(new Uint8Array(32).fill(0x45)),
+      },
+    );
+    assert.equal(recovery.flow.status, "installed");
+    assert.equal(recovery.flow.credential, recovered);
+    assert.equal(recovery.flow.revision, 2);
+    assert.match(recovery.verifiedSignature, /^[A-Za-z0-9_-]{86}$/u);
+    assert.equal(
+      (await page.evaluate((value) => store.readCredential(value), scope))
+        .credential,
+      recovered,
+    );
+    assert.equal(
+      await page.evaluate((value) => store.readRecoveryCandidate(value), scope),
+      null,
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("restarts a dropped committed confirm through the shipped flow after both deadlines", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const current = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x88));
+    const candidate = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x89));
+    const rotationId = e2ee.encodeBase64Url(new Uint8Array(16).fill(0x8a));
+    const sessionToken = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x8b));
+    const prepared = await page.evaluate(
+      (value) => store.prepareRegistration(value),
+      scope,
+    );
+    await page.evaluate(
+      ({ value, deviceId, credential, expiry }) =>
+        store.completeRegistration(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+          credentialRevision: 0,
+        }),
+      {
+        value: scope,
+        deviceId: prepared.deviceId,
+        credential: current,
+        expiry: 1_800_000_000_000,
+      },
+    );
+    const first = await page.evaluate(
+      async ({ value, candidateValue, rotationValue, session }) => {
+        globalThis.renewalPhase = 1;
+        globalThis.renewalHeaders = [];
+        globalThis.renewOptionsCalls = 0;
+        const transport = {
+          async register() {},
+          async renewOptions() {
+            globalThis.renewOptionsCalls += 1;
+            return {
+              // Already past the staging deadline; the grace deadline below is
+              // also past. The restart must resolve the server commit first.
+              rotation_id: rotationValue,
+              credential: candidateValue,
+              expires_at: Date.now() - 60_000,
+            };
+          },
+          async renewConfirm({ credential }) {
+            globalThis.renewalHeaders.push(credential);
+            if (globalThis.renewalPhase === 1)
+              throw Object.assign(new Error("dropped"), {
+                status: 0,
+                code: "network",
+              });
+            if (credential !== candidateValue)
+              throw Object.assign(new Error("stale"), {
+                status: 409,
+                code: "credential_rotation_stale",
+              });
+            return {
+              device: { credential_expires_at: 1_810_000_000_000 },
+              grace_expires_at: 1_700_000_000_000,
+              credential_revision: 1,
+            };
+          },
+          async recoveryOptions() {},
+          async recoveryVerify() {},
+          async recoveryConfirm() {},
+        };
+        const flow = await store.renewDeviceFlow(value, {
+          transport,
+          sessionToken: session,
+        });
+        return { flow, optionsCalls: globalThis.renewOptionsCalls };
+      },
+      {
+        value: scope,
+        candidateValue: candidate,
+        rotationValue: rotationId,
+        session: sessionToken,
+      },
+    );
+    assert.equal(first.flow.status, "pending");
+    assert.equal(first.optionsCalls, 1);
+    assert.notEqual(
+      await page.evaluate((value) => store.readRenewalCandidate(value), scope),
+      null,
+    );
+    // Reload and restart through the shipped maintain entry point after both
+    // deadlines. The candidate header must be tried first and the 200 installed.
+    const second = await page.evaluate(
+      async ({ value, session }) => {
+        globalThis.renewalPhase = 2;
+        const transport = {
+          async register() {},
+          async renewOptions() {
+            globalThis.renewOptionsCalls += 1;
+            throw new Error("renewOptions must not restart after a commit");
+          },
+          async renewConfirm({ credential }) {
+            globalThis.renewalHeaders.push(credential);
+            return {
+              device: { credential_expires_at: 1_810_000_000_000 },
+              grace_expires_at: 1_700_000_000_000,
+              credential_revision: 1,
+            };
+          },
+          async recoveryOptions() {},
+          async recoveryVerify() {},
+          async recoveryConfirm() {},
+        };
+        const flow = await store.maintainDeviceFlow(value, {
+          transport,
+          sessionToken: session,
+        });
+        return { flow, headers: globalThis.renewalHeaders };
+      },
+      { value: scope, session: sessionToken },
+    );
+    assert.equal(second.flow.status, "installed");
+    assert.equal(second.flow.credential, candidate);
+    assert.equal(second.flow.expiresAt, 1_810_000_000_000);
+    // The first flow's dropped call also pushed a header; the restart call is
+    // the latest one and must use the persisted candidate first.
+    assert.equal(second.headers.at(-1), candidate);
+    assert.equal(
+      (await page.evaluate((value) => store.readCredential(value), scope))
+        .credential,
+      candidate,
+    );
+    assert.equal(
+      await page.evaluate((value) => store.readRenewalCandidate(value), scope),
+      null,
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("serializes concurrent shipped renewal flows with a delayed response", async () => {
+  const context = await browser.newContext();
+  try {
+    const pageA = await newPage(context);
+    const pageB = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const current = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x8c));
+    const candidateA = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x8d));
+    const candidateB = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x8e));
+    const rotationA = e2ee.encodeBase64Url(new Uint8Array(16).fill(0x8f));
+    const rotationB = e2ee.encodeBase64Url(new Uint8Array(16).fill(0x90));
+    const sessionToken = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x91));
+    const prepared = await pageA.evaluate(
+      (value) => store.prepareRegistration(value),
+      scope,
+    );
+    await pageA.evaluate(
+      ({ value, deviceId, credential, expiry }) =>
+        store.completeRegistration(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+          credentialRevision: 0,
+        }),
+      {
+        value: scope,
+        deviceId: prepared.deviceId,
+        credential: current,
+        expiry: 1_800_000_000_000,
+      },
+    );
+    const startA = pageA.evaluate(
+      async ({ value, candidateValue, rotationValue, session }) => {
+        globalThis.releaseRenewal = null;
+        const transport = {
+          async register() {},
+          async renewOptions() {
+            return {
+              rotation_id: rotationValue,
+              credential: candidateValue,
+              expires_at: Date.now() + 600_000,
+            };
+          },
+          async renewConfirm() {
+            localStorage.setItem("a-confirm-in-flight", "1");
+            await new Promise((done) => {
+              globalThis.releaseRenewal = done;
+            });
+            return {
+              device: { credential_expires_at: 1_810_000_000_000 },
+              grace_expires_at: 1_700_000_600_000,
+              credential_revision: 1,
+            };
+          },
+          async recoveryOptions() {},
+          async recoveryVerify() {},
+          async recoveryConfirm() {},
+        };
+        const flow = await store.renewDeviceFlow(value, {
+          transport,
+          sessionToken: session,
+        });
+        localStorage.setItem("a-installed", flow.credential);
+        return flow;
+      },
+      {
+        value: scope,
+        candidateValue: candidateA,
+        rotationValue: rotationA,
+        session: sessionToken,
+      },
+    );
+    await pageB.waitForFunction(
+      () => localStorage.getItem("a-confirm-in-flight") === "1",
+    );
+    const startB = pageB.evaluate(
+      async ({
+        value,
+        candidateValue,
+        rotationValue,
+        session,
+        expectedCurrent,
+      }) => {
+        let optionsCredential = null;
+        const transport = {
+          async register() {},
+          async renewOptions({ credential }) {
+            optionsCredential = credential;
+            return {
+              rotation_id: rotationValue,
+              credential: candidateValue,
+              expires_at: Date.now() + 600_000,
+            };
+          },
+          async renewConfirm() {
+            return {
+              device: { credential_expires_at: 1_810_000_000_000 },
+              grace_expires_at: 1_700_000_600_000,
+              credential_revision: 2,
+            };
+          },
+          async recoveryOptions() {},
+          async recoveryVerify() {},
+          async recoveryConfirm() {},
+        };
+        const flow = await store.renewDeviceFlow(value, {
+          transport,
+          sessionToken: session,
+        });
+        return { flow, optionsCredential, expectedCurrent };
+      },
+      {
+        value: scope,
+        candidateValue: candidateB,
+        rotationValue: rotationB,
+        session: sessionToken,
+        expectedCurrent: candidateA,
+      },
+    );
+    await new Promise((done) => setTimeout(done, 100));
+    assert.equal(
+      await pageB.evaluate(() => localStorage.getItem("a-installed")),
+      null,
+    );
+    await pageA.evaluate(() => globalThis.releaseRenewal());
+    const first = await startA;
+    assert.equal(first.status, "installed");
+    assert.equal(first.credential, candidateA);
+    const second = await startB;
+    assert.equal(second.flow.status, "installed");
+    assert.equal(second.flow.credential, candidateB);
+    // The second flow only issued options after the first installation.
+    assert.equal(second.optionsCredential, candidateA);
+    assert.equal(
+      await pageA.evaluate(() => localStorage.getItem("a-installed")),
+      candidateA,
+    );
+    assert.equal(
+      (await pageA.evaluate((value) => store.readCredential(value), scope))
+        .credential,
+      candidateB,
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("never persists the raw Phase 5 CSRF token in IndexedDB", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const current = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x92));
+    const candidate = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x93));
+    const rotationId = e2ee.encodeBase64Url(new Uint8Array(16).fill(0x94));
+    const rawToken = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x5a));
+    const prepared = await page.evaluate(
+      (value) => store.prepareRegistration(value),
+      scope,
+    );
+    await page.evaluate(
+      ({ value, deviceId, credential, expiry }) =>
+        store.completeRegistration(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+          credentialRevision: 0,
+        }),
+      {
+        value: scope,
+        deviceId: prepared.deviceId,
+        credential: current,
+        expiry: 1_800_000_000_000,
+      },
+    );
+    await page.evaluate(
+      async ({ value, candidateValue, rotationValue, session }) => {
+        const transport = {
+          async register() {},
+          async renewOptions() {
+            return {
+              rotation_id: rotationValue,
+              credential: candidateValue,
+              expires_at: Date.now() + 600_000,
+            };
+          },
+          async renewConfirm() {
+            throw Object.assign(new Error("dropped"), {
+              status: 0,
+              code: "network",
+            });
+          },
+          async recoveryOptions() {},
+          async recoveryVerify() {},
+          async recoveryConfirm() {},
+        };
+        const flow = await store.renewDeviceFlow(value, {
+          transport,
+          sessionToken: session,
+        });
+        if (flow.status !== "pending") throw new Error("expected pending");
+      },
+      {
+        value: scope,
+        candidateValue: candidate,
+        rotationValue: rotationId,
+        session: rawToken,
+      },
+    );
+    const scan = await page.evaluate(
+      async ({ value, token }) => {
+        const discriminator = await store.sessionDiscriminator(token);
+        const database = await new Promise((done, fail) => {
+          const request = indexedDB.open("tanikun-e2ee", 1);
+          request.onsuccess = () => done(request.result);
+          request.onerror = () => fail(request.error);
+        });
+        const snapshots = {};
+        for (const name of database.objectStoreNames) {
+          const transaction = database.transaction(name, "readonly");
+          const records = await new Promise((done, fail) => {
+            const request = transaction.objectStore(name).getAll();
+            request.onsuccess = () => done(request.result);
+            request.onerror = () => fail(request.error);
+          });
+          snapshots[name] = records;
+        }
+        database.close();
+        const slot = await store.readRenewalCandidate(value);
+        return {
+          discriminator,
+          rawPresent: JSON.stringify(snapshots).includes(token),
+          slotDigest: slot === null ? null : slot.sessionDigest,
+          names: Object.keys(snapshots),
+        };
+      },
+      { value: scope, token: rawToken },
+    );
+    assert.equal(scan.rawPresent, false);
+    assert.notEqual(scan.discriminator, rawToken);
+    assert.equal(scan.slotDigest, scan.discriminator);
+    assert.ok(scan.names.includes("credentials"));
+    assert.ok(scan.names.includes("recoveries"));
   } finally {
     await context.close();
   }

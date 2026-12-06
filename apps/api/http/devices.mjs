@@ -918,6 +918,7 @@ async function recoveryConfirm({
 async function replaceRecoveryKey({
   request,
   admitted,
+  dependencies,
   device,
   deviceId,
   deviceRepository,
@@ -931,11 +932,21 @@ async function replaceRecoveryKey({
     throw new SyncError("device_session_invalid");
   requireMaintenanceState(device);
 
+  // Test-only deterministic interleaving point: the snapshot above was read by
+  // the route; a test may advance the credential here before the joined
+  // operation lookup. Production never supplies this dependency.
+  if (typeof dependencies?.beforeRecoveryKeyLookup === "function")
+    await dependencies.beforeRecoveryKeyLookup();
+
   const existing = await deviceRepository.findRecoveryKeyOperationView(
     admitted.session.userId,
     parsed.operationId,
   );
   if (existing !== null) {
+    // The retry is authorized only by the credential that is current in the
+    // same joined row that produced this retry result.
+    if (credentialKind(existing.device, presentedDigest, clock()) !== "current")
+      throw new SyncError("device_session_invalid");
     const sameKey =
       existing.operation.recoveryPublicKey.crv ===
         parsed.recoveryPublicKey.crv &&
@@ -970,6 +981,12 @@ async function replaceRecoveryKey({
       admitted.session.userId,
       parsed.operationId,
     );
+    if (committed !== null) {
+      if (
+        credentialKind(committed.device, presentedDigest, clock()) !== "current"
+      )
+        throw new SyncError("device_session_invalid");
+    }
     if (
       committed !== null &&
       committed.operation.deviceId === deviceId &&

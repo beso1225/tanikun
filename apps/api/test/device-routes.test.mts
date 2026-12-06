@@ -2972,3 +2972,90 @@ describe("Phase 6 Round 2 review regressions", () => {
     });
   });
 });
+
+describe("Phase 6 Round 3 review regressions", () => {
+  it("authorizes a recovery-key retry only while the joined view credential is current", async () => {
+    const { account, documentId, dependencies, clock } = context;
+    const registered = await registerDevice(account, documentId, dependencies);
+    const issued = await registered.response.json();
+    await activateDevice(account.userId, registered.keys.deviceId, clock);
+    const replacement = await newDeviceMaterial();
+    const operationId = base64Url(bytes(16, 0x97));
+    const body = {
+      operation_id: operationId,
+      recovery_public_key: replacement.recoveryPublicKey,
+    };
+    const first = await callDevice(
+      account,
+      documentId,
+      "recovery-key",
+      {
+        method: "POST",
+        deviceId: registered.keys.deviceId,
+        device: issued.credential,
+        body,
+      },
+      dependencies,
+    );
+    expect(first.status).toBe(200);
+    expect(
+      (await deviceRow(registered.keys.deviceId)).recovery_key_revision,
+    ).toBe(1);
+
+    const newCredential = base64Url(bytes(32, 0x98));
+    const newDigest = await sha256Bytes(
+      e2ee.decodeBase64Url(newCredential, 32),
+    );
+    const hooked = await handleApiRequest(
+      deviceRequest(account, documentId, "recovery-key", {
+        method: "POST",
+        deviceId: registered.keys.deviceId,
+        device: issued.credential,
+        body,
+      }),
+      deviceEnv(),
+      {
+        ...dependencies,
+        beforeRecoveryKeyLookup: async () => {
+          await env.DB.prepare(
+            "UPDATE devices SET credential_digest = ?2, grace_credential_digest = credential_digest, grace_expires_at = ?3, credential_revision = credential_revision + 1 WHERE device_id = ?1 AND owner_id = ?4",
+          )
+            .bind(
+              registered.keys.deviceId,
+              newDigest,
+              clock.current() + 600_000,
+              account.userId,
+            )
+            .run();
+        },
+      },
+    );
+    expect(hooked.status).toBe(403);
+    expect(await hooked.json()).toEqual({
+      error: { code: "device_session_invalid" },
+    });
+    const row = await deviceRow(registered.keys.deviceId);
+    expect(row.recovery_key_revision).toBe(1);
+    expect(base64Url(new Uint8Array(row.credential_digest))).toBe(
+      base64Url(newDigest),
+    );
+
+    // The same exact retry is authorized by the new current credential.
+    const retry = await callDevice(
+      account,
+      documentId,
+      "recovery-key",
+      {
+        method: "POST",
+        deviceId: registered.keys.deviceId,
+        device: newCredential,
+        body,
+      },
+      dependencies,
+    );
+    expect(retry.status).toBe(200);
+    expect(
+      (await deviceRow(registered.keys.deviceId)).recovery_key_revision,
+    ).toBe(1);
+  });
+});

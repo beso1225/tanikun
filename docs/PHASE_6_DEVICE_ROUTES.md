@@ -138,7 +138,8 @@ A new row is created `pending` and the response adds a one-time
 ```json
 {
   "device": { "...": "metadata above" },
-  "credential": "<43-character base64url>"
+  "credential": "<43-character base64url>",
+  "credential_revision": 0
 }
 ```
 
@@ -209,7 +210,15 @@ is `409 credential_rotation_stale`. The confirm response adds the server-derived
 committed read-back return the device projection from the same guarded database
 view that authorized the response. The browser installs the one-year credential
 lifetime and the ten-minute grace deadline instead of the candidate's staging
-expiry.
+expiry. A successful confirm returns:
+
+```json
+{
+  "device": { "...": "metadata above" },
+  "grace_expires_at": 1767226200000,
+  "credential_revision": 1
+}
+```
 
 On restart, a same-session expired slot is not discarded first: the client asks
 for the exact committed read-back with the persisted candidate as the header,
@@ -251,8 +260,9 @@ consumes it.
 `POST .../recovery/confirm` (recent auth, no device header) takes
 `{ "recovery_id": "...", "credential": "..." }` and installs the candidate
 with the same revision, session, and recent-auth compare-and-set as renewal.
-The response adds `grace_expires_at`. An exact committed retry returns `200`; a
-delayed or superseded confirm returns `409 credential_rotation_stale`. A newer credential or recovery-key revision
+The response adds `grace_expires_at` and `credential_revision`. An exact
+committed retry returns `200`; a delayed or superseded confirm returns `409
+credential_rotation_stale`. A newer credential or recovery-key revision
 invalidates every older challenge and candidate, so the first of a renewal and
 a recovery wins and the loser restarts.
 
@@ -328,25 +338,38 @@ no UI and no payload encryption.
   reuses an old candidate, and a second tab that replaces the slot makes an
   older confirm fail `candidate_mismatch` instead of installing the wrong
   candidate.
-- The `sessionDigest` discriminator is the Phase 5 CSRF token: an opaque
-  canonical base64url value held in memory, stable across reloads, and changed
-  by a re-sign-in. It is a local session discriminator, not the HttpOnly session
-  cookie or a server session identifier.
+- The durable slots bind a session discriminator, never the raw Phase 5 CSRF
+  token. The shipped flow entry points take the raw token, derive
+  `base64url(SHA-256("tanikun-e2ee-session-discriminator-v1:" + token))`, and
+  persist only that 43-character discriminator. It is stable across reloads and
+  changes on a re-sign-in, while the raw token stays in memory and never enters
+  IndexedDB. The low-level slot methods require the already-derived
+  discriminator.
 - Key creation takes the per-device Web Lock
   `tanikun-e2ee-device:<scope>`, so concurrent tabs of one account create
   exactly one identity and one bootstrap proof. Candidate writes take
   `tanikun-e2ee-credential:<scope>`. Session mutations require the Web Locks
   API and fail closed with `locks_unavailable` when `navigator.locks` is
   unavailable; there is no unlocked fallback.
-- `withDeviceFlow` holds the per-device flow lock
-  `tanikun-e2ee-flow:<scope>` across options or verify, durable staging,
-  confirm or committed read-back, and installation. A second tab therefore
-  cannot overwrite the local slot while an earlier confirm has committed on the
-  server; each individual write still takes the short auth-lock fence.
-  Registration uses the same flow lock around prepare, HTTP registration,
-  durable installation, and acknowledgement, and orders reordered responses by
-  the server's `credential_revision` so a late initial response cannot replace
-  the one-shot replacement.
+- The shipped `registerDeviceFlow`, `renewDeviceFlow`, `recoverDeviceFlow`, and
+  `maintainDeviceFlow` entry points hold the per-device flow lock
+  `tanikun-e2ee-flow:<scope>` across their whole request ordering: options or
+  verify, durable staging, confirm or committed read-back, and installation.
+  Registration uses the same lock around prepare, HTTP registration, durable
+  installation, and acknowledgement, and orders reordered responses by the
+  server's `credential_revision` so a late initial response cannot replace the
+  one-shot replacement. A second tab therefore cannot overwrite the local slot
+  while an earlier confirm has committed on the server; each individual write
+  still takes the short auth-lock fence.
+- The entry points accept an injected transport with `register`,
+  `renewOptions`, `renewConfirm`, `recoveryOptions`, `recoveryVerify`, and
+  `recoveryConfirm` async methods. They pass the device identifier and the
+  current credential where the route needs `X-Tanikun-Device`; the transport
+  returns the parsed success JSON and rejects a non-success response with
+  `{status, code}` (`status` 0 means a lost response). On a lost confirm the flow
+  keeps the durable slot and returns `pending`; `maintainDeviceFlow` performs the
+  authenticated committed read-back through the same transport before any
+  discard.
 - Every session continuation takes the shared Phase 5 auth mutation lock
   `tanikun-auth-v1` (the same lock `auth-state.js` and `sync-coordinator.js`
   use) and requires a bound `fence`. The fence is checked inside the lock before
@@ -389,9 +412,13 @@ serialization with an in-flight switch, generation fencing, concurrent
 registration with one bootstrap proof, the retained proof and acknowledgement,
 reordered registration responses ordered by `credential_revision`, installed
 credential expiry, atomic recovery installation, the committed read-back after
-both restart deadlines, the whole renewal flow under the per-device flow lock,
-the fail-closed no-Web-Locks path, the restart decision branches, a second tab
-replacing a candidate, and the unchanged `tanikun-planner` database.
+both restart deadlines, the shipped registration/renewal/recovery entry points
+with an injected transport, a dropped committed confirm restarted through
+`maintainDeviceFlow` after both deadlines, concurrent shipped renewal flows with
+a delayed response, the absence of the raw CSRF token from every IndexedDB
+record, the whole renewal flow under the per-device flow lock, the fail-closed
+no-Web-Locks path, the restart decision branches, a second tab replacing a
+candidate, and the unchanged `tanikun-planner` database.
 
 ## Deferred
 
