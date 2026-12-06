@@ -570,6 +570,8 @@ const retryable = (result) =>
           throw new SyncCoordinatorError("rollback");
         if (result.next_cursor > result.cursor)
           throw new SyncCoordinatorError("inconsistent_cursor");
+        if (result.changes.length > 0 && result.next_cursor <= cursor)
+          throw new SyncCoordinatorError("inconsistent_cursor");
         if (result.has_more !== result.next_cursor < result.cursor)
           throw new SyncCoordinatorError("inconsistent_cursor");
         observed = Math.max(observed, result.cursor);
