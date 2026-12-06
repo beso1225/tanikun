@@ -37,11 +37,18 @@ const SYNC_TRANSPORT = resolve(
   repositoryRoot,
   "apps/web/public/sync-transport.js",
 );
+const SYNC_STORE = resolve(repositoryRoot, "apps/web/public/sync-store.js");
+const SYNC_COORDINATOR = resolve(
+  repositoryRoot,
+  "apps/web/public/sync-coordinator.js",
+);
 
 const PAGE = `<!doctype html>
 <html lang="en">
   <head><meta charset="utf-8" /><title>e2ee session</title></head>
   <body>
+    <script src="/sync-store.js"></script>
+    <script src="/sync-coordinator.js"></script>
     <script type="module">
       import {
         createDeviceHttpTransport,
@@ -303,6 +310,8 @@ function startServer() {
       ["/sync-contract.mjs", { file: CONTRACT }],
       ["/sync-contract-e2ee.mjs", { file: E2EE_CONTRACT }],
       ["/sync-transport.js", { file: SYNC_TRANSPORT }],
+      ["/sync-store.js", { file: SYNC_STORE }],
+      ["/sync-coordinator.js", { file: SYNC_COORDINATOR }],
     ]);
     const entry = files.get(pathname);
     if (!entry) {
@@ -3439,5 +3448,212 @@ test("a stale pending cutoff is cleared and replaced by a fresh prefix", async (
     assert.ok(["initialized", "ready"].includes(result.ready));
     assert.equal(result.cutoffs.length, 3);
     assert.deepEqual(result.cutoffs, [3, 3, 4]);
+  });
+});
+
+test("real coordinator and prepare retain a real AES backlog on counter rollback", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker({ prefix: 0 });
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+      });
+      await session.prepare({ syncTransport: worker.transport });
+      const changeId = "a".repeat(64);
+      const envelope = await session.envelopeFor(
+        harness.encoder.encode(JSON.stringify({ version: 1, queued: true })),
+        { changeId },
+      );
+      const syncScope = `${scope.accountHandle}|${scope.apiOrigin}|${scope.documentId}`;
+      const syncStore = globalThis.tanikunSyncStore.createSyncStore({
+        indexedDB,
+      });
+      await syncStore.enqueue(syncScope, [
+        { change_id: changeId, envelope, order: 0 },
+      ]);
+      const before = await syncStore.listOutbox(syncScope);
+      await new Promise((done, fail) => {
+        const request = indexedDB.open("tanikun-e2ee", 1);
+        request.onsuccess = () => {
+          const database = request.result;
+          const tx = database.transaction("counters", "readwrite");
+          const store = tx.objectStore("counters");
+          const all = store.getAll();
+          const keys = store.getAllKeys();
+          let ready = 0;
+          const apply = () => {
+            ready += 1;
+            if (ready !== 2) return;
+            store.put(
+              { ...all.result[0], counter: 0, highWater: 1 },
+              keys.result[0],
+            );
+          };
+          all.onsuccess = apply;
+          keys.onsuccess = apply;
+          tx.oncomplete = () => {
+            database.close();
+            done();
+          };
+          tx.onerror = () => fail(tx.error);
+        };
+        request.onerror = () => fail(request.error);
+      });
+      const retried = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+      });
+      let pushes = 0;
+      const transport = {
+        ...worker.transport,
+        async push() {
+          pushes += 1;
+          return {
+            kind: "pushed",
+            document_id: scope.documentId,
+            cursor: 1,
+            accepted: [],
+          };
+        },
+      };
+      const coordinator =
+        globalThis.tanikunSyncCoordinator.createSyncCoordinator({
+          storage: {
+            async load() {},
+            snapshot: () => null,
+            changes: () => [],
+            validateText: () => true,
+          },
+          transport,
+          documentId: scope.documentId,
+          apiOrigin: scope.apiOrigin,
+          syncStore,
+          metadataStore: {
+            async read() {
+              return {
+                syncVersion: 1,
+                mergedCursor: 0,
+                observedHighWater: 0,
+              };
+            },
+          },
+          locks: null,
+          sleep: async () => {},
+          random: () => 0,
+          e2eeFactory: () => retried,
+        });
+      const outcome = await coordinator.sync();
+      const after = await syncStore.listOutbox(syncScope);
+      return {
+        code: outcome.code,
+        kind: outcome.kind,
+        pushes,
+        same: JSON.stringify(before) === JSON.stringify(after),
+        ciphertext: before[0].envelope.crypto_algorithm,
+      };
+    });
+    assert.equal(result.kind, "error");
+    assert.equal(result.code, "nonce_counter_lost");
+    assert.equal(result.pushes, 0);
+    assert.equal(result.same, true);
+    assert.equal(result.ciphertext, "AES-256-GCM");
+  });
+});
+
+test("a cutoff conflict restart preserves the durable observed floor", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker({ prefix: 3 });
+      const store = harness.createE2eeStore({ indexedDB, crypto });
+      const first = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+        deviceState: async () => "pending",
+      });
+      await first.prepare({
+        syncTransport: worker.transport,
+        observedHighWater: 3,
+      });
+      const existing = await store.readPrefix(scope);
+      await store.writePrefix(scope, { ...existing, observedHighWater: 8 });
+      await store.writePendingInit(scope, {
+        version: 1,
+        body: {
+          roster_hash: worker.state.keyState.roster_hash,
+          plaintext_prefix_digest:
+            worker.state.keyState.plaintext_prefix_digest,
+          expected_cutoff: worker.state.keyState.plaintext_cutoff_seq,
+          wrap: worker.state.wrap,
+          membership: worker.state.membership,
+          confirmation: worker.state.confirmation,
+        },
+        createdAt: Date.now(),
+      });
+      worker.state.keyState = null;
+      worker.state.cutoff = 4;
+      const extra = "4".repeat(64);
+      worker.state.changeIds.push(extra);
+      worker.state.rows.push(harness.noneRow(4, extra));
+      worker.state.pullOverride = () => {
+        throw Object.assign(new Error("offline"), {
+          code: "offline",
+          status: 0,
+        });
+      };
+      const second = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+      });
+      let offline;
+      try {
+        await second.prepare({
+          syncTransport: worker.transport,
+          observedHighWater: 3,
+        });
+        offline = "no_error";
+      } catch (error) {
+        offline = error.code;
+      }
+      const durable = await store.readPrefix(scope);
+      worker.state.pullOverride = () => ({
+        kind: "pulled",
+        document_id: scope.documentId,
+        changes: [],
+        next_cursor: 0,
+        has_more: false,
+        cursor: 0,
+      });
+      const third = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+      });
+      let regressed;
+      try {
+        await third.prepare({
+          syncTransport: worker.transport,
+          observedHighWater: 3,
+        });
+        regressed = "no_error";
+      } catch (error) {
+        regressed = error.code;
+      }
+      return { offline, floor: durable.observedHighWater, regressed };
+    });
+    assert.equal(result.offline, "offline");
+    assert.equal(result.floor, 8);
+    assert.equal(result.regressed, "rollback");
   });
 });

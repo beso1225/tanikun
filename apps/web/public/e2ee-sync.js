@@ -1930,9 +1930,24 @@ export function createE2eeSession({
           if (failure.code === "cutoff_conflict") {
             await withIdentityMutation(generation, signal, async () => {
               await store.clearPendingInit(scope);
-              // A completed prefix for the stale cutoff must not short-circuit
-              // the fresh pull for the new cutoff.
-              await store.writePrefix(scope, undefined);
+              // Invalidate the stale candidate map and cutoff, but keep the
+              // durable rollback floor. A fresh session may not have imported
+              // the higher staging observation into planner metadata yet.
+              const existing = await store.readPrefix(scope);
+              const floor = Math.max(
+                existing?.observedHighWater ?? 0,
+                observedBound,
+              );
+              observedBound = floor;
+              await store.writePrefix(scope, {
+                version: SESSION_RECORD_VERSION,
+                cutoff: null,
+                changeIds: [],
+                cursor: 0,
+                observedHighWater: floor,
+                complete: false,
+                digest: null,
+              });
             });
             // The stale cutoff is not resubmitted. Fall through to the bounded
             // fresh-prefix staging and new-cutoff initialization path.
