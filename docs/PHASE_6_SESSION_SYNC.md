@@ -179,3 +179,25 @@ flags, one active session, one document, one credential, account-bound planner
 state, encrypted rows only, offline edit and reload preservation, exact
 ciphertext-byte duplicate retry with no D1 change, unique Automerge heads,
 `last_seq` equality, an empty outbox, sanitized evidence, and harness cleanup.
+
+## Local verification (2026-12-06)
+
+Every command ran inside `nix develop` on branch
+`beso1225/phase6-p6-5-single-device-e2ee`.
+
+| Command                                                                            | Result                                                    |
+| ---------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `just test`                                                                        | 168 passed, 0 failed                                      |
+| `just test-d1`                                                                     | 436 passed, 0 failed                                      |
+| `just test-browser`                                                                | 110 passed, 0 failed                                      |
+| `just test-sync`                                                                   | 49 passed, 1 skipped (packaged-only case), 0 failed       |
+| `just test-session-proof`                                                          | 17 passed, 3 skipped (packaged-only cases), 0 failed      |
+| `just lint`                                                                        | passed                                                    |
+| `nix build path:.#web path:.#api path:.#release --no-link`                         | three outputs built                                       |
+| `node --test packaged-api release e2ee-contract sync-contract deployment-config`   | 47 passed with the Nix artifacts                          |
+| `TANIKUN_API_DIST=... node --test session-sync-packaged`                           | 1 passed against the packaged Worker                      |
+| `git diff --name-only origin/main...HEAD -- packages/domain packages/requirements` | empty                                                     |
+| `git ls-files`                                                                     | no `.cache/`, `_build/`, `*.generated.mbti`, or `result*` |
+
+The packaged-only session cases are skipped when `TANIKUN_WEB_DIST` and
+`TANIKUN_API_DIST` are unset; the same suite passes with both Nix outputs set.
