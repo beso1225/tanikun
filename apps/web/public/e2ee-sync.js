@@ -1822,12 +1822,15 @@ export function createE2eeSession({
       const current = requirePrepared();
       const decoded = [];
       for (const envelope of changes) {
-        if (
-          envelope?.crypto_algorithm === "AES-256-GCM" &&
-          typeof envelope.payload === "string" &&
-          atob(envelope.payload).length < 17
-        )
-          fail("payload_truncated");
+        if (envelope?.crypto_algorithm === "AES-256-GCM") {
+          let payloadLength;
+          try {
+            payloadLength = atob(envelope.payload ?? "").length;
+          } catch {
+            fail("malformed_response");
+          }
+          if (payloadLength < 17) fail("payload_truncated");
+        }
         let stored;
         try {
           stored = validateStoredEnvelope(envelope, scope.documentId);
