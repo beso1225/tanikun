@@ -518,9 +518,11 @@ const retryable = (result) =>
       let observed = initial.observedHighWater;
       const changes = [];
       const hashes = [];
-      const known = documentId
-        ? new Set(await syncStore.seenHashes(syncScope()))
-        : new Set();
+      // The recovered document starts empty, so a seen-hash cache entry is not
+      // evidence that the change bytes are available. Only hashes accumulated
+      // from the pulled pages satisfy dependencies.
+      const known = new Set();
+      let terminal = false;
       for (let pages = 0; pages < 10_000; pages += 1) {
         await verifyBoundSession();
         await checkFence();
@@ -587,10 +589,20 @@ const retryable = (result) =>
           }
         }
         cursor = result.next_cursor;
-        if (!result.has_more) break;
+        if (!result.has_more) {
+          terminal = true;
+          break;
+        }
       }
+      if (!terminal) throw new SyncCoordinatorError("too_many_pages");
       if (changes.length === 0)
         throw new SyncCoordinatorError("inconsistent_cursor");
+      const roots = new Set();
+      for (const bytes of changes) {
+        const change = globalThis.Automerge.decodeChange(bytes);
+        if (change.deps.length === 0) roots.add(change.hash);
+      }
+      if (roots.size !== 1) throw new SyncCoordinatorError("history_mismatch");
       await withAuthMutation(() => syncStore.markRemote(syncScope(), hashes));
       await checkFence();
       await metadataStore.applyPage({
@@ -604,6 +616,9 @@ const retryable = (result) =>
         observedHighWater: Math.max(observed, cursor),
         validate: (text) => storage.validateText?.(text) === true,
       });
+      // The persistence instance still holds the pre-recovery null snapshot.
+      // Hydrate it before legacy reconciliation and any same-window save.
+      await storage.load();
       return metadataStore.read(metadataKey());
     };
 
@@ -927,6 +942,7 @@ const retryable = (result) =>
       abort,
       status: () => currentStatus,
       documentId: () => documentId,
+      signal: controller.signal,
     };
   };
 

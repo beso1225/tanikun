@@ -1792,6 +1792,67 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
     (await context.metadataStore.read(metadataKey())).mergedCursor,
     remotes.length,
   );
+  // The recovered planner is hydrated in the same sync window.
+  assert.equal(context.storage.changes().length, remotes.length);
+  assert.ok(context.storage.snapshot()?.bytes?.length > 0);
+});
+
+test("missing-planner recovery ignores the seen cache and fails on unmet dependencies", async () => {
+  const context = await setup();
+  const remotes = context.baseChanges.map((change, index) =>
+    storedEnvelope(change, index + 1),
+  );
+  await context.storage.discard();
+  const database = await openPlannerDatabase(context.factory);
+  await new Promise((done, fail) => {
+    const tx = database.transaction("documents", "readwrite");
+    tx.objectStore("documents").put(
+      {
+        syncVersion: 1,
+        mergedCursor: 2,
+        observedHighWater: 2,
+      },
+      metadataKey(),
+    );
+    tx.oncomplete = () => {
+      database.close();
+      done();
+    };
+    tx.onerror = () => fail(tx.error);
+  });
+  const parentHash = Automerge.decodeChange(context.baseChanges[0]).hash;
+  await context.syncStore.markRemote(syncScope, [parentHash]);
+  await context.syncStore.enqueue(syncScope, [
+    {
+      change_id: "d".repeat(64),
+      envelope: { crypto_algorithm: "none" },
+      order: 0,
+    },
+  ]);
+  context.transport.setPull(() => ({
+    kind: "pulled",
+    document_id: documentId,
+    changes: [remotes[1]],
+    next_cursor: 2,
+    has_more: false,
+    cursor: 2,
+  }));
+  const e2ee = fakeE2ee({
+    async decodePage({ changes }) {
+      return changes.map((envelope) => ({
+        change_id: envelope.change_id,
+        bytes: context.baseChanges[1],
+      }));
+    },
+  });
+  const result = await coordinatorWith(context, e2ee).sync();
+  assert.equal(result.kind, "error");
+  assert.equal(result.code, "missing_dependency");
+  assert.equal(
+    (await context.metadataStore.read(metadataKey())).mergedCursor,
+    2,
+  );
+  assert.equal((await context.syncStore.listOutbox(syncScope)).length, 1);
 });
 
 test("bootstrap rejects a cursor below the durable staging floor", async () => {
@@ -1933,4 +1994,32 @@ test("bootstrap rejects a cursor below the planner high-water", async () => {
     (await context.metadataStore.read(metadataKey())).observedHighWater,
     5,
   );
+});
+
+test("a rolled-back counter stops before uploading a pre-encrypted backlog", async () => {
+  const context = await setup();
+  await context.syncStore.enqueue(syncScope, [
+    {
+      change_id: "c".repeat(64),
+      envelope: { crypto_algorithm: "none" },
+      order: 0,
+    },
+  ]);
+  let pushes = 0;
+  context.transport.push = async () => {
+    pushes += 1;
+    return { kind: "pushed", document_id: documentId, cursor: 1, accepted: [] };
+  };
+  const e2ee = fakeE2ee({
+    async prepare() {
+      throw Object.assign(new Error("nonce_counter_lost"), {
+        code: "nonce_counter_lost",
+      });
+    },
+  });
+  const result = await coordinatorWith(context, e2ee).sync();
+  assert.equal(result.kind, "error");
+  assert.equal(result.code, "nonce_counter_lost");
+  assert.equal(pushes, 0);
+  assert.equal((await context.syncStore.listOutbox(syncScope)).length, 1);
 });
