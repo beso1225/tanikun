@@ -1467,8 +1467,10 @@ export function createE2eeTransactionRepository(
   return {
     // Reservation is the only creation path. One live pairing exists per
     // (document, new device); a second reservation is `pairing_replayed`. The
-    // account device cap and the two pairing-creation windows are enforced
-    // before the row is written.
+    // two pairing-creation windows are enforced before the row is written, and
+    // the account device cap is re-checked: #207's registration already rejects
+    // the device that would exceed the cap, so a strictly greater count means
+    // the account is over it and the ceremony must not start.
     async reservePairing({
       ownerId,
       documentId,
@@ -1694,10 +1696,13 @@ export function createE2eeTransactionRepository(
 
     // Only the pinned trusted active device reports a human comparison failure.
     // A rejection below three commits a fresh reserved round plus the durable
-    // (pairing, from round, to round, reject id) reset record. The third
-    // rejection is terminal and stores its reject id on the pairing row. An
-    // exact retry with the same reject id and old round returns the recorded
-    // result before the stale-round fence, with no attempt and no share.
+    // (pairing, from round, to round, reject id) reset record and returns that
+    // reset. The third rejection commits the terminal `failed_attempts` row with
+    // its reject id and reports `attempts_exceeded`, exactly as the contract's
+    // error table describes. An exact retry with the same reject id returns the
+    // recorded result before the stale-round fence, with no attempt and no
+    // share; that is the only path on which a rejection reads back instead of
+    // throwing.
     async rejectPairing({
       ownerId,
       documentId,
@@ -2618,6 +2623,13 @@ export function createE2eeTransactionRepository(
     // and `pending_cutover` so every new append is rejected until a rotation
     // completes. Either way the target receives no new-epoch wrap. The last
     // active device needs `acknowledge_unrecoverable`.
+    //
+    // The committed revocation is identified by the target's terminal row rather
+    // than by `revocation_id`: #205's schema has no revocation ledger and #206
+    // may not migrate, so a repeat is recognized by `state = 'revoked'`. A repeat
+    // is a no-write read-back of the committed result; a client that paused and
+    // later prepared a cutover clears the pause with `rotateDocumentEpoch`, which
+    // is the documented recovery path.
     async revokeDevice({
       ownerId,
       documentId,
