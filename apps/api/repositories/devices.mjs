@@ -35,6 +35,25 @@ function samePublicKey(row, publicKey) {
   );
 }
 
+function optionalDigest(value) {
+  return value === null || value === undefined ? null : new Uint8Array(value);
+}
+
+function viewDeviceRecord(row) {
+  return {
+    deviceId: row.device_id,
+    createdAt: row.created_at,
+    state: row.state,
+    activatedAt: row.activated_at ?? null,
+    revokedAt: row.revoked_at ?? null,
+    credentialExpiresAt: row.credential_expires_at,
+    credentialRevision: row.credential_revision,
+    graceExpiresAt: row.grace_expires_at ?? null,
+    credentialDigest: new Uint8Array(row.credential_digest),
+    graceCredentialDigest: optionalDigest(row.grace_credential_digest),
+  };
+}
+
 function credentialOperationRecord(row) {
   return {
     deviceId: row.device_id,
@@ -277,13 +296,18 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       throw new SyncError("malformed_request");
     const revision = expectedCredentialRevision + 1;
     const recentPredicate = requireRecentAuth
-      ? " AND s.recent_auth_at > ?8 - 300000"
+      ? ` AND s.recent_auth_at > ?8 - ${AUTH_STORAGE_LIMITS.recentAuthWindowMs}`
       : "";
     const sessionPredicate = ` AND EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?7 AND s.user_id = ?2 AND s.revoked_at IS NULL AND s.expires_at > ?8 AND s.idle_expires_at > ?8${recentPredicate})`;
+    // A renewal may only install while the presented current credential is
+    // still unexpired. Recovery exists precisely because the old credential can
+    // already be expired, so it does not carry this predicate.
+    const predecessorPredicate =
+      purpose === "renewal" ? " AND credential_expires_at > ?8" : "";
     const statements = [
       db
         .prepare(
-          `UPDATE devices SET credential_digest = ?12, grace_credential_digest = credential_digest, grace_expires_at = ?9, credential_expires_at = ?10, credential_revision = credential_revision + 1, last_credential_operation_id = ?6, last_credential_operation_purpose = ?5, last_credential_operation_expires_at = ?11 WHERE device_id = ?1 AND owner_id = ?2 AND credential_revision = ?3 AND recovery_key_revision = ?4 AND EXISTS (SELECT 1 FROM device_credential_candidates c WHERE c.device_id = ?1 AND c.purpose = ?5 AND c.operation_id = ?6 AND c.credential_digest = ?12 AND c.credential_revision = ?3 AND c.recovery_key_revision = ?4 AND c.session_digest = ?7 AND c.expires_at > ?8)${sessionPredicate}`,
+          `UPDATE devices SET credential_digest = ?12, grace_credential_digest = credential_digest, grace_expires_at = ?9, credential_expires_at = ?10, credential_revision = credential_revision + 1, last_credential_operation_id = ?6, last_credential_operation_purpose = ?5, last_credential_operation_expires_at = ?11 WHERE device_id = ?1 AND owner_id = ?2 AND credential_revision = ?3 AND recovery_key_revision = ?4 AND EXISTS (SELECT 1 FROM device_credential_candidates c WHERE c.device_id = ?1 AND c.purpose = ?5 AND c.operation_id = ?6 AND c.credential_digest = ?12 AND c.credential_revision = ?3 AND c.recovery_key_revision = ?4 AND c.session_digest = ?7 AND c.expires_at > ?8)${predecessorPredicate}${sessionPredicate}`,
         )
         .bind(
           deviceId,
@@ -327,10 +351,19 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
           "UPDATE devices SET credential_revision = NULL WHERE device_id = ?1 AND changes() <> 1",
         )
         .bind(deviceId),
+      // Return the committed projection from the same batch/view that wrote it,
+      // so a concurrent operation cannot make the response use a newer or
+      // older device snapshot than the one this CAS installed.
+      db
+        .prepare(
+          `SELECT ${deviceColumns} FROM devices WHERE device_id = ?1 AND owner_id = ?2`,
+        )
+        .bind(deviceId, ownerId),
     ];
     return {
       statements,
       installIndex: 0,
+      deviceIndex: statements.length - 1,
       revision,
       createdAt: current,
       graceExpiresAt: graceExpiry,
@@ -378,7 +411,7 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       try {
         result = await db
           .prepare(
-            "UPDATE devices SET credential_digest = ?3, credential_expires_at = ?4, registration_recovery_digest = NULL WHERE device_id = ?1 AND owner_id = ?2 AND state = 'pending' AND activated_at IS NULL AND registration_recovery_digest = ?5 AND (?6 IS NULL OR EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?6 AND s.user_id = ?2 AND s.revoked_at IS NULL AND s.expires_at > ?7 AND s.idle_expires_at > ?7))",
+            "UPDATE devices SET credential_digest = ?3, credential_expires_at = ?4, registration_recovery_digest = NULL, credential_revision = credential_revision + 1 WHERE device_id = ?1 AND owner_id = ?2 AND state = 'pending' AND activated_at IS NULL AND registration_recovery_digest = ?5 AND (?6 IS NULL OR EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?6 AND s.user_id = ?2 AND s.revoked_at IS NULL AND s.expires_at > ?7 AND s.idle_expires_at > ?7))",
           )
           .bind(
             deviceId,
@@ -393,12 +426,12 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       } catch (error) {
         throw storageError(error);
       }
-      const row = await requireDevice(ownerId, deviceId);
+      const row = await readCredentialRow(ownerId, deviceId);
       if (result.meta.changes !== 1)
         await assertLiveSession(ownerId, session, current);
       return {
         updated: result.meta.changes === 1,
-        device: deviceRecord(row),
+        device: row,
       };
     },
 
@@ -427,10 +460,18 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       } catch (error) {
         throw storageError(error);
       }
-      const row = await requireDevice(ownerId, deviceId);
+      const row = await readCredentialRow(ownerId, deviceId);
+      if (result.meta.changes !== 1)
+        await assertLiveSession(ownerId, session, current);
+      const acknowledged =
+        row !== null &&
+        row.state === "pending" &&
+        sameBytes(row.credentialDigest, digest) &&
+        row.registrationRecoveryDigest === null;
       return {
         updated: result.meta.changes === 1,
-        device: deviceRecord(row),
+        acknowledged,
+        device: row,
       };
     },
 
@@ -459,6 +500,7 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       expectedCredentialRevision,
       expectedRecoveryKeyRevision,
       expectedCredentialDigest,
+      requireRecentAuth = false,
     }) {
       requireDeviceId(deviceId);
       if (purpose !== "renewal" && purpose !== "recovery")
@@ -480,12 +522,15 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       const createdAt = requireTimestamp(now());
       const expiresAt =
         createdAt + E2EE_STORAGE_LIMITS.credentialCandidateLifetimeMs;
+      const recentPredicate = requireRecentAuth
+        ? ` AND s.recent_auth_at > ?8 - ${AUTH_STORAGE_LIMITS.recentAuthWindowMs}`
+        : "";
       let results;
       try {
         results = await db.batch([
           db
             .prepare(
-              "INSERT OR REPLACE INTO device_credential_candidates (device_id, purpose, operation_id, credential_digest, session_digest, credential_revision, recovery_key_revision, created_at, expires_at) SELECT v.device_id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM devices v WHERE v.device_id = ?1 AND v.owner_id = ?10 AND v.state <> 'pending' AND v.credential_revision = ?6 AND v.recovery_key_revision = ?7 AND v.credential_digest = ?11 AND v.credential_expires_at > ?8",
+              `INSERT OR REPLACE INTO device_credential_candidates (device_id, purpose, operation_id, credential_digest, session_digest, credential_revision, recovery_key_revision, created_at, expires_at) SELECT v.device_id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM devices v WHERE v.device_id = ?1 AND v.owner_id = ?10 AND v.state <> 'pending' AND v.credential_revision = ?6 AND v.recovery_key_revision = ?7 AND v.credential_digest = ?11 AND v.credential_expires_at > ?8 AND EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?5 AND s.user_id = ?10 AND s.revoked_at IS NULL AND s.expires_at > ?8 AND s.idle_expires_at > ?8${recentPredicate})`,
             )
             .bind(
               deviceId,
@@ -513,11 +558,21 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
             "NOT NULL constraint failed: devices.credential_revision",
           )
         )
-          throw new SyncError("credential_rotation_stale");
+          throw await diagnoseMutationGuard({
+            ownerId,
+            sessionDigest: session,
+            current: createdAt,
+            requireRecentAuth,
+          });
         throw storageError(error);
       }
       if (results[0].meta.changes !== 1)
-        throw new SyncError("credential_rotation_stale");
+        throw await diagnoseMutationGuard({
+          ownerId,
+          sessionDigest: session,
+          current: createdAt,
+          requireRecentAuth,
+        });
       return {
         deviceId,
         purpose,
@@ -542,6 +597,7 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       sessionDigest,
       expectedCredentialRevision,
       expectedRecoveryKeyRevision,
+      requireRecentAuth = true,
     }) {
       requireDeviceId(deviceId);
       requireChallengeId(challengeId);
@@ -572,7 +628,7 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
             .bind(deviceId),
           db
             .prepare(
-              "INSERT INTO device_recovery_challenges (challenge_id, device_id, purpose, challenge, session_digest, credential_revision, recovery_key_revision, created_at, expires_at) SELECT ?2, v.device_id, 'recovery', ?3, ?4, v.credential_revision, v.recovery_key_revision, ?5, ?6 FROM devices v WHERE v.device_id = ?1 AND v.owner_id = ?7 AND v.state <> 'pending' AND v.credential_revision = ?8 AND v.recovery_key_revision = ?9",
+              `INSERT INTO device_recovery_challenges (challenge_id, device_id, purpose, challenge, session_digest, credential_revision, recovery_key_revision, created_at, expires_at) SELECT ?2, v.device_id, 'recovery', ?3, ?4, v.credential_revision, v.recovery_key_revision, ?5, ?6 FROM devices v WHERE v.device_id = ?1 AND v.owner_id = ?7 AND v.state <> 'pending' AND v.credential_revision = ?8 AND v.recovery_key_revision = ?9 AND EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?4 AND s.user_id = ?7 AND s.revoked_at IS NULL AND s.expires_at > ?5 AND s.idle_expires_at > ?5${requireRecentAuth ? ` AND s.recent_auth_at > ?5 - ${AUTH_STORAGE_LIMITS.recentAuthWindowMs}` : ""})`,
             )
             .bind(
               deviceId,
@@ -598,11 +654,21 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
             "NOT NULL constraint failed: devices.credential_revision",
           )
         )
-          throw new SyncError("credential_rotation_stale");
+          throw await diagnoseMutationGuard({
+            ownerId,
+            sessionDigest: session,
+            current: createdAt,
+            requireRecentAuth,
+          });
         throw storageError(error);
       }
       if (results[1].meta.changes !== 1)
-        throw new SyncError("credential_rotation_stale");
+        throw await diagnoseMutationGuard({
+          ownerId,
+          sessionDigest: session,
+          current: createdAt,
+          requireRecentAuth,
+        });
       return {
         challengeId,
         deviceId,
@@ -643,21 +709,32 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
 
     // A failed signature still consumes the challenge. The conditional update
     // is the one-time-use rule; a second caller can never present it again.
-    async consumeRecoveryChallenge({ ownerId, deviceId, challengeId }) {
+    async consumeRecoveryChallenge({
+      ownerId,
+      deviceId,
+      challengeId,
+      sessionDigest,
+      requireRecentAuth = true,
+    }) {
       requireDeviceId(deviceId);
       requireChallengeId(challengeId);
+      const session = requireDigestBytes(sessionDigest, "session_digest");
       const current = requireTimestamp(now());
+      let result;
       try {
-        const result = await db
+        result = await db
           .prepare(
-            "UPDATE device_recovery_challenges SET consumed_at = ?3 WHERE challenge_id = ?1 AND device_id = ?2 AND consumed_at IS NULL AND expires_at > ?3 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?2 AND v.owner_id = ?4)",
+            `UPDATE device_recovery_challenges SET consumed_at = ?3 WHERE challenge_id = ?1 AND device_id = ?2 AND consumed_at IS NULL AND expires_at > ?3 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?2 AND v.owner_id = ?4) AND EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?5 AND s.user_id = ?4 AND s.revoked_at IS NULL AND s.expires_at > ?3 AND s.idle_expires_at > ?3${requireRecentAuth ? ` AND s.recent_auth_at > ?3 - ${AUTH_STORAGE_LIMITS.recentAuthWindowMs}` : ""})`,
           )
-          .bind(challengeId, deviceId, current, ownerId)
+          .bind(challengeId, deviceId, current, ownerId, session)
           .run();
-        return result.meta.changes === 1;
       } catch (error) {
         throw storageError(error);
       }
+      if (result.meta.changes === 1) return true;
+      // A dead session or stale recent-auth window is not a missing challenge.
+      await assertLiveSession(ownerId, session, current, { requireRecentAuth });
+      return false;
     },
 
     // Consume a verified challenge and stage the pending recovery candidate in
@@ -675,6 +752,7 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
       sessionDigest,
       expectedCredentialRevision,
       expectedRecoveryKeyRevision,
+      requireRecentAuth = true,
     }) {
       requireDeviceId(deviceId);
       requireChallengeId(challengeId);
@@ -696,7 +774,7 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
         results = await db.batch([
           db
             .prepare(
-              "UPDATE device_recovery_challenges SET consumed_at = ?5 WHERE challenge_id = ?1 AND device_id = ?2 AND consumed_at IS NULL AND expires_at > ?5 AND session_digest = ?3 AND credential_revision = ?4 AND recovery_key_revision = ?6 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?2 AND v.owner_id = ?7 AND v.state <> 'pending' AND v.credential_revision = ?4 AND v.recovery_key_revision = ?6)",
+              `UPDATE device_recovery_challenges SET consumed_at = ?5 WHERE challenge_id = ?1 AND device_id = ?2 AND consumed_at IS NULL AND expires_at > ?5 AND session_digest = ?3 AND credential_revision = ?4 AND recovery_key_revision = ?6 AND EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?2 AND v.owner_id = ?7 AND v.state <> 'pending' AND v.credential_revision = ?4 AND v.recovery_key_revision = ?6) AND EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?3 AND s.user_id = ?7 AND s.revoked_at IS NULL AND s.expires_at > ?5 AND s.idle_expires_at > ?5${requireRecentAuth ? ` AND s.recent_auth_at > ?5 - ${AUTH_STORAGE_LIMITS.recentAuthWindowMs}` : ""})`,
             )
             .bind(
               challengeId,
@@ -714,7 +792,7 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
             .bind(deviceId),
           db
             .prepare(
-              "INSERT OR REPLACE INTO device_credential_candidates (device_id, purpose, operation_id, credential_digest, session_digest, credential_revision, recovery_key_revision, created_at, expires_at) SELECT v.device_id, 'recovery', ?2, ?3, ?4, v.credential_revision, v.recovery_key_revision, ?5, ?6 FROM devices v WHERE v.device_id = ?1 AND v.owner_id = ?7 AND v.credential_revision = ?8 AND v.recovery_key_revision = ?9",
+              `INSERT OR REPLACE INTO device_credential_candidates (device_id, purpose, operation_id, credential_digest, session_digest, credential_revision, recovery_key_revision, created_at, expires_at) SELECT v.device_id, 'recovery', ?2, ?3, ?4, v.credential_revision, v.recovery_key_revision, ?5, ?6 FROM devices v WHERE v.device_id = ?1 AND v.owner_id = ?7 AND v.credential_revision = ?8 AND v.recovery_key_revision = ?9 AND EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?4 AND s.user_id = ?7 AND s.revoked_at IS NULL AND s.expires_at > ?5 AND s.idle_expires_at > ?5${requireRecentAuth ? ` AND s.recent_auth_at > ?5 - ${AUTH_STORAGE_LIMITS.recentAuthWindowMs}` : ""})`,
             )
             .bind(
               deviceId,
@@ -739,12 +817,20 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
           detail.includes(
             "NOT NULL constraint failed: devices.credential_revision",
           )
-        )
+        ) {
+          await assertLiveSession(ownerId, session, createdAt, {
+            requireRecentAuth,
+          });
           throw new SyncError("device_recovery_failed");
+        }
         throw storageError(error);
       }
-      if (results[0].meta.changes !== 1)
+      if (results[0].meta.changes !== 1) {
+        await assertLiveSession(ownerId, session, createdAt, {
+          requireRecentAuth,
+        });
         throw new SyncError("device_recovery_failed");
+      }
       return {
         recoveryId,
         deviceId,
@@ -766,8 +852,9 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
     async installCredentialCandidate(arguments_) {
       const installation =
         credentialCandidateInstallationStatements(arguments_);
+      let results;
       try {
-        await db.batch(installation.statements);
+        results = await db.batch(installation.statements);
       } catch (error) {
         const detail = `${error?.message ?? ""} ${error?.cause?.message ?? ""}`;
         if (
@@ -783,12 +870,83 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
           });
         throw storageError(error);
       }
-      const row = await requireDevice(arguments_.ownerId, arguments_.deviceId);
+      const row = results[installation.deviceIndex]?.results?.[0];
+      if (!row) throw new SyncError("temporarily_unavailable");
       return {
         device: deviceRecord(row),
         revision: installation.revision,
         graceExpiresAt: installation.graceExpiresAt,
         readBackExpiresAt: installation.readBackExpiresAt,
+      };
+    },
+
+    // One guarded view for the exact committed operation and the device
+    // projection it authorized. The response body and the header classification
+    // therefore come from the same row, not from an earlier route snapshot.
+    async findCommittedCredentialOperationView({
+      ownerId,
+      deviceId,
+      purpose,
+      operationId,
+    }) {
+      requireDeviceId(deviceId);
+      requireOperationId(operationId);
+      if (purpose !== "renewal" && purpose !== "recovery")
+        throw new SyncError("malformed_request");
+      const current = requireTimestamp(now());
+      let row;
+      try {
+        row = await db
+          .prepare(
+            "SELECT o.operation_id, o.purpose, o.credential_digest AS operation_digest, o.credential_revision AS operation_revision, o.recovery_key_revision AS operation_key_revision, o.created_at AS operation_created_at, o.expires_at AS operation_expires_at, v.device_id, v.created_at, v.state, v.activated_at, v.revoked_at, v.credential_expires_at, v.credential_revision, v.grace_expires_at, v.credential_digest, v.grace_credential_digest FROM device_credential_operations o JOIN devices v ON v.device_id = o.device_id WHERE o.device_id = ?1 AND v.owner_id = ?2 AND o.purpose = ?3 AND o.operation_id = ?4 AND v.last_credential_operation_id = o.operation_id AND v.last_credential_operation_purpose = o.purpose AND v.last_credential_operation_expires_at = o.expires_at AND v.credential_digest = o.credential_digest AND v.credential_revision = o.credential_revision AND v.recovery_key_revision = o.recovery_key_revision AND o.expires_at > ?5",
+          )
+          .bind(deviceId, ownerId, purpose, operationId, current)
+          .first();
+      } catch (error) {
+        throw storageError(error);
+      }
+      if (!row) return null;
+      return {
+        device: viewDeviceRecord(row),
+        operation: {
+          deviceId: row.device_id,
+          purpose: row.purpose,
+          operationId: row.operation_id,
+          credentialDigest: new Uint8Array(row.operation_digest),
+          credentialRevision: row.operation_revision,
+          recoveryKeyRevision: row.operation_key_revision,
+          createdAt: row.operation_created_at,
+          expiresAt: row.operation_expires_at,
+        },
+      };
+    },
+
+    async findRecoveryKeyOperationView(ownerId, operationId) {
+      requireOperationId(operationId);
+      let row;
+      try {
+        row = await db
+          .prepare(
+            "SELECT o.operation_id, o.device_id, o.recovery_public_key_crv, o.recovery_public_key_x, o.recovery_public_key_y, o.credential_revision AS operation_revision, o.created_at AS operation_created_at, v.created_at, v.state, v.activated_at, v.revoked_at, v.credential_expires_at, v.credential_revision, v.grace_expires_at, v.credential_digest, v.grace_credential_digest FROM device_recovery_key_operations o JOIN devices v ON v.device_id = o.device_id WHERE o.operation_id = ?1 AND v.owner_id = ?2",
+          )
+          .bind(operationId, ownerId)
+          .first();
+      } catch (error) {
+        throw storageError(error);
+      }
+      if (!row) return null;
+      return {
+        device: viewDeviceRecord({
+          ...row,
+          device_id: row.device_id,
+        }),
+        operation: {
+          operationId: row.operation_id,
+          deviceId: row.device_id,
+          recoveryPublicKey: publicKeyFromColumns(row, "recovery_public_key"),
+          credentialRevision: row.operation_revision,
+          createdAt: row.operation_created_at,
+        },
       };
     },
 
@@ -850,7 +1008,7 @@ export function createDeviceRepository(db, { now = Date.now } = {}) {
         results = await db.batch([
           db
             .prepare(
-              "UPDATE devices SET recovery_public_key_crv = 'P-256', recovery_public_key_x = ?4, recovery_public_key_y = ?5, recovery_key_revision = recovery_key_revision + 1 WHERE device_id = ?1 AND owner_id = ?2 AND credential_digest = ?3 AND credential_revision = ?6 AND recovery_key_revision = ?7 AND credential_expires_at > ?8 AND state <> 'pending' AND EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?9 AND s.user_id = ?2 AND s.revoked_at IS NULL AND s.expires_at > ?8 AND s.idle_expires_at > ?8 AND s.recent_auth_at > ?8 - 300000)",
+              `UPDATE devices SET recovery_public_key_crv = 'P-256', recovery_public_key_x = ?4, recovery_public_key_y = ?5, recovery_key_revision = recovery_key_revision + 1 WHERE device_id = ?1 AND owner_id = ?2 AND credential_digest = ?3 AND credential_revision = ?6 AND recovery_key_revision = ?7 AND credential_expires_at > ?8 AND state <> 'pending' AND EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?9 AND s.user_id = ?2 AND s.revoked_at IS NULL AND s.expires_at > ?8 AND s.idle_expires_at > ?8 AND s.recent_auth_at > ?8 - ${AUTH_STORAGE_LIMITS.recentAuthWindowMs})`,
             )
             .bind(
               deviceId,

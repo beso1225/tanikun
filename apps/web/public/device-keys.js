@@ -60,6 +60,7 @@ export const E2EE_DEVICE_STORES = Object.freeze([
 
 export const DEVICE_KEY_LOCK_PREFIX = "tanikun-e2ee-device:";
 export const DEVICE_CREDENTIAL_LOCK_PREFIX = "tanikun-e2ee-credential:";
+export const DEVICE_FLOW_LOCK_PREFIX = "tanikun-e2ee-flow:";
 
 const DEVICE_RECORD_VERSION = 1;
 const CREDENTIAL_RECORD_VERSION = 1;
@@ -151,6 +152,10 @@ function credentialLockName(scope) {
   return `${DEVICE_CREDENTIAL_LOCK_PREFIX}${scopeKey(scope)}`;
 }
 
+function flowLockName(scope) {
+  return `${DEVICE_FLOW_LOCK_PREFIX}${scopeKey(scope)}`;
+}
+
 function requirePublicKey(value) {
   if (!isRecord(value)) throw new DeviceKeyError("invalid_record");
   const keys = Object.keys(value);
@@ -218,10 +223,13 @@ function transactionDone(transaction) {
   });
 }
 
+// Session mutations require the Web Locks API. Without it there is no
+// cross-tab coordination for generation fencing, proof creation, or the
+// durable slots, so the module fails closed instead of running unlocked.
 function withLock(locks, name, operation) {
-  if (locks?.request)
-    return locks.request(name, { mode: "exclusive" }, operation);
-  return operation();
+  if (!locks?.request)
+    return Promise.reject(new DeviceKeyError("locks_unavailable"));
+  return locks.request(name, { mode: "exclusive" }, operation);
 }
 
 async function checkFence(fence) {
@@ -233,15 +241,15 @@ async function checkFence(fence) {
 // The fence runs before the operation and again immediately before the lock is
 // released. A switch cannot commit in between because it needs the same lock.
 function withAuthMutation(locks, authLock, fence, operation) {
+  if (!locks?.request)
+    return Promise.reject(new DeviceKeyError("locks_unavailable"));
   const run = async () => {
     await checkFence(fence);
     const result = await operation();
     await checkFence(fence);
     return result;
   };
-  if (locks?.request)
-    return locks.request(authLock, { mode: "exclusive" }, run);
-  return run();
+  return locks.request(authLock, { mode: "exclusive" }, run);
 }
 
 function randomBytes(cryptoProvider, length) {
@@ -341,6 +349,7 @@ function validateCredentialRecord(value) {
     deviceId: requireHandle(value.deviceId, "invalid_device_id"),
     credential: requireToken(value.credential, "invalid_credential"),
     expiresAt: requireTimestamp(value.expiresAt),
+    revision: requireTimestamp(value.revision ?? 0),
   };
   if (
     value.graceCredential !== undefined ||
@@ -441,15 +450,17 @@ export function planCredentialMaintenance({
   if (renewalSlot !== null) {
     if (renewalSlot.sessionDigest !== sessionDigest)
       return { action: "restart_renewal", discard: "renewal" };
-    if (renewalSlot.expiresAt <= now) {
-      if (current !== null && current.credential === renewalSlot.predecessor)
-        return { action: "restart_renewal", discard: "renewal" };
-      return { action: "restart_recovery", discard: "renewal" };
-    }
+    // A committed candidate can already be the local current credential.
     if (current !== null && current.credential === renewalSlot.credential)
       return { action: "installed_read_back", discard: "renewal" };
-    if (current !== null && current.credential === renewalSlot.predecessor)
-      return { action: "complete_pending" };
+    if (current !== null && current.credential === renewalSlot.predecessor) {
+      if (renewalSlot.expiresAt > now) return { action: "complete_pending" };
+      // The server may have committed the confirm that the browser never
+      // received. Keep the durable slot and resolve the exact committed
+      // read-back with the persisted candidate as the header before any
+      // discard, even after the staging and grace deadlines.
+      return { action: "committed_read_back" };
+    }
     if (
       current !== null &&
       current.graceCredential === renewalSlot.predecessor &&
@@ -657,6 +668,29 @@ export function createDeviceKeyStore({
     );
   }
 
+  // Hold the per-device flow lock across a complete continuation: options or
+  // verify, durable staging, confirm or committed read-back, and installation.
+  // A second tab cannot overwrite the durable slot while an earlier confirm has
+  // committed on the server. Individual stores still take the short
+  // tanikun-auth-v1 fence around their IndexedDB writes.
+  async function withDeviceFlow(scopeInput, options = {}, operation) {
+    const scope = requireScope(scopeInput, profileId);
+    const fence = requireFence(options.fence);
+    if (typeof operation !== "function")
+      throw new DeviceKeyError("invalid_operation");
+    if (!locks?.request) throw new DeviceKeyError("locks_unavailable");
+    return locks.request(
+      flowLockName(scope),
+      { mode: "exclusive" },
+      async () => {
+        await checkFence(fence);
+        const result = await operation();
+        await checkFence(fence);
+        return result;
+      },
+    );
+  }
+
   async function readDevice(scopeInput) {
     const scope = requireScope(scopeInput, profileId);
     const record = await readKeyRecord(scope);
@@ -820,6 +854,8 @@ export function createDeviceKeyStore({
           deviceId: current.deviceId,
           credential,
           expiresAt: credentialExpiresAt,
+          revision:
+            confirmation.credentialRevision ?? (current.revision ?? 0) + 1,
           graceCredential: current.credential,
           graceExpiresAt,
         };
@@ -843,6 +879,7 @@ export function createDeviceKeyStore({
           deviceId: current.deviceId,
           credential: current.credential,
           expiresAt: current.expiresAt,
+          revision: current.revision,
           ...(current.graceCredential === undefined
             ? {}
             : {
@@ -933,6 +970,8 @@ export function createDeviceKeyStore({
           deviceId: candidate.deviceId,
           credential,
           expiresAt: credentialExpiresAt,
+          revision:
+            confirmation.credentialRevision ?? (previous?.revision ?? 0) + 1,
           ...(previous === null
             ? {}
             : {
@@ -982,6 +1021,7 @@ export function createDeviceKeyStore({
       deviceId: current.deviceId,
       credential: current.credential,
       expiresAt: current.expiresAt,
+      revision: current.revision,
       ...(current.graceCredential === undefined
         ? {}
         : {
@@ -1154,16 +1194,29 @@ export function createDeviceKeyStore({
       "invalid_credential",
     );
     const expiresAt = requireTimestamp(confirmation.expiresAt);
+    const credentialRevision = requireTimestamp(
+      confirmation.credentialRevision ?? 0,
+    );
     return withAuthMutation(locks, authLock, fence, () =>
       credentialLocked(scope, async () => {
         const device = await readKeyRecordOrThrow(scope);
         if (device.deviceId !== confirmation.deviceId)
           throw new DeviceKeyError("device_changed");
+        const current = validateCredentialRecord(
+          await readStore("credentials", scopeKey(scope)),
+        );
+        // Reordered responses across tabs: a late initial response (revision
+        // 0) must not overwrite the one-shot replacement (revision 1) or a
+        // later renewal. Reject only the lower revision; an equal revision is
+        // the same installation (or a safe idempotent retry).
+        if (current !== null && credentialRevision < current.revision)
+          return { ...current, stale: true };
         const record = {
           version: CREDENTIAL_RECORD_VERSION,
           deviceId: device.deviceId,
           credential,
           expiresAt,
+          revision: credentialRevision,
         };
         await writeStore("credentials", scopeKey(scope), record);
         return { ...record };
@@ -1204,6 +1257,7 @@ export function createDeviceKeyStore({
 
   return Object.freeze({
     ensureDevice,
+    withDeviceFlow,
     readDevice,
     deriveDeviceId: (publicKey) =>
       deriveDeviceId(cryptoProvider, requirePublicKey(publicKey)),
@@ -1233,6 +1287,7 @@ export function createDeviceKeyStore({
     deviceLockName: (scope) => deviceLockName(requireScope(scope, profileId)),
     credentialLockName: (scope) =>
       credentialLockName(requireScope(scope, profileId)),
+    flowLockName: (scope) => flowLockName(requireScope(scope, profileId)),
     close() {
       closed = true;
       opening?.then((database) => database.close()).catch(() => {});
@@ -1252,5 +1307,6 @@ if (typeof globalThis === "object" && globalThis !== null) {
     AUTH_MUTATION_LOCK,
     DEVICE_KEY_LOCK_PREFIX,
     DEVICE_CREDENTIAL_LOCK_PREFIX,
+    DEVICE_FLOW_LOCK_PREFIX,
   });
 }

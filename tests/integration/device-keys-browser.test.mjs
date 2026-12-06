@@ -53,6 +53,11 @@ const PAGE = `<!doctype html>
       globalThis.unboundStore = createDeviceKeyStore({
         profileId: "unbound",
       });
+      globalThis.noLockStore = createDeviceKeyStore({
+        profileId: "no-lock",
+        locks: null,
+        fence: globalThis.testFence,
+      });
       globalThis.planCredentialMaintenance = planCredentialMaintenance;
       globalThis.storeReady = true;
     </script>
@@ -742,12 +747,18 @@ test("installs the confirmed credential lifetime and restarts from durable slots
     );
 
     const staged = await page.evaluate(
-      ({ value, rotationId, credential, expiry, sessionDigest }) =>
+      ({
+        value,
+        rotationId: rotation,
+        credential,
+        expiry,
+        sessionDigest: session,
+      }) =>
         store.stageRenewalCandidate(value, {
-          rotationId,
+          rotationId: rotation,
           credential,
           expiresAt: expiry,
-          sessionDigest,
+          sessionDigest: session,
         }),
       {
         value: scope,
@@ -761,10 +772,10 @@ test("installs the confirmed credential lifetime and restarts from durable slots
 
     // A still-current predecessor may complete the pending mutation.
     const complete = await page.evaluate(
-      ({ value, sessionDigest }) =>
+      ({ value, sessionDigest: session }) =>
         store.resolveCredentialMaintenance(value, {
           now: 1_700_000_000_000,
-          sessionDigest,
+          sessionDigest: session,
         }),
       { value: scope, sessionDigest: sessionA },
     );
@@ -773,10 +784,10 @@ test("installs the confirmed credential lifetime and restarts from durable slots
 
     // A re-sign-in changes the session digest and drops the slot.
     const switched = await page.evaluate(
-      ({ value, sessionDigest }) =>
+      ({ value, sessionDigest: session }) =>
         store.resolveCredentialMaintenance(value, {
           now: 1_700_000_100_000,
-          sessionDigest,
+          sessionDigest: session,
         }),
       { value: scope, sessionDigest: sessionB },
     );
@@ -812,12 +823,18 @@ test("installs the confirmed credential lifetime and restarts from durable slots
 
     // Confirm installs the one-year lifetime, not the staging deadline.
     await page.evaluate(
-      ({ value, rotationId, credential, expiry, sessionDigest }) =>
+      ({
+        value,
+        rotationId: rotation,
+        credential,
+        expiry,
+        sessionDigest: session,
+      }) =>
         store.stageRenewalCandidate(value, {
-          rotationId,
+          rotationId: rotation,
           credential,
           expiresAt: expiry,
-          sessionDigest,
+          sessionDigest: session,
         }),
       {
         value: scope,
@@ -830,13 +847,13 @@ test("installs the confirmed credential lifetime and restarts from durable slots
     const installed = await page.evaluate(
       ({
         value,
-        rotationId,
+        rotationId: rotation,
         credential,
         credentialExpiresAt,
         graceExpiresAt,
       }) =>
         store.installRenewalCandidate(value, {
-          rotationId,
+          rotationId: rotation,
           credential,
           credentialExpiresAt,
           graceExpiresAt,
@@ -864,12 +881,18 @@ test("installs the confirmed credential lifetime and restarts from durable slots
 
     // A second tab replacing the slot makes an older confirm fail exactly.
     await page.evaluate(
-      ({ value, rotationId, credential, expiry, sessionDigest }) =>
+      ({
+        value,
+        rotationId: rotation,
+        credential,
+        expiry,
+        sessionDigest: session,
+      }) =>
         store.stageRenewalCandidate(value, {
-          rotationId,
+          rotationId: rotation,
           credential,
           expiresAt: expiry,
-          sessionDigest,
+          sessionDigest: session,
         }),
       {
         value: scope,
@@ -881,12 +904,18 @@ test("installs the confirmed credential lifetime and restarts from durable slots
     );
     const secondPage = await newPage(context);
     await secondPage.evaluate(
-      ({ value, rotationId, credential, expiry, sessionDigest }) =>
+      ({
+        value,
+        rotationId: rotation,
+        credential,
+        expiry,
+        sessionDigest: session,
+      }) =>
         store.stageRenewalCandidate(value, {
-          rotationId,
+          rotationId: rotation,
           credential,
           expiresAt: expiry,
-          sessionDigest,
+          sessionDigest: session,
         }),
       {
         value: scope,
@@ -898,9 +927,9 @@ test("installs the confirmed credential lifetime and restarts from durable slots
     );
     await assert.rejects(
       page.evaluate(
-        ({ value, rotationId, credential }) =>
+        ({ value, rotationId: rotation, credential }) =>
           store.installRenewalCandidate(value, {
-            rotationId,
+            rotationId: rotation,
             credential,
             credentialExpiresAt: 1_810_000_000_000,
             graceExpiresAt: 1_700_000_900_000,
@@ -910,9 +939,9 @@ test("installs the confirmed credential lifetime and restarts from durable slots
       /candidate_mismatch/u,
     );
     const installedBySecond = await secondPage.evaluate(
-      ({ value, rotationId, credential }) =>
+      ({ value, rotationId: rotation, credential }) =>
         store.installRenewalCandidate(value, {
-          rotationId,
+          rotationId: rotation,
           credential,
           credentialExpiresAt: 1_810_000_000_000,
           graceExpiresAt: 1_700_000_900_000,
@@ -925,12 +954,18 @@ test("installs the confirmed credential lifetime and restarts from durable slots
     // is deleted. A slot that no longer matches either predecessor branch
     // restarts recovery; the pure decision pins that branch.
     await page.evaluate(
-      ({ value, rotationId, credential, expiry, sessionDigest }) =>
+      ({
+        value,
+        rotationId: rotation,
+        credential,
+        expiry,
+        sessionDigest: session,
+      }) =>
         store.stageRenewalCandidate(value, {
-          rotationId,
+          rotationId: rotation,
           credential,
           expiresAt: expiry,
-          sessionDigest,
+          sessionDigest: session,
         }),
       {
         value: scope,
@@ -941,14 +976,21 @@ test("installs the confirmed credential lifetime and restarts from durable slots
       },
     );
     const stale = await page.evaluate(
-      ({ value, sessionDigest }) =>
+      ({ value, sessionDigest: session }) =>
         store.resolveCredentialMaintenance(value, {
           now: 1_700_001_000_000,
-          sessionDigest,
+          sessionDigest: session,
         }),
       { value: scope, sessionDigest: sessionA },
     );
-    assert.equal(stale.action, "restart_renewal");
+    // An expired slot whose predecessor is still current first asks the server
+    // for the exact committed read-back; only a failed read-back discards it.
+    assert.equal(stale.action, "committed_read_back");
+    assert.notEqual(
+      await page.evaluate((value) => store.readRenewalCandidate(value), scope),
+      null,
+    );
+    await page.evaluate((value) => store.clearRenewalCandidate(value), scope);
     assert.equal(
       await page.evaluate((value) => store.readRenewalCandidate(value), scope),
       null,
@@ -975,12 +1017,12 @@ test("installs the confirmed credential lifetime and restarts from durable slots
 
     // Recovery candidates are durable, restartable, and installed atomically.
     await page.evaluate(
-      ({ value, recoveryId, credential, expiry, sessionDigest }) =>
+      ({ value, recoveryId, credential, expiry, sessionDigest: session }) =>
         store.stageRecoveryCandidate(value, {
           recoveryId,
           credential,
           expiresAt: expiry,
-          sessionDigest,
+          sessionDigest: session,
         }),
       {
         value: scope,
@@ -991,19 +1033,19 @@ test("installs the confirmed credential lifetime and restarts from durable slots
       },
     );
     const recoveryPlan = await page.evaluate(
-      ({ value, sessionDigest }) =>
+      ({ value, sessionDigest: session }) =>
         store.resolveCredentialMaintenance(value, {
           now: 1_700_001_000_000,
-          sessionDigest,
+          sessionDigest: session,
         }),
       { value: scope, sessionDigest: sessionA },
     );
     assert.equal(recoveryPlan.action, "recovery_confirm");
     const recoverySwitched = await page.evaluate(
-      ({ value, sessionDigest }) =>
+      ({ value, sessionDigest: session }) =>
         store.resolveCredentialMaintenance(value, {
           now: 1_700_001_000_000,
-          sessionDigest,
+          sessionDigest: session,
         }),
       { value: scope, sessionDigest: sessionB },
     );
@@ -1014,12 +1056,12 @@ test("installs the confirmed credential lifetime and restarts from durable slots
     );
 
     await page.evaluate(
-      ({ value, recoveryId, credential, expiry, sessionDigest }) =>
+      ({ value, recoveryId, credential, expiry, sessionDigest: session }) =>
         store.stageRecoveryCandidate(value, {
           recoveryId,
           credential,
           expiresAt: expiry,
-          sessionDigest,
+          sessionDigest: session,
         }),
       {
         value: scope,
@@ -1158,6 +1200,466 @@ test("keeps the Phase 5 planner database at version 1 with unchanged bytes", asy
     assert.equal(afterState.storageVersion, 2);
     assert.ok(afterState.names.includes("tanikun-planner"));
     assert.ok(afterState.names.includes("tanikun-e2ee"));
+  } finally {
+    await context.close();
+  }
+});
+
+test("resolves a committed renewal read-back after both restart deadlines", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const device = await page.evaluate(
+      (value) => store.ensureDevice(value),
+      scope,
+    );
+    const sessionDigest = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x71));
+    const predecessor = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x72));
+    const candidate = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x73));
+    const rotationId = e2ee.encodeBase64Url(new Uint8Array(16).fill(0x74));
+    await page.evaluate(
+      ({ value, deviceId, credential, expiry }) =>
+        store.writeCredential(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+        }),
+      {
+        value: scope,
+        deviceId: device.deviceId,
+        credential: predecessor,
+        expiry: 1_800_000_000_000,
+      },
+    );
+    await page.evaluate(
+      ({
+        value,
+        rotationId: rotation,
+        credential,
+        expiry,
+        sessionDigest: session,
+      }) =>
+        store.stageRenewalCandidate(value, {
+          rotationId: rotation,
+          credential,
+          expiresAt: expiry,
+          sessionDigest: session,
+        }),
+      {
+        value: scope,
+        rotationId,
+        credential: candidate,
+        expiry: 1_700_000_000_000,
+        sessionDigest,
+      },
+    );
+    // Beyond the 600 s staging deadline and the 600 s grace deadline.
+    const plan = await page.evaluate(
+      ({ value, sessionDigest: session }) =>
+        store.resolveCredentialMaintenance(value, {
+          now: 1_700_002_000_000,
+          sessionDigest: session,
+        }),
+      { value: scope, sessionDigest },
+    );
+    assert.equal(plan.action, "committed_read_back");
+    // The durable slot survives for the exact committed read-back.
+    assert.equal(plan.renewalSlot.rotationId, rotationId);
+    assert.notEqual(
+      await page.evaluate((value) => store.readRenewalCandidate(value), scope),
+      null,
+    );
+    // A successful server read-back installs the committed candidate with the
+    // confirmed lifetime and grace deadline.
+    const installed = await page.evaluate(
+      ({ value, rotationId: rotation, credential }) =>
+        store.installRenewalCandidate(value, {
+          rotationId: rotation,
+          credential,
+          credentialExpiresAt: 1_810_000_000_000,
+          graceExpiresAt: 1_700_001_000_000,
+          credentialRevision: 2,
+        }),
+      { value: scope, rotationId, credential: candidate },
+    );
+    assert.equal(installed.credential, candidate);
+    assert.equal(installed.expiresAt, 1_810_000_000_000);
+    assert.equal(installed.revision, 2);
+    assert.equal(installed.graceCredential, predecessor);
+    assert.equal(
+      await page.evaluate((value) => store.readRenewalCandidate(value), scope),
+      null,
+    );
+    // The pure decision keeps installed-read-back ahead of the expiry check.
+    const reordered = await page.evaluate(() =>
+      globalThis.planCredentialMaintenance({
+        now: 10,
+        sessionDigest: "S",
+        current: { credential: "C2", expiresAt: 100 },
+        renewalSlot: {
+          rotationId: "R",
+          credential: "C2",
+          expiresAt: 1,
+          sessionDigest: "S",
+          predecessor: "C1",
+        },
+        recoverySlot: null,
+      }),
+    );
+    assert.equal(reordered.action, "installed_read_back");
+  } finally {
+    await context.close();
+  }
+});
+
+test("serializes the whole renewal continuation under the per-device flow lock", async () => {
+  const context = await browser.newContext();
+  try {
+    const pageA = await newPage(context);
+    const pageB = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const device = await pageA.evaluate(
+      (value) => store.ensureDevice(value),
+      scope,
+    );
+    const sessionDigest = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x75));
+    const credentialA = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x76));
+    const credentialB = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x77));
+    const rotationA = e2ee.encodeBase64Url(new Uint8Array(16).fill(0x78));
+    const rotationB = e2ee.encodeBase64Url(new Uint8Array(16).fill(0x79));
+    await pageA.evaluate(
+      ({ value, deviceId, credential, expiry }) =>
+        store.writeCredential(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+        }),
+      {
+        value: scope,
+        deviceId: device.deviceId,
+        credential: credentialA,
+        expiry: 1_800_000_000_000,
+      },
+    );
+    await pageA.evaluate(
+      ({
+        value,
+        rotationId: rotation,
+        credential,
+        expiry,
+        sessionDigest: session,
+      }) => {
+        localStorage.removeItem("flow-a-staged");
+        localStorage.removeItem("flow-b-staged");
+        globalThis.releaseFlow = null;
+        globalThis.pendingFlow = store.withDeviceFlow(value, {}, async () => {
+          await store.stageRenewalCandidate(value, {
+            rotationId: rotation,
+            credential,
+            expiresAt: expiry,
+            sessionDigest: session,
+          });
+          localStorage.setItem("flow-a-staged", "1");
+          await new Promise((done) => {
+            globalThis.releaseFlow = done;
+          });
+          return store.installRenewalCandidate(value, {
+            rotationId: rotation,
+            credential,
+            credentialExpiresAt: 1_810_000_000_000,
+            graceExpiresAt: 1_700_000_600_000,
+          });
+        });
+      },
+      {
+        value: scope,
+        rotationId: rotationA,
+        credential: credentialB,
+        expiry: 1_700_000_600_000,
+        sessionDigest,
+      },
+    );
+    await pageB.waitForFunction(
+      () => localStorage.getItem("flow-a-staged") === "1",
+    );
+    const secondFlow = pageB.evaluate(
+      ({
+        value,
+        rotationId: rotation,
+        credential,
+        expiry,
+        sessionDigest: session,
+      }) =>
+        store.withDeviceFlow(value, {}, async () => {
+          await store.stageRenewalCandidate(value, {
+            rotationId: rotation,
+            credential,
+            expiresAt: expiry,
+            sessionDigest: session,
+          });
+          localStorage.setItem("flow-b-staged", "1");
+          return store.installRenewalCandidate(value, {
+            rotationId: rotation,
+            credential,
+            credentialExpiresAt: 1_810_000_000_000,
+            graceExpiresAt: 1_700_000_600_000,
+          });
+        }),
+      {
+        value: scope,
+        rotationId: rotationB,
+        credential: e2ee.encodeBase64Url(new Uint8Array(32).fill(0x7a)),
+        expiry: 1_700_000_600_000,
+        sessionDigest,
+      },
+    );
+    await new Promise((done) => setTimeout(done, 100));
+    assert.equal(
+      await pageB.evaluate(() => localStorage.getItem("flow-b-staged")),
+      null,
+    );
+    const first = await pageA.evaluate(async () => {
+      globalThis.releaseFlow();
+      const result = await globalThis.pendingFlow;
+      localStorage.setItem("flow-a-finished", "1");
+      return result;
+    });
+    assert.equal(first.credential, credentialB);
+    const second = await secondFlow;
+    assert.equal(
+      second.credential,
+      e2ee.encodeBase64Url(new Uint8Array(32).fill(0x7a)),
+    );
+    assert.equal(second.graceCredential, credentialB);
+    assert.equal(
+      await pageB.evaluate(() => localStorage.getItem("flow-a-finished")),
+      "1",
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("orders reordered registration responses by the server credential revision", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const prepared = await page.evaluate(
+      (value) => store.prepareRegistration(value),
+      scope,
+    );
+    const original = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x7b));
+    const replacement = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x7c));
+    await page.evaluate(
+      ({ value, deviceId, credential, expiry, revision }) =>
+        store.completeRegistration(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+          credentialRevision: revision,
+        }),
+      {
+        value: scope,
+        deviceId: prepared.deviceId,
+        credential: replacement,
+        expiry: 1_810_000_000_000,
+        revision: 1,
+      },
+    );
+    // A late initial response (revision 0) must not overwrite the replacement.
+    const late = await page.evaluate(
+      ({ value, deviceId, credential, expiry, revision }) =>
+        store.completeRegistration(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+          credentialRevision: revision,
+        }),
+      {
+        value: scope,
+        deviceId: prepared.deviceId,
+        credential: original,
+        expiry: 1_800_000_000_000,
+        revision: 0,
+      },
+    );
+    assert.equal(late.stale, true);
+    assert.equal(late.credential, replacement);
+    assert.equal(
+      (await page.evaluate((value) => store.readCredential(value), scope))
+        .credential,
+      replacement,
+    );
+    // An acknowledgement is idempotent and removes the retained local proof.
+    await page.evaluate(
+      ({ value, deviceId }) =>
+        store.acknowledgeRegistration(value, { deviceId }),
+      { value: scope, deviceId: prepared.deviceId },
+    );
+    assert.equal(
+      await page.evaluate(
+        (value) => store.readRegistrationRecovery(value),
+        scope,
+      ),
+      null,
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("fails closed without Web Locks while remaining readable", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    await assert.rejects(
+      page.evaluate((value) => noLockStore.ensureDevice(value), scope),
+      /locks_unavailable/u,
+    );
+    await assert.rejects(
+      page.evaluate((value) => noLockStore.prepareRegistration(value), scope),
+      /locks_unavailable/u,
+    );
+    await assert.rejects(
+      page.evaluate(
+        (value) => noLockStore.withDeviceFlow(value, {}, async () => {}),
+        scope,
+      ),
+      /locks_unavailable/u,
+    );
+    assert.equal(
+      await page.evaluate((value) => noLockStore.readDevice(value), scope),
+      null,
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("lets the opposite flow acquire first and a delayed second-tab staging proceed", async () => {
+  const context = await browser.newContext();
+  try {
+    const pageA = await newPage(context);
+    const pageB = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const device = await pageB.evaluate(
+      (value) => store.ensureDevice(value),
+      scope,
+    );
+    const sessionDigest = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x91));
+    const initial = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x92));
+    const candidateB = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x93));
+    const candidateA = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x94));
+    await pageB.evaluate(
+      ({ value, deviceId, credential, expiry }) =>
+        store.writeCredential(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+        }),
+      {
+        value: scope,
+        deviceId: device.deviceId,
+        credential: initial,
+        expiry: 1_800_000_000_000,
+      },
+    );
+    await pageB.evaluate(
+      ({
+        value,
+        rotationId: rotation,
+        credential,
+        expiry,
+        sessionDigest: session,
+      }) => {
+        localStorage.removeItem("flow-b-first-staged");
+        localStorage.removeItem("flow-a-second-staged");
+        globalThis.releaseOppositeFlow = null;
+        globalThis.pendingOppositeFlow = store.withDeviceFlow(
+          value,
+          {},
+          async () => {
+            await store.stageRenewalCandidate(value, {
+              rotationId: rotation,
+              credential,
+              expiresAt: expiry,
+              sessionDigest: session,
+            });
+            localStorage.setItem("flow-b-first-staged", "1");
+            await new Promise((done) => {
+              globalThis.releaseOppositeFlow = done;
+            });
+            return store.installRenewalCandidate(value, {
+              rotationId: rotation,
+              credential,
+              credentialExpiresAt: 1_810_000_000_000,
+              graceExpiresAt: 1_700_000_600_000,
+            });
+          },
+        );
+      },
+      {
+        value: scope,
+        rotationId: e2ee.encodeBase64Url(new Uint8Array(16).fill(0x95)),
+        credential: candidateB,
+        expiry: 1_700_000_600_000,
+        sessionDigest,
+      },
+    );
+    await pageA.waitForFunction(
+      () => localStorage.getItem("flow-b-first-staged") === "1",
+    );
+    const delayedFlow = pageA.evaluate(
+      ({
+        value,
+        rotationId: rotation,
+        credential,
+        expiry,
+        sessionDigest: session,
+      }) =>
+        store.withDeviceFlow(value, {}, async () => {
+          await store.stageRenewalCandidate(value, {
+            rotationId: rotation,
+            credential,
+            expiresAt: expiry,
+            sessionDigest: session,
+          });
+          localStorage.setItem("flow-a-second-staged", "1");
+          return store.installRenewalCandidate(value, {
+            rotationId: rotation,
+            credential,
+            credentialExpiresAt: 1_810_000_000_000,
+            graceExpiresAt: 1_700_000_600_000,
+          });
+        }),
+      {
+        value: scope,
+        rotationId: e2ee.encodeBase64Url(new Uint8Array(16).fill(0x96)),
+        credential: candidateA,
+        expiry: 1_700_000_600_000,
+        sessionDigest,
+      },
+    );
+    await new Promise((done) => setTimeout(done, 100));
+    assert.equal(
+      await pageA.evaluate(() => localStorage.getItem("flow-a-second-staged")),
+      null,
+    );
+    const firstWinner = await pageB.evaluate(async () => {
+      globalThis.releaseOppositeFlow();
+      return globalThis.pendingOppositeFlow;
+    });
+    assert.equal(firstWinner.credential, candidateB);
+    const delayedWinner = await delayedFlow;
+    assert.equal(delayedWinner.credential, candidateA);
+    assert.equal(delayedWinner.graceCredential, candidateB);
+    assert.equal(
+      await pageA.evaluate(() => localStorage.getItem("flow-a-second-staged")),
+      "1",
+    );
   } finally {
     await context.close();
   }

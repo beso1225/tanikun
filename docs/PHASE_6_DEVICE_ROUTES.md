@@ -39,10 +39,11 @@ Wrangler configurations never carry the gate;
 For local manual development, the gate is still an explicit operator step:
 
 ```sh
+AUTH_RATE_LIMIT_KEY="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
 pnpm exec wrangler dev --local --config wrangler.jsonc \
   --var AUTH_MODE:session --var APP_ENV:local \
   --var AUTH_ORIGIN:https://localhost:4300 --var RP_ID:localhost \
-  --var AUTH_RATE_LIMIT_KEY:<32-byte-base64url-key> \
+  --var "AUTH_RATE_LIMIT_KEY:$AUTH_RATE_LIMIT_KEY" \
   --var PHASE6_DEVICE_GATE:enabled
 ```
 
@@ -149,6 +150,11 @@ A new row is created `pending` and the response adds a one-time
   `credential`. This is also the authenticated completion acknowledgement: it
   proves the credential is installed and clears the retained bootstrap digest on
   a pending row, so the bootstrap proof is not left usable after installation.
+  The acknowledgement is `200` only while the presented credential is still the
+  installed one and the bootstrap digest is cleared or already absent.
+- The one-shot bootstrap replacement increments `credential_revision`; the
+  registration response carries `credential_revision`, so a late initial
+  response cannot overwrite the replacement installed by another tab.
 - Re-registering with the body's bootstrap `registration_recovery` while the
   row is still `pending` and never approved issues one replacement credential,
   then clears the stored digest. A second presentation is
@@ -191,16 +197,26 @@ candidate, so only the latest `rotation_id` confirms.
 
 `POST .../renew/confirm` takes `{ "rotation_id": "...", "credential": "..." }`.
 The current credential authenticates the pending mutation. Confirm
-compare-and-sets the candidate digest, the session digest, and both revisions,
-installs the credential, keeps the predecessor for ten minutes, and resets the
-expiry. An exact committed retry returns `200` with either the installed
-candidate or the matching grace predecessor. The grace predecessor authorizes
-only that exact read-back: any other request with it is `403
-device_session_invalid`. A stale, expired, superseded, or different-session
-candidate presented with the current credential is `409
-credential_rotation_stale`. The confirm response adds the server-derived
-`grace_expires_at`, so the browser installs the one-year credential lifetime and
-the ten-minute grace deadline instead of the candidate's staging expiry.
+compare-and-sets the candidate digest, the session digest, both revisions, and
+the predecessor's unexpired `credential_expires_at`, installs the credential,
+keeps the predecessor for ten minutes, and resets the expiry. An exact committed
+retry returns `200` with either the installed candidate or the matching grace
+predecessor. The grace predecessor authorizes only that exact read-back: any
+other request with it is `403 device_session_invalid`. A stale, expired,
+superseded, or different-session candidate presented with the current credential
+is `409 credential_rotation_stale`. The confirm response adds the server-derived
+`grace_expires_at` and `credential_revision`, and both the install batch and the
+committed read-back return the device projection from the same guarded database
+view that authorized the response. The browser installs the one-year credential
+lifetime and the ten-minute grace deadline instead of the candidate's staging
+expiry.
+
+On restart, a same-session expired slot is not discarded first: the client asks
+for the exact committed read-back with the persisted candidate as the header,
+even after the staging and grace deadlines, because the server may already have
+installed it. If that read-back fails, the caller retries the exact body with
+the predecessor under the server's current or live-grace rules; only after both
+attempts fail does it clear the slot and restart.
 
 > Amendment (#207, round 1): a renewal options call more than 30 days before
 > `credential_expires_at` returns `409 credential_rotation_stale`. The Phase 6
@@ -304,17 +320,33 @@ no UI and no payload encryption.
   recovery installation updates the credential and removes its staged record in
   one transaction.
 - `resolveCredentialMaintenance` implements the contract's restart branch over
-  the durable slots: `installed_read_back`, `grace_read_back`,
-  `complete_pending`, `recovery_confirm`, or a fenced discard plus
-  `restart_renewal`/`restart_recovery`. A re-sign-in (different session digest)
-  never reuses an old candidate, and a second tab that replaces the slot makes
-  an older confirm fail `candidate_mismatch` instead of installing the wrong
+  the durable slots: `installed_read_back`, `committed_read_back`,
+  `grace_read_back`, `complete_pending`, `recovery_confirm`, or a fenced discard
+  plus `restart_renewal`/`restart_recovery`. A committed confirm whose response
+  was lost is resolved by `committed_read_back` before any discard, even after
+  the staging and grace deadlines. A re-sign-in (different session digest) never
+  reuses an old candidate, and a second tab that replaces the slot makes an
+  older confirm fail `candidate_mismatch` instead of installing the wrong
   candidate.
+- The `sessionDigest` discriminator is the Phase 5 CSRF token: an opaque
+  canonical base64url value held in memory, stable across reloads, and changed
+  by a re-sign-in. It is a local session discriminator, not the HttpOnly session
+  cookie or a server session identifier.
 - Key creation takes the per-device Web Lock
-  `tanikun-e2ee-device:<scope>` and falls back to an IndexedDB `add` when Web
-  Locks are unavailable, so concurrent tabs of one account create exactly one
-  identity and one bootstrap proof. Candidate writes take
-  `tanikun-e2ee-credential:<scope>`.
+  `tanikun-e2ee-device:<scope>`, so concurrent tabs of one account create
+  exactly one identity and one bootstrap proof. Candidate writes take
+  `tanikun-e2ee-credential:<scope>`. Session mutations require the Web Locks
+  API and fail closed with `locks_unavailable` when `navigator.locks` is
+  unavailable; there is no unlocked fallback.
+- `withDeviceFlow` holds the per-device flow lock
+  `tanikun-e2ee-flow:<scope>` across options or verify, durable staging,
+  confirm or committed read-back, and installation. A second tab therefore
+  cannot overwrite the local slot while an earlier confirm has committed on the
+  server; each individual write still takes the short auth-lock fence.
+  Registration uses the same flow lock around prepare, HTTP registration,
+  durable installation, and acknowledgement, and orders reordered responses by
+  the server's `credential_revision` so a late initial response cannot replace
+  the one-shot replacement.
 - Every session continuation takes the shared Phase 5 auth mutation lock
   `tanikun-auth-v1` (the same lock `auth-state.js` and `sync-coordinator.js`
   use) and requires a bound `fence`. The fence is checked inside the lock before
@@ -345,16 +377,21 @@ unknown route in session, dev-bearer, and default modes and across Origin
 values, foreign and missing `404`, a revoked profile presenting another
 device's identity, both two-phase flows including the grace committed read-back,
 grace misuse `403`, real P-256 ECDSA signatures, replay, concurrent verify,
-concurrent duplicate confirms and recovery-key retries, staging-time samples,
-revision-change staging guards, live-session and recent-auth mutation guards,
-cross-account refusal, candidate expiry, race resolution, and recovery-key
-replacement. The Chromium suite covers non-extractable key generation,
-identifier derivation, persistence across reload, account switching, single
-creation across tabs, shared-auth-lock serialization with an in-flight switch,
-generation fencing, concurrent registration with one bootstrap proof, the
-retained proof and acknowledgement, installed credential expiry, atomic recovery
-installation, the restart decision branches, a second tab replacing a candidate,
-and the unchanged `tanikun-planner` database.
+concurrent duplicate confirms and recovery-key retries with committed
+expiry/grace projections, staging-time samples, revision-change staging guards,
+live-session and recent-auth guards on staging and consumption, predecessor
+expiry in the renewal CAS, literal JSON `null` ordering, the account-level
+recovery options bucket, the new-row-without-proof `400`, cross-account refusal,
+candidate expiry, race resolution, and recovery-key replacement. The Chromium
+suite covers non-extractable key generation, identifier derivation, persistence
+across reload, account switching, single creation across tabs, shared-auth-lock
+serialization with an in-flight switch, generation fencing, concurrent
+registration with one bootstrap proof, the retained proof and acknowledgement,
+reordered registration responses ordered by `credential_revision`, installed
+credential expiry, atomic recovery installation, the committed read-back after
+both restart deadlines, the whole renewal flow under the per-device flow lock,
+the fail-closed no-Web-Locks path, the restart decision branches, a second tab
+replacing a candidate, and the unchanged `tanikun-planner` database.
 
 ## Deferred
 
