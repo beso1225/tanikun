@@ -3475,7 +3475,7 @@ test("real coordinator and prepare retain a real AES backlog on counter rollback
       await syncStore.enqueue(syncScope, [
         { change_id: changeId, envelope, order: 0 },
       ]);
-      const before = await syncStore.listOutbox(syncScope);
+      const beforeEnvelope = await syncStore.listOutbox(syncScope);
       await new Promise((done, fail) => {
         const request = indexedDB.open("tanikun-e2ee", 1);
         request.onsuccess = () => {
@@ -3549,13 +3549,14 @@ test("real coordinator and prepare retain a real AES backlog on counter rollback
           e2eeFactory: () => retried,
         });
       const outcome = await coordinator.sync();
-      const after = await syncStore.listOutbox(syncScope);
+      const afterEnvelope = await syncStore.listOutbox(syncScope);
       return {
         code: outcome.code,
         kind: outcome.kind,
         pushes,
-        same: JSON.stringify(before) === JSON.stringify(after),
-        ciphertext: before[0].envelope.crypto_algorithm,
+        same:
+          JSON.stringify(beforeEnvelope) === JSON.stringify(afterEnvelope),
+        ciphertext: beforeEnvelope[0].envelope.crypto_algorithm,
       };
     });
     assert.equal(result.kind, "error");
