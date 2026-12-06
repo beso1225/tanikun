@@ -34,6 +34,85 @@ export const AUTH_RATE_LIMIT_POLICIES = Object.freeze({
   syncSession: policy("sync_session", "session", 120, 60_000),
 });
 
+// Phase 6 device routes. The contract owns the values in docs/PHASE_6.md
+// ("Caps and rate limits"); this module is the only production owner of the
+// numeric copies. The `device` scope is the canonical device identifier for
+// the route's own device, never a credential or a key.
+export const DEVICE_RATE_LIMIT_POLICIES = Object.freeze({
+  registrationAccount: policy(
+    "device_registration_account",
+    "account",
+    10,
+    3_600_000,
+  ),
+  renewOptionsAccount: policy(
+    "device_renew_options_account",
+    "account",
+    10,
+    3_600_000,
+  ),
+  renewConfirmAccount: policy(
+    "device_renew_confirm_account",
+    "account",
+    20,
+    3_600_000,
+  ),
+  recoveryOptionsDevice: policy(
+    "device_recovery_options_device",
+    "device",
+    5,
+    600_000,
+  ),
+  recoveryOptionsAccount: policy(
+    "device_recovery_options_account",
+    "account",
+    20,
+    3_600_000,
+  ),
+  recoveryVerifyDevice: policy(
+    "device_recovery_verify_device",
+    "device",
+    10,
+    600_000,
+  ),
+  recoveryConfirmAccount: policy(
+    "device_recovery_confirm_account",
+    "account",
+    20,
+    3_600_000,
+  ),
+  recoveryKeyAccount: policy(
+    "device_recovery_key_account",
+    "account",
+    5,
+    3_600_000,
+  ),
+});
+
+// Device list is an unbudgeted authenticated read, like the Phase 5 credential
+// list. Every mutating device route charges at least one account bucket.
+export const DEVICE_ROUTE_RATE_LIMIT_POLICIES = Object.freeze({
+  register: Object.freeze([DEVICE_RATE_LIMIT_POLICIES.registrationAccount]),
+  list: Object.freeze([]),
+  renew_options: Object.freeze([
+    DEVICE_RATE_LIMIT_POLICIES.renewOptionsAccount,
+  ]),
+  renew_confirm: Object.freeze([
+    DEVICE_RATE_LIMIT_POLICIES.renewConfirmAccount,
+  ]),
+  recovery_options: Object.freeze([
+    DEVICE_RATE_LIMIT_POLICIES.recoveryOptionsDevice,
+    DEVICE_RATE_LIMIT_POLICIES.recoveryOptionsAccount,
+  ]),
+  recovery_verify: Object.freeze([
+    DEVICE_RATE_LIMIT_POLICIES.recoveryVerifyDevice,
+  ]),
+  recovery_confirm: Object.freeze([
+    DEVICE_RATE_LIMIT_POLICIES.recoveryConfirmAccount,
+  ]),
+  recovery_key: Object.freeze([DEVICE_RATE_LIMIT_POLICIES.recoveryKeyAccount]),
+});
+
 // The route IDs come from apps/api/http/auth-routes.mjs. A missing entry is a
 // programming error, not an implicit exemption. Session sync uses sync_request;
 // credential removal uses the account budget, and list is an unbudgeted

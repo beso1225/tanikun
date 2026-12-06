@@ -24,6 +24,11 @@ export const E2EE_STORAGE_LIMITS = Object.freeze({
   pairingReadBackWindowMs: 600_000,
   credentialCandidateLifetimeMs: 600_000,
   recoveryChallengeLifetimeMs: 300_000,
+  // Device credentials expire one year after issue. Renewal is accepted only
+  // in the last 30 days and keeps the predecessor for ten minutes.
+  deviceCredentialLifetimeMs: 365 * 24 * 60 * 60 * 1000,
+  credentialRenewalWindowMs: 30 * 24 * 60 * 60 * 1000,
+  credentialGraceLifetimeMs: 600_000,
   cleanupBatch: 100,
   maxManifestBytes: E2EE_LIMITS.maxRequestBytes,
 });
@@ -91,6 +96,28 @@ export function requireRotationId(value) {
 
 export function requireOperationId(value) {
   return requireFixedBase64UrlText(value, 16, "operation_id");
+}
+
+export function requireRecoveryId(value) {
+  return requireFixedBase64UrlText(value, 16, "recovery_id");
+}
+
+export function requireChallengeId(value) {
+  return requireFixedBase64UrlText(value, 16, "challenge_id");
+}
+
+// A device credential or recovery secret is 32 opaque random bytes.
+export function requireCredential(value) {
+  return requireFixedBase64UrlText(value, 32, "device_credential");
+}
+
+export function requireChallenge(value) {
+  return requireFixedBase64UrlText(value, 32, "device_challenge");
+}
+
+// Raw P-256 ECDSA-SHA-256 r||s, 64 bytes, with no DER wrapper.
+export function requireSignature(value) {
+  return requireFixedBase64UrlText(value, 64, "ecdsa_signature");
 }
 
 export function requireGrantId(value) {
@@ -243,6 +270,35 @@ export function deviceRecord(row) {
     registrationRecoveryPending:
       row.registration_recovery_digest !== null &&
       row.registration_recovery_digest !== undefined,
+  };
+}
+
+function optionalDigest(value) {
+  return value === null || value === undefined ? null : new Uint8Array(value);
+}
+
+// Internal credential view for the device routes. It carries the stored
+// bearer digests and the last committed operation identity, so a route can
+// compare a presented credential without ever reading or returning the secret.
+// It is never serialized to a response as-is.
+export function deviceCredentialRecord(row) {
+  return {
+    ...deviceRecord(row),
+    credentialDigest: new Uint8Array(row.credential_digest),
+    graceCredentialDigest: optionalDigest(row.grace_credential_digest),
+    graceExpiresAt: row.grace_expires_at ?? null,
+    registrationRecoveryDigest: optionalDigest(
+      row.registration_recovery_digest,
+    ),
+    lastCredentialOperation:
+      row.last_credential_operation_id === null ||
+      row.last_credential_operation_id === undefined
+        ? null
+        : {
+            operationId: row.last_credential_operation_id,
+            purpose: row.last_credential_operation_purpose,
+            expiresAt: row.last_credential_operation_expires_at,
+          },
   };
 }
 
