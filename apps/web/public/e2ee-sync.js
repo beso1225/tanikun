@@ -447,15 +447,7 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     const transaction = database.transaction("counters", "readwrite");
     const store = transaction.objectStore("counters");
     const current = await requestDone(store.get(counterKey));
-    if (current === undefined) fail("nonce_counter_lost");
-    if (current.compromised === true) fail("nonce_reuse");
-    if (
-      !Number.isSafeInteger(current.counter) ||
-      current.counter < 0 ||
-      !Number.isSafeInteger(current.highWater) ||
-      current.counter < current.highWater
-    )
-      fail("nonce_counter_lost");
+    requireCounterIntegrity(current === undefined ? null : current);
     if (current.counter >= E2EE_SHARE_LIMIT) fail("epoch_share_exhausted");
     const next = current.counter + 1;
     store.put({ ...current, counter: next, highWater: next }, counterKey);
@@ -1217,7 +1209,6 @@ const DEFINITIVE_PREPARATION_CODES = new Set([
   "key_state_conflict",
   "cutoff_conflict",
   "device_pending",
-  "device_session_invalid",
   "device_key_conflict",
   "write_paused",
   "nonce_reuse",
@@ -1907,41 +1898,50 @@ export function createE2eeSession({
     guard(generation, signal);
     if (pendingRecord !== null) {
       let response;
-      try {
-        response = await keyState.initialize(
-          scope.documentId,
-          pendingRecord.body,
-          { signal },
-        );
-      } catch (error) {
-        guard(generation, signal);
-        await recheck();
-        guard(generation, signal);
-        const failure = transportFailure(error);
-        if (isAmbiguousFailure(failure)) {
-          pending = true;
-          fail("key_not_initialized", { status: failure.status });
-        }
-        if (isAdmissionRetryFailure(failure)) {
-          // A lost POST success may be waiting behind 429/403/401 admission.
-          // Keep the exact body so a later retry can read it back.
-          pending = true;
-          throw failure;
-        }
-        if (failure.code === "cutoff_conflict") {
-          await withIdentityMutation(generation, signal, () =>
-            store.clearPendingInit(scope),
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          response = await keyState.initialize(
+            scope.documentId,
+            pendingRecord.body,
+            { signal },
           );
-        } else if (failure.code === "key_state_conflict") {
-          await withIdentityMutation(generation, signal, () =>
-            store.clearPendingInit(scope),
-          );
-          fail("key_state_conflict", { status: failure.status });
-        } else {
-          await withIdentityMutation(generation, signal, () =>
-            store.clearPendingInit(scope),
-          );
-          throw failure;
+          break;
+        } catch (error) {
+          guard(generation, signal);
+          await recheck();
+          guard(generation, signal);
+          const failure = transportFailure(error);
+          if (
+            failure.code === "device_session_invalid" &&
+            attempt === 0 &&
+            (await refreshOnce(generation, signal))
+          )
+            continue;
+          if (isAmbiguousFailure(failure)) {
+            pending = true;
+            fail("key_not_initialized", { status: failure.status });
+          }
+          if (isAdmissionRetryFailure(failure)) {
+            // A lost POST success may be waiting behind 429/403/401 admission.
+            // Keep the exact body so a later retry can read it back.
+            pending = true;
+            throw failure;
+          }
+          if (failure.code === "cutoff_conflict") {
+            await withIdentityMutation(generation, signal, () =>
+              store.clearPendingInit(scope),
+            );
+          } else if (failure.code === "key_state_conflict") {
+            await withIdentityMutation(generation, signal, () =>
+              store.clearPendingInit(scope),
+            );
+            fail("key_state_conflict", { status: failure.status });
+          } else {
+            await withIdentityMutation(generation, signal, () =>
+              store.clearPendingInit(scope),
+            );
+            throw failure;
+          }
         }
       }
       if (response !== undefined) {
@@ -2170,7 +2170,9 @@ export function createE2eeSession({
     guard(generation, signal);
     if (survivingCounter !== null) requireCounterIntegrity(survivingCounter);
     else if (survivingWrap !== null) fail("nonce_counter_lost");
-    if (keys.compromised === true) fail("nonce_reuse");
+    const storedEpoch = await store.readEpoch(scope);
+    guard(generation, signal);
+    if (storedEpoch?.compromised === true) fail("nonce_reuse");
     await withIdentityMutation(generation, signal, async () => {
       guard(generation, signal);
       await store.persistEpoch(
