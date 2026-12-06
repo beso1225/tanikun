@@ -326,7 +326,7 @@ async function installFakeSessionApi(page, origin) {
         );
         return;
       }
-      if (credentialExpiresAt - now > 31 * 24 * 60 * 60 * 1000) {
+      if (credentialExpiresAt - now > 30 * 24 * 60 * 60 * 1000) {
         await route.fulfill(
           syncJson(409, { error: { code: "credential_rotation_stale" } }),
         );
@@ -1582,13 +1582,31 @@ test(
   async (t) => {
     const { page, api } = await openPage(t, undefined, { mode: "session" });
     await waitForSync(page, "同期済み");
-    await setCredentialExpiry(page, api, Date.now() + 24 * 60 * 60 * 1000);
+    await setCredentialExpiry(page, api, Date.now() + 29 * 24 * 60 * 60 * 1000);
     await addOffering(page);
     await waitForSync(page, "同期済み");
     assert.ok(api.renewOptionsCalls >= 1);
     assert.ok(api.renewConfirmCalls >= 1);
     assert.notEqual(api.renewPair.header, api.renewPair.body);
     assert.equal(api.recoveryOptionsCalls, 0);
+  },
+);
+
+test(
+  "does not renew a credential just outside the 30-day window",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    await setCredentialExpiry(
+      page,
+      api,
+      Date.now() + 30 * 24 * 60 * 60 * 1000 + 30 * 60 * 1000,
+    );
+    await addOffering(page);
+    await waitForSync(page, "同期済み");
+    assert.equal(api.renewOptionsCalls, 0);
+    assert.equal(api.renewConfirmCalls, 0);
   },
 );
 

@@ -1,4 +1,8 @@
-import { createDeviceKeyStore } from "./device-keys.js";
+import {
+  CREDENTIAL_RENEWAL_MARGIN_MS,
+  CREDENTIAL_RENEWAL_WINDOW_MS,
+  createDeviceKeyStore,
+} from "./device-keys.js";
 import {
   createDeviceHttpTransport,
   createE2eeSession,
@@ -122,8 +126,11 @@ function setStatus(state, code = null, retryAfter, detail = {}) {
   if (retryNotBefore > Date.now())
     retryTimer = setTimeout(render, retryNotBefore - Date.now());
   let text = labelFor(state, code);
-  if (detail.retained > 0 && code === "payload_too_large")
-    text = `${text}（${detail.retained}件）`;
+  const counts = [];
+  if (detail.retained > 0) counts.push(`保留 ${detail.retained} 件`);
+  if (detail.missing > 0) counts.push(`未検出 ${detail.missing} 件`);
+  if (detail.reencoded > 0) counts.push(`再暗号化 ${detail.reencoded} 件`);
+  if (counts.length > 0) text = `${text}（${counts.join(" / ")}）`;
   current = {
     state,
     text,
@@ -422,6 +429,9 @@ function createCoordinator(config, storage, statusClient, auth) {
         keyState: keyStateTransport,
         transport,
         verifySession,
+        fence,
+        locks: globalThis.navigator?.locks,
+        authLock: "tanikun-auth-v1",
         refreshDevice: maintainCredential,
         ensureDevice: async ({ documentId: id }) => {
           const deviceScope = { ...scope, documentId: id };
@@ -429,7 +439,7 @@ function createCoordinator(config, storage, statusClient, auth) {
           if (
             existing !== null &&
             existing.expiresAt - Date.now() <=
-              30 * 24 * 60 * 60 * 1000 + 60 * 60 * 1000
+              CREDENTIAL_RENEWAL_WINDOW_MS - CREDENTIAL_RENEWAL_MARGIN_MS
           )
             existing = await maintainCredential({
               expired: existing.expiresAt <= Date.now(),
@@ -541,8 +551,28 @@ function createCoordinator(config, storage, statusClient, auth) {
           setStatus("error", code, undefined, detail);
           const reauth = globalThis.tanikunAuthController?.ensureRecentAuth;
           if (typeof reauth === "function") {
-            void reauth()
-              .then(() => triggerSync())
+            const initiating = {
+              accountHandle,
+              generation,
+              sessionState: "active",
+            };
+            const initiatingCoordinator = coordinator;
+            void reauth(initiating)
+              .then(async () => {
+                if (
+                  coordinator !== initiatingCoordinator ||
+                  initiatingCoordinator?.signal?.aborted
+                )
+                  return;
+                const scope = await authState.currentScope();
+                if (
+                  scope.accountHandle !== accountHandle ||
+                  scope.generation !== generation ||
+                  scope.sessionState !== "active"
+                )
+                  return;
+                triggerSync();
+              })
               .catch(() => setStatus("reauth_required"));
           }
           return;
