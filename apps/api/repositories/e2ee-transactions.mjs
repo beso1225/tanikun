@@ -651,6 +651,27 @@ function rejectResultFromSnapshot(snapshot, round, rejectId) {
   return null;
 }
 
+// A rejected rotation admission or spacing limit reports the key state that
+// moved before the limit: a different rotation's conflict, or a roster
+// conflict when only the roster changed. A matching tuple returns null and
+// the caller re-throws the original limit.
+function movedKeyStateError(
+  moved,
+  expectedVersion,
+  expectedRotationId,
+  expectedRosterBytes,
+) {
+  if (!moved) return null;
+  if (
+    moved.active_key_version !== expectedVersion ||
+    moved.rotation_id !== expectedRotationId
+  )
+    return conflict("rotation_conflict", keyStateWire(moved));
+  if (!sameBytes(moved.roster_hash, expectedRosterBytes))
+    return conflict("roster_mismatch", keyStateWire(moved));
+  return null;
+}
+
 // The exact epoch-millisecond form of SQLite's statement clock. Integral
 // seconds plus the three-digit fractional component never truncates, unlike a
 // float Julian-day cast, so a deadline at the exact millisecond compares
@@ -3062,16 +3083,13 @@ export function createE2eeTransactionRepository(db, options = {}) {
           if (committed) return committed;
           // A different rotation may have moved the key state instead. Report
           // its conflict, and preserve the limit only while the state matches.
-          const movedKeyState = await keyStateRow(documentId);
-          if (movedKeyState) {
-            if (
-              movedKeyState.active_key_version !== expectedVersion ||
-              movedKeyState.rotation_id !== expectedRotationId
-            )
-              throw conflict("rotation_conflict", keyStateWire(movedKeyState));
-            if (!sameBytes(movedKeyState.roster_hash, expectedRosterBytes))
-              throw conflict("roster_mismatch", keyStateWire(movedKeyState));
-          }
+          const movedError = movedKeyStateError(
+            await keyStateRow(documentId),
+            expectedVersion,
+            expectedRotationId,
+            expectedRosterBytes,
+          );
+          if (movedError) throw movedError;
         }
         throw error;
       }
@@ -3431,12 +3449,19 @@ export function createE2eeTransactionRepository(db, options = {}) {
             keyState: caller.keyState,
           });
           if (exact) return exact;
-          // A different identifier may have revoked the target. Report the
-          // documented roster conflict, and preserve the limit only while the
-          // target is still active.
+          // A different identifier may have revoked the target, or a different
+          // rotation or roster change may have moved the key state. Report the
+          // documented conflict and preserve the limit only while both match.
           const targetAfter = await deviceRow(ownerId, deviceId);
           if (targetAfter?.state === "revoked")
             throw conflict("roster_mismatch", keyStateWire(caller.keyState));
+          const movedError = movedKeyStateError(
+            await keyStateRow(documentId),
+            expectedVersion,
+            expectedRotationId,
+            expectedRosterBytes,
+          );
+          if (movedError) throw movedError;
         }
         throw error;
       }
