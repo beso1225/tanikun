@@ -195,7 +195,7 @@ Every command ran inside `nix develop` on branch
 | ---------------------------------------------------------------------------------- | --------------------------------------------------------- |
 | `just test`                                                                        | 186 passed, 0 failed                                      |
 | `just test-d1`                                                                     | 536 passed, 0 failed                                      |
-| `just test-browser`                                                                | 158 passed, 0 failed                                      |
+| `just test-browser`                                                                | 159 passed, 0 failed                                      |
 | `just test-sync`                                                                   | 49 passed, 1 skipped (packaged-only case), 0 failed       |
 | `just test-session-proof`                                                          | 17 passed, 3 skipped (packaged-only cases), 0 failed      |
 | `just lint`                                                                        | passed                                                    |

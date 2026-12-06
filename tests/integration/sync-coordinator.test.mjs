@@ -1712,6 +1712,14 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
   const remotes = context.baseChanges.map((change, index) =>
     storedEnvelope(change, index + 1),
   );
+  // Create a real local Automerge change on top of the recovered planner that
+  // is not on the server yet, so reconciliation re-encodes it with real AES.
+  const baseDoc = Automerge.load(context.storage.snapshot().bytes);
+  const editedDoc = Automerge.change(baseDoc, (draft) => {
+    draft.text = JSON.stringify({ version: 1, edited: "legacy-reencode" });
+  });
+  const eligibleChange = Automerge.getLastLocalChange(editedDoc);
+  const eligibleId = Automerge.decodeChange(eligibleChange).hash;
   await context.storage.discard();
   const database = await openPlannerDatabase(context.factory);
   await new Promise((done, fail) => {
@@ -1730,7 +1738,6 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
     };
     tx.onerror = () => fail(tx.error);
   });
-  const eligibleId = "e".repeat(64);
   await context.syncStore.enqueue(syncScope, [
     {
       change_id: remotes[0].change_id,
@@ -1743,6 +1750,11 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
       order: 1,
     },
   ]);
+  const dek = await crypto.subtle.generateKey(
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
   let reconciliation = null;
   context.transport.setPull(({ after: cursorAfter = 0 } = {}) => ({
     kind: "pulled",
@@ -1752,9 +1764,9 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
     has_more: false,
     cursor: remotes.length,
   }));
-  const pushedIds = [];
+  const pushedEnvelopes = [];
   context.transport.push = async (_document, envelopes) => {
-    pushedIds.push(...envelopes.map((envelope) => envelope.change_id));
+    pushedEnvelopes.push(...envelopes);
     return {
       kind: "pushed",
       document_id: documentId,
@@ -1782,26 +1794,60 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
         localChanges: localChanges.length,
         mergedCursor,
       };
+      const localMap = new Map(
+        localChanges.map((bytes) => [
+          Automerge.decodeChange(bytes).hash,
+          bytes,
+        ]),
+      );
+      let reencoded = 0;
       for (const entry of entries) {
-        if (entry.change_id !== eligibleId) continue;
+        const plain = localMap.get(entry.change_id);
+        if (!plain) continue;
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const aad = new TextEncoder().encode(
+          JSON.stringify([1, documentId, entry.change_id, 1, 1]),
+        );
+        const cipher = new Uint8Array(
+          await crypto.subtle.encrypt(
+            { name: "AES-GCM", iv, additionalData: aad },
+            dek,
+            plain,
+          ),
+        );
         await entry.replace({
-          change_id: eligibleId,
+          envelope_version: 1,
           document_id: documentId,
+          change_id: entry.change_id,
           key_version: 1,
           crypto_algorithm: "AES-256-GCM",
-          nonce: "bm9uY2U",
-          payload: "cGF5bG9hZA",
+          nonce: Buffer.from(iv).toString("base64"),
+          payload: Buffer.from(cipher).toString("base64"),
         });
+        reencoded += 1;
       }
       return {
         dropped: [],
-        reencoded: entries.length,
+        reencoded,
         missing: 0,
         retained: 0,
         oversized: [],
       };
     },
   });
+  // First: fail the real metadataStore.applyPage transaction and verify both
+  // the nonzero merged cursor and the legacy outbox stay intact.
+  let failApply = true;
+  const flakyMetadata = {
+    ...context.metadataStore,
+    async applyPage(...args) {
+      if (failApply) {
+        failApply = false;
+        throw new Error("applyPage rejected");
+      }
+      return context.metadataStore.applyPage(...args);
+    },
+  };
   let failAck = true;
   const flakyStore = {
     ...context.syncStore,
@@ -1813,34 +1859,67 @@ test("legacy outbox entries survive a real applyPage rejection and drop after co
       return context.syncStore.acknowledge(scope, ids);
     },
   };
-  const coordinator = coordinatorWith(context, e2ee, {
+  const firstRun = await coordinatorWith(context, e2ee, {
+    metadataStore: flakyMetadata,
     syncStore: flakyStore,
-  });
-  const failed = await coordinator.sync();
-  assert.equal(failed.kind, "error");
-  assert.ok((await context.syncStore.listOutbox(syncScope)).length > 0);
+  }).sync();
+  assert.equal(firstRun.kind, "error");
+  assert.equal((await context.syncStore.listOutbox(syncScope)).length, 2);
   assert.equal(
     (await context.metadataStore.read(metadataKey())).mergedCursor,
     remotes.length,
   );
-  // Restart with a fresh coordinator. Durable seen evidence plus the committed
-  // planner finish the cleanup; the eligible legacy row is re-encoded to AES
-  // and uploaded.
+  // Second: applyPage succeeds and commits the recovered planner, then
+  // acknowledge fails before the legacy row is removed.
+  const secondRun = await coordinatorWith(context, e2ee, {
+    metadataStore: flakyMetadata,
+    syncStore: flakyStore,
+  }).sync();
+  assert.equal(secondRun.kind, "error");
+  assert.equal((await context.syncStore.listOutbox(syncScope)).length, 2);
+  assert.equal(context.storage.changes().length, remotes.length);
+  // Persist the local eligible edit into the recovered planner so the restarted
+  // coordinator sees it as a real local change ready for AES re-encoding.
+  await context.storage.save(
+    JSON.stringify({ ...source, next_custom_course_number: 2 }),
+  );
+  const localEligible = context.storage
+    .changes()
+    .map((bytes) => Automerge.decodeChange(bytes).hash)
+    .find((hash) => !remotes.some((remote) => remote.change_id === hash));
+  // Replace the second legacy row's ID with the freshly saved local change's
+  // real hash while keeping the recovered remote row queued for durable cleanup.
+  await context.syncStore.acknowledge(syncScope, [eligibleId]);
+  await context.syncStore.enqueue(syncScope, [
+    {
+      change_id: localEligible,
+      envelope: { crypto_algorithm: "none" },
+      order: 2,
+    },
+  ]);
+  // Third: restart with a fresh coordinator. Durable seen evidence plus the
+  // committed planner finish the cleanup of remotes[0]; the real local legacy
+  // row is re-encoded with real AES-256-GCM and uploaded.
   const restarted = coordinatorWith(context, e2ee);
   const retried = await restarted.sync();
   assert.equal(retried.kind, "synced", JSON.stringify(retried));
   assert.deepEqual(await context.syncStore.listOutbox(syncScope), []);
-  // The recovered AES ID was acknowledged before reconciliation; the separate
-  // eligible legacy row was re-encoded and uploaded in the same run.
-  assert.equal(reconciliation.localChanges, remotes.length);
-  assert.deepEqual(reconciliation.ids, [eligibleId]);
-  assert.deepEqual(pushedIds, [eligibleId]);
+  assert.equal(reconciliation.localChanges, remotes.length + 1);
+  assert.deepEqual(reconciliation.ids, [localEligible]);
+  assert.equal(pushedEnvelopes.length, 1);
+  assert.equal(pushedEnvelopes[0].change_id, localEligible);
+  assert.equal(pushedEnvelopes[0].crypto_algorithm, "AES-256-GCM");
+  assert.equal(Buffer.from(pushedEnvelopes[0].nonce, "base64").length, 12);
+  assert.ok(Buffer.from(pushedEnvelopes[0].payload, "base64").length > 16);
   assert.equal(
     (await context.metadataStore.read(metadataKey())).mergedCursor,
     remotes.length,
   );
-  // The recovered planner is hydrated in the same sync window.
-  assert.equal(context.storage.changes().length, remotes.length);
+  assert.equal(
+    (await context.metadataStore.read(metadataKey())).observedHighWater,
+    remotes.length + 1,
+  );
+  assert.equal(context.storage.changes().length, remotes.length + 1);
   assert.ok(context.storage.snapshot()?.bytes?.length > 0);
 });
 
@@ -2082,8 +2161,10 @@ test("a rolled-back counter stops before uploading a pre-encrypted backlog", asy
 
 test("durable seen hashes finish legacy cleanup after a restart", async () => {
   const context = await setup();
-  const recovered = Automerge.decodeChange(context.baseChanges[0]).hash;
-  await context.syncStore.markRemote(syncScope, [recovered]);
+  const baseHashes = context.baseChanges.map(
+    (change) => Automerge.decodeChange(change).hash,
+  );
+  const recovered = baseHashes[0];
   await context.syncStore.enqueue(syncScope, [
     {
       change_id: recovered,
@@ -2091,6 +2172,8 @@ test("durable seen hashes finish legacy cleanup after a restart", async () => {
       order: 0,
     },
   ]);
+  assert.equal((await context.syncStore.listOutbox(syncScope)).length, 1);
+  await context.syncStore.markRemote(syncScope, baseHashes);
   context.transport.setPull(() => ({
     kind: "pulled",
     document_id: documentId,
@@ -2120,41 +2203,112 @@ test("durable seen hashes finish legacy cleanup after a restart", async () => {
   const result = await coordinatorWith(context, e2ee).sync();
   assert.equal(result.kind, "synced");
   assert.equal(reconciled, null);
+  assert.equal(pushes, 0);
   assert.deepEqual(await context.syncStore.listOutbox(syncScope), []);
 });
 
-test("a stale seen marker without local bytes goes through reconciliation", async () => {
+test("a stale seen marker from a failed recovery commit goes through reconciliation", async () => {
   const context = await setup();
-  const marker = "f".repeat(64);
+  const earlierDb = await openPlannerDatabase(context.factory);
+  const earlierRecord = await new Promise((done, fail) => {
+    const tx = earlierDb.transaction("documents", "readonly");
+    const get = tx.objectStore("documents").get("planner");
+    get.onsuccess = () => {
+      earlierDb.close();
+      done(get.result);
+    };
+    get.onerror = () => fail(get.error);
+  });
+  await context.storage.save(
+    JSON.stringify({ ...source, next_custom_course_number: 2 }),
+  );
+  const allChanges = context.storage.changes();
+  const remotes = allChanges.map((change, index) =>
+    storedEnvelope(change, index + 1),
+  );
+  const missingId = remotes.at(-1).change_id;
+  await context.storage.discard();
   await context.syncStore.enqueue(syncScope, [
     {
-      change_id: marker,
+      change_id: missingId,
       envelope: { crypto_algorithm: "none" },
       order: 0,
     },
   ]);
-  await context.syncStore.markRemote(syncScope, [marker]);
-  context.transport.setPull(() => ({
+  assert.equal((await context.syncStore.listOutbox(syncScope)).length, 1);
+  context.transport.setPull(({ after: cursorAfter = 0 } = {}) => ({
     kind: "pulled",
     document_id: documentId,
-    changes: [],
-    next_cursor: 0,
+    changes: cursorAfter >= remotes.length ? [] : remotes,
+    next_cursor: remotes.length,
     has_more: false,
-    cursor: 0,
+    cursor: remotes.length,
   }));
-  let reconciled = null;
   const e2ee = fakeE2ee({
-    async reconcileOutbox({ entries }) {
-      reconciled = entries.map((entry) => entry.change_id);
+    async decodePage({ changes }) {
+      return changes.map((envelope) => ({
+        change_id: envelope.change_id,
+        bytes: allChanges.find(
+          (change) =>
+            Automerge.decodeChange(change).hash === envelope.change_id,
+        ),
+      }));
+    },
+    async reconcileOutbox({ entries, localChanges }) {
+      const localSet = new Set(
+        localChanges.map((bytes) => Automerge.decodeChange(bytes).hash),
+      );
+      const dropped = [];
+      for (const entry of entries) {
+        if (!localSet.has(entry.change_id)) dropped.push(entry.change_id);
+      }
       return {
-        dropped: [],
+        dropped,
         reencoded: 0,
-        missing: 1,
+        missing: dropped.length,
         retained: 0,
         oversized: [],
       };
     },
   });
-  await coordinatorWith(context, e2ee).sync();
-  assert.ok(reconciled.includes(marker));
+  // Fail the recovery applyPage after the coordinator writes seenHashes.
+  const failingMetadata = {
+    ...context.metadataStore,
+    async applyPage() {
+      throw new Error("recovery commit failed");
+    },
+  };
+  const failed = await coordinatorWith(context, e2ee, {
+    metadataStore: failingMetadata,
+  }).sync();
+  assert.equal(failed.kind, "error");
+  // Restore an earlier same-root planner that does NOT contain missingId, with
+  // the cursor already at remotes.length.
+  const database = await openPlannerDatabase(context.factory);
+  await new Promise((done, fail) => {
+    const tx = database.transaction("documents", "readwrite");
+    const store = tx.objectStore("documents");
+    store.put(earlierRecord, "planner");
+    store.put(
+      {
+        syncVersion: 1,
+        mergedCursor: remotes.length,
+        observedHighWater: remotes.length,
+      },
+      metadataKey(),
+    );
+    tx.oncomplete = () => {
+      database.close();
+      done();
+    };
+    tx.onerror = () => fail(tx.error);
+  });
+  await context.storage.load();
+  const statuses = [];
+  const next = await coordinatorWith(context, e2ee, {
+    onStatus: (status) => statuses.push(status),
+  }).sync();
+  assert.equal(next.kind, "synced", JSON.stringify(next));
+  assert.equal(statuses.at(-1).missing, 1);
+  assert.deepEqual(await context.syncStore.listOutbox(syncScope), []);
 });

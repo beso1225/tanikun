@@ -1727,3 +1727,136 @@ test(
     assert.deepEqual(after.session, before.session);
   },
 );
+
+test(
+  "renders retained, missing, and reencoded migration counts in #sync-status-text after a real sync",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    api.pushError = { status: 503, code: "temporarily_unavailable" };
+    await addOffering(page);
+    await waitForSync(page, "同期エラー");
+    await page.evaluate(async () => {
+      const auth = await globalThis.tanikunAuthState.read();
+      const plannerKey = globalThis.tanikunAuthState.plannerKey(auth);
+      // Rewrite the queued local change in tanikun-sync.outbox to a legacy
+      // plaintext entry (without marking it seen via acknowledge) so
+      // reconciliation re-encodes it (reencoded: 1), and add one absent-local
+      // legacy entry (missing: 1).
+      const outboxScope = await new Promise((resolve, reject) => {
+        const req = globalThis.indexedDB.open("tanikun-sync", 1);
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction("outbox", "readwrite");
+          const store = tx.objectStore("outbox");
+          const getAll = store.getAll();
+          const getKeys = store.getAllKeys();
+          let ready = 0;
+          let scopeValue = null;
+          let nextOrder = 1;
+          const apply = () => {
+            ready += 1;
+            if (ready !== 2) return;
+            const first = getAll.result[0];
+            const firstKey = getKeys.result[0];
+            scopeValue = first.scope;
+            nextOrder = (first.order ?? 0) + 1;
+            store.put(
+              {
+                ...first,
+                envelope: { crypto_algorithm: "none" },
+              },
+              firstKey,
+            );
+          };
+          getAll.onsuccess = apply;
+          getKeys.onsuccess = apply;
+          getAll.onerror = () => reject(getAll.error);
+          getKeys.onerror = () => reject(getKeys.error);
+          tx.oncomplete = () => {
+            db.close();
+            resolve({ scope: scopeValue, nextOrder });
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+        req.onerror = () => reject(req.error);
+      });
+      const syncStore = globalThis.tanikunSyncStore.createSyncStore({
+        indexedDB: globalThis.indexedDB,
+      });
+      await syncStore.enqueue(outboxScope.scope, [
+        {
+          change_id: "f".repeat(64),
+          envelope: { crypto_algorithm: "none" },
+          order: outboxScope.nextOrder,
+        },
+      ]);
+      // Append one oversized Automerge change (> 262128 bytes) without altering
+      // planner JSON text so scanLocalChanges retains it locally (retained: 1).
+      await new Promise((resolve, reject) => {
+        const req = globalThis.indexedDB.open("tanikun-planner", 1);
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction("documents", "readwrite");
+          const store = tx.objectStore("documents");
+          const get = store.get(plannerKey);
+          get.onsuccess = () => {
+            const record = get.result;
+            const doc = globalThis.Automerge.load(record.bytes);
+            const next = globalThis.Automerge.change(doc, (draft) => {
+              const payload = new Uint8Array(270_000);
+              let state = 0x12345678;
+              for (let i = 0; i < payload.length; i += 1) {
+                state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+                payload[i] = state & 0xff;
+              }
+              draft.oversizedBlob = payload;
+            });
+            store.put(
+              {
+                ...record,
+                bytes: globalThis.Automerge.save(next),
+                updatedAt: Date.now(),
+              },
+              plannerKey,
+            );
+          };
+          get.onerror = () => reject(get.error);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+        req.onerror = () => reject(req.error);
+      });
+    });
+    api.pushError = null;
+    await page.reload();
+    await waitForPersistence(page);
+    await page.waitForFunction(
+      () => {
+        const text =
+          document.querySelector("#sync-status-text")?.textContent ?? "";
+        return (
+          text.length > 0 &&
+          !text.includes("同期準備中") &&
+          !text.includes("同期中")
+        );
+      },
+      null,
+      { timeout: 10_000 },
+    );
+    const statusText = await page.evaluate(
+      () => document.querySelector("#sync-status-text").textContent,
+    );
+    assert.match(statusText, /保留 1 件/, `actual statusText: ${statusText}`);
+    assert.match(statusText, /未検出 1 件/, `actual statusText: ${statusText}`);
+    assert.match(
+      statusText,
+      /再暗号化 1 件/,
+      `actual statusText: ${statusText}`,
+    );
+  },
+);
