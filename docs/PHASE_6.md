@@ -676,6 +676,14 @@ Phase 6 adds a separate database and leaves the planner layout untouched:
   Phase 5 key layout. No Phase 6 upgrade touches it. A future version is
   additive and never rewrites planner bytes.
 
+> Amendment 2026-12-06 (#208): the database stays at version 1 with the stores
+> above. Epoch handles live in `keys` under `tanikun-e2ee-epoch-v1:<scope>`, the
+> caller's own wraps in `wraps`, counters in `counters`, and the sealed-prefix
+> staging record plus the exact pending epoch-1 request in `grants`. No store is
+> added, so #207's database and its browser tests keep their version. The
+> session scopes, key names, and the single-device handoff to #209 are recorded
+> in [docs/PHASE_6_SESSION_SYNC.md](PHASE_6_SESSION_SYNC.md).
+
 ## Key wrapping and the DEK handle
 
 ### Construction
