@@ -11,6 +11,7 @@
 // handled here: the API router leaves the path to the active mode's ordinary
 // unknown-route path, so it is indistinguishable from any other unknown route.
 import {
+  SYNC_LIMITS,
   SyncError,
   requireDocumentId,
 } from "../../../packages/sync-contract/contract.mjs";
@@ -53,6 +54,7 @@ const statusByCode = Object.freeze({
   recent_auth_required: 403,
   device_revoked: 403,
   device_session_invalid: 403,
+  device_key_conflict: 409,
   not_found: 404,
   method_not_allowed: 405,
   key_state_conflict: 409,
@@ -268,7 +270,7 @@ async function readKeyState(
       sideRecords.listTransitions(ownerId, documentId),
     ]);
   const document = await changeCursor(env.DB, ownerId, documentId);
-  return jsonResponse(200, {
+  const body = {
     key_state: keyState,
     cursor: document,
     caller: { device_id: device.deviceId, state: device.state },
@@ -277,7 +279,15 @@ async function readKeyState(
     memberships,
     confirmations,
     transitions,
-  });
+  };
+  // #208 has exactly one epoch. #210 owns epoch paging; keep the unchanged
+  // ADR-0013 response cap as a defensive bound in the meantime.
+  if (
+    new TextEncoder().encode(JSON.stringify(body)).length >
+    SYNC_LIMITS.maxResponseBytes
+  )
+    throw new SyncError("temporarily_unavailable");
+  return jsonResponse(200, body);
 }
 
 async function changeCursor(db, ownerId, documentId) {

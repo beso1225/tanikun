@@ -537,22 +537,14 @@ export function createChangeRepository(
           throw new SyncError("log_gap", cursor);
         if (after > cursor) throw new SyncError("cursor_ahead", cursor);
         const rows = results[2].results;
-        // A session-mode page never returns a post-cutoff plaintext row. The
-        // Worker refuses the whole page instead of skipping the row, because a
-        // skip would create a false gap. Before key state exists the log stays
-        // read-only and the first device must still see the retained prefix.
-        if (sessionPolicy) {
-          const keyState = results[3].results[0];
-          if (keyState) {
-            for (const row of rows) {
-              if (
-                row.crypto_alg === "none" &&
-                row.seq > keyState.plaintext_cutoff_seq
-              )
-                throw new SyncError("plaintext_not_allowed");
-            }
-          }
-        }
+        // The plaintext predicate applies only to the rows that actually
+        // belong to this response page. The extra +1 lookahead and any row
+        // pushed past the byte or page budget belong to a later page and must
+        // not reject this one.
+        const plaintextCutoff =
+          sessionPolicy && results[3].results[0]
+            ? results[3].results[0].plaintext_cutoff_seq
+            : null;
         const response = {
           document_id: documentId,
           changes: [],
@@ -583,6 +575,15 @@ export function createChangeRepository(
           response.changes.push(change);
           response.next_cursor = row.seq;
           response.has_more = row.seq < cursor;
+        }
+        if (plaintextCutoff !== null) {
+          for (const change of response.changes) {
+            if (
+              change.crypto_algorithm === "none" &&
+              change.server_sequence > plaintextCutoff
+            )
+              throw new SyncError("plaintext_not_allowed");
+          }
         }
         return response;
       } catch (error) {

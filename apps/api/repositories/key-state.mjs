@@ -323,6 +323,10 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
       const { wrap, membership, confirmation } = input;
 
       const device = await requireOwnedDeviceRow(ownerId, deviceId);
+      // The resource table permits POST only for a pending device or an exact
+      // active read-back. A revoked device may read GET resources and maintain
+      // its credential, but it may not initialize or read back.
+      if (device.state === "revoked") throw new SyncError("device_revoked");
       checkEpochOneRecords({
         documentId,
         device,

@@ -4,9 +4,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 import e2eeFixture from "../../../docs/contracts/e2ee-v1.json";
 import { handleApiRequest } from "../http/api.mjs";
 import { createDeviceRepository } from "../repositories/devices.mjs";
+import { createKeyEnvelopeRepository } from "../repositories/key-envelopes.mjs";
 import { sha256 } from "../webauthn/session-material.mjs";
 import { base64Url, bytes, queryFirst } from "./auth-fixtures.mts";
-import { deviceA, deviceB, seedDocument } from "./e2ee-fixtures.mts";
+import { deviceA, deviceB, seedDocument, selfWrap } from "./e2ee-fixtures.mts";
 import {
   buildRegistrationResponse,
   createCredential,
@@ -468,8 +469,10 @@ describe("Phase 6 key-state routes", () => {
       body: epochOneBody(),
       device: credential.credential,
     });
-    expect(retry.status).toBe(200);
-    expect((await retry.json()).status).toBe("read_back");
+    expect(retry.status).toBe(403);
+    expect(await retry.json()).toEqual({
+      error: { code: "device_revoked" },
+    });
 
     const bob = await registerAccount({ idFill: 0x2a });
     const bobDocument = "66666666-6666-4666-8666-666666666666";
@@ -493,6 +496,76 @@ describe("Phase 6 key-state routes", () => {
     expect(await denied.json()).toEqual({
       error: { code: "device_revoked" },
     });
+    // A revoked device keeps its GET read but cannot use the active read-back.
+    const revokedRead = await call(bob, {
+      device: bobCredential.credential,
+      documentId: bobDocument,
+    });
+    expect(revokedRead.status).toBe(200);
+  });
+
+  it("rejects an expired or foreign device credential and leaks no other wrap", async () => {
+    const alice = await registerAccount({ idFill: 0x2d });
+    await seedAccountDocument(alice);
+    const credential = await seedDevice(alice, deviceA, 0xa1);
+    await env.DB.prepare(
+      "UPDATE devices SET created_at = 1, credential_expires_at = 2 WHERE device_id = ?1",
+    )
+      .bind(deviceA.device_id)
+      .run();
+    for (const method of ["GET", "POST"]) {
+      const response = await call(alice, {
+        method,
+        ...(method === "POST" ? { body: epochOneBody() } : {}),
+        device: credential.credential,
+      });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({
+        error: { code: "device_session_invalid" },
+      });
+    }
+
+    // A current credential from another account is foreign to this document.
+    const bob = await registerAccount({ idFill: 0x2e });
+    await seedAccountDocument(bob, {
+      documentId: "77777777-7777-4777-8777-777777777777",
+    });
+    const bobCredential = await seedDevice(bob, deviceB, 0xb1);
+    await env.DB.prepare(
+      "UPDATE devices SET credential_expires_at = ?2 WHERE device_id = ?1",
+    )
+      .bind(deviceB.device_id, Date.now() + 86_400_000)
+      .run();
+    for (const method of ["GET", "POST"]) {
+      const response = await call(alice, {
+        method,
+        ...(method === "POST" ? { body: epochOneBody() } : {}),
+        device: bobCredential.credential,
+      });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({
+        error: { code: "device_session_invalid" },
+      });
+    }
+  });
+
+  it("returns only the calling device's wrap when two devices have wraps", async () => {
+    const alice = await registerAccount({ idFill: 0x2f });
+    await seedAccountDocument(alice);
+    const { response, credential } = await initialize(alice);
+    expect(response.status).toBe(200);
+    await seedDevice(alice, deviceB, 0xc1);
+    await createKeyEnvelopeRepository(env.DB).addKeyEnvelope(
+      alice.userId,
+      DOCUMENT,
+      selfWrap(deviceB, { document_id: DOCUMENT }),
+    );
+    const read = await call(alice, { device: credential.credential });
+    expect(read.status).toBe(200);
+    const body = await read.json();
+    expect(body.wraps).toHaveLength(1);
+    expect(body.wraps[0].device_id).toBe(deviceA.device_id);
+    expect(JSON.stringify(body)).not.toContain(deviceB.device_id);
   });
 
   it("rejects missing CSRF, recent auth, JSON media type, query, and body shape", async () => {
@@ -570,6 +643,31 @@ describe("Phase 6 key-state routes", () => {
     });
   });
 
+  it("maps a public-key mismatch on the epoch-1 self records to 409", async () => {
+    const alice = await registerAccount({ idFill: 0x31 });
+    await seedAccountDocument(alice);
+    const credential = await seedDevice(alice, deviceA, 0xd1);
+    const body = epochOneBody();
+    body.wrap = {
+      ...body.wrap,
+      sender_public_key: deviceB.public_key,
+      recipient_public_key: deviceB.public_key,
+    };
+    const response = await call(alice, {
+      method: "POST",
+      body,
+      device: credential.credential,
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: { code: "device_key_conflict" },
+    });
+    expect(
+      (await queryFirst("SELECT COUNT(*) AS count FROM document_key_state"))
+        .count,
+    ).toBe(0);
+  });
+
   it("limits epoch-1 initialization to five attempts per account per hour", async () => {
     const alice = await registerAccount({ idFill: 0x30 });
     await seedAccountDocument(alice);
@@ -618,6 +716,22 @@ describe("Phase 6 key-state routes", () => {
     });
     expect(post.status).toBe(404);
     expect(await post.json()).toEqual({ error: { code: "not_found" } });
+    // A wrong Origin keeps the active mode's ordinary unknown-route parity:
+    // 403 while the gate is open, and the same 403 while it is closed.
+    for (const environment of [sessionEnv(), closed]) {
+      const wrongOrigin = await handleApiRequest(
+        request(keyStatePath(), {
+          cookie: alice.cookie,
+          device: credential.credential,
+          origin: "https://evil.example",
+        }),
+        environment,
+      );
+      expect(wrongOrigin.status).toBe(403);
+      expect(await wrongOrigin.json()).toEqual({
+        error: { code: "origin_forbidden" },
+      });
+    }
     expect(
       (await queryFirst("SELECT COUNT(*) AS count FROM document_key_state"))
         .count,

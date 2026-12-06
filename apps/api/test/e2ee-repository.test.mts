@@ -378,25 +378,25 @@ it("checks owned device identity and static keys before epoch-1 state decisions"
   expect(bobInit.keyState.updated_at).toBe(NOW);
 });
 
-it("allows an owned revoked device its exact epoch-1 read-back as a read", async () => {
+it("denies a revoked device the epoch-1 read-back mutation", async () => {
   await seededEpochOne();
   await deviceRepository().markDeviceRevoked(ownerId, deviceA.device_id, {
     revokedAtKeyVersion: 1,
   });
   const rosterHash = digestText(0x11);
   const prefixDigest = digestText(0x22);
-  const result = await initializeEpochOne({
-    cutoff: 3,
-    rosterHash,
-    prefixDigest,
-    confirmation: confirmationFor(deviceA, {
-      rosterHash,
+  await expect(
+    initializeEpochOne({
       cutoff: 3,
+      rosterHash,
       prefixDigest,
+      confirmation: confirmationFor(deviceA, {
+        rosterHash,
+        cutoff: 3,
+        prefixDigest,
+      }),
     }),
-  });
-  expect(result.status).toBe("read_back");
-  expect(result.keyState.active_key_version).toBe(1);
+  ).rejects.toMatchObject({ code: "device_revoked" });
 });
 
 it("returns one epoch-1 snapshot when a confirmation is reissued between reads", async () => {

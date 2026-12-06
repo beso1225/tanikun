@@ -566,3 +566,70 @@ it("accepts a dev-bearer AES nonce collision without touching the session ledger
   expect(await countRows("session_change_nonces")).toBe(0);
   expect(await countRows("document_key_state")).toBe(0);
 });
+
+it("returns change_conflict for a different envelope under a retired epoch", async () => {
+  await seededSession();
+  const repository = sessionRepository();
+  const change = aesEnvelope({ changeId: "c1".padEnd(64, "0"), nonceFill: 61 });
+  await repository.append(ownerId, documentId, [change]);
+  await keyStateRepository().advanceEpoch(ownerId, documentId, {
+    expectedActiveKeyVersion: 1,
+    expectedRotationId: "",
+    expectedRosterHash: b64url(bytes(0x11, 32)),
+    keyVersion: 2,
+    rotationId: fixture.identifiers.rotation_id,
+    rosterHash: b64url(bytes(0x33, 32)),
+  });
+  const before = await documentCursor();
+  await expect(
+    repository.append(ownerId, documentId, [
+      { ...change, payload: btoa("different retired bytes") },
+    ]),
+  ).rejects.toMatchObject({ code: "change_conflict" });
+  expect(await documentCursor()).toBe(before);
+  expect(await changeCount()).toBe(before);
+  expect(await epochCounter(1)).toBe(1);
+});
+
+it("rejects only a post-cutoff none row that belongs to the response page", async () => {
+  await seededSession();
+  const repository = sessionRepository();
+  const encrypted = aesEnvelope({
+    changeId: "d1".padEnd(64, "0"),
+    nonceFill: 62,
+  });
+  await repository.append(ownerId, documentId, [encrypted]);
+  const plaintextId = "d2".padEnd(64, "0");
+  const canonical = new TextEncoder().encode(
+    JSON.stringify([
+      documentId,
+      plaintextId,
+      1,
+      "base64",
+      "none",
+      0,
+      null,
+      [1, documentId, plaintextId, 1, 0],
+      "AQIDBA==",
+    ]),
+  );
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO changes (document_id, seq, change_id, payload, envelope_version, crypto_alg, key_version, nonce, envelope, created_at) VALUES (?1, 5, ?2, x'01020304', 1, 'none', 0, NULL, ?3, 1)",
+    ).bind(documentId, plaintextId, canonical),
+    env.DB.prepare("UPDATE documents SET last_seq = 5 WHERE id = ?1").bind(
+      documentId,
+    ),
+  ]);
+  // The +1 lookahead row (seq 5) is post-cutoff plaintext, but the actual page
+  // contains only the valid AES row at seq 4.
+  const first = await repository.pull(ownerId, documentId, {
+    after: 3,
+    limit: 1,
+  });
+  expect(first.changes).toHaveLength(1);
+  expect(first.changes[0].change_id).toBe(encrypted.change_id);
+  await expect(
+    repository.pull(ownerId, documentId, { after: 4, limit: 1 }),
+  ).rejects.toMatchObject({ code: "plaintext_not_allowed" });
+});
