@@ -366,10 +366,16 @@ no UI and no payload encryption.
   `recoveryConfirm` async methods. They pass the device identifier and the
   current credential where the route needs `X-Tanikun-Device`; the transport
   returns the parsed success JSON and rejects a non-success response with
-  `{status, code}` (`status` 0 means a lost response). On a lost confirm the flow
-  keeps the durable slot and returns `pending`; `maintainDeviceFlow` performs the
-  authenticated committed read-back through the same transport before any
-  discard.
+  `{status, code, retryAfter}` (`status` 0 means a lost response). A lost
+  response, `429`, `408`, `425`, `5xx`, a session or recent-auth admission
+  failure, and any unknown 4xx keep the durable slot and return `pending` with
+  the reason and optional `retryAfterSeconds`; only the route's definitive
+  candidate/proof codes (`credential_rotation_stale`,
+  `device_session_invalid`, `device_recovery_failed`, expired or replayed
+  challenges, and an invalid signature) may discard it. `maintainDeviceFlow`
+  selects and executes the restart action under one flow lock, returns `idle`
+  when another tab has already cleared the slot, and dispatches
+  `restart_recovery` to the recovery branch.
 - Every session continuation takes the shared Phase 5 auth mutation lock
   `tanikun-auth-v1` (the same lock `auth-state.js` and `sync-coordinator.js`
   use) and requires a bound `fence`. The fence is checked inside the lock before

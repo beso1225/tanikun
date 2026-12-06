@@ -545,6 +545,27 @@ function requireTransport(transport) {
   return transport;
 }
 
+const RETRYABLE_FLOW_CODES = new Set([
+  "rate_limited",
+  "recent_auth_required",
+  "origin_forbidden",
+  "csrf_forbidden",
+  "unauthorized",
+  "request_timeout",
+  "too_early",
+  "temporarily_unavailable",
+]);
+
+const DEFINITIVE_FLOW_CODES = new Set([
+  "credential_rotation_stale",
+  "device_session_invalid",
+  "device_recovery_failed",
+  "device_pending",
+  "challenge_expired",
+  "challenge_replayed",
+  "invalid_signature",
+]);
+
 function flowFailure(error) {
   const status = Number.isInteger(error?.status)
     ? error.status
@@ -555,11 +576,47 @@ function flowFailure(error) {
     typeof error?.code === "string" && /^[a-z0-9_]{1,64}$/u.test(error.code)
       ? error.code
       : "network";
-  return { status, code };
+  const retryAfter = Number.isSafeInteger(error?.retryAfter)
+    ? error.retryAfter
+    : Number.isSafeInteger(error?.retry_after)
+      ? error.retry_after
+      : undefined;
+  return {
+    status,
+    code,
+    ...(retryAfter === undefined ? {} : { retryAfter }),
+  };
 }
 
+// A 429/408/425/5xx, a lost response, a session or recent-auth admission
+// failure, or any unknown 4xx establishes nothing about the exact operation.
+// Those outcomes must keep the only durable proof of a possibly committed
+// candidate. Only the route's definitive candidate/proof dispositions may
+// discard the slot.
 function isUnconfirmed(failure) {
-  return failure.status === 0 || failure.status >= 500;
+  if (
+    failure.status === 0 ||
+    failure.status === 401 ||
+    failure.status === 408 ||
+    failure.status === 425 ||
+    failure.status === 429 ||
+    failure.status >= 500
+  )
+    return true;
+  if (RETRYABLE_FLOW_CODES.has(failure.code)) return true;
+  if (DEFINITIVE_FLOW_CODES.has(failure.code)) return false;
+  return failure.status >= 400;
+}
+
+function pendingResult(failure, extra) {
+  return {
+    status: "pending",
+    reason: failure.code,
+    ...(failure.retryAfter === undefined
+      ? {}
+      : { retryAfterSeconds: failure.retryAfter }),
+    ...extra,
+  };
 }
 
 function flowError(failure) {
@@ -1439,22 +1496,20 @@ export function createDeviceKeyStore({
       } catch (error) {
         const failure = flowFailure(error);
         if (isUnconfirmed(failure))
-          return {
-            status: "pending",
+          return pendingResult(failure, {
             deviceId: prepared.deviceId,
             registrationRecovery: prepared.registrationRecovery,
-          };
+          });
         throw flowError(failure);
       }
       if (registration?.credential === undefined) {
         // The current credential already proved installation; the server
         // acknowledged without issuing another credential.
         if (existing === null) throw new DeviceFlowError("malformed_response");
-        await acknowledgeRegistration(
-          scope,
-          { deviceId: prepared.deviceId },
-          { fence },
-        );
+        await acknowledgeRegistration(scope, {
+          deviceId: prepared.deviceId,
+          fence,
+        });
         return {
           status: "installed",
           deviceId: prepared.deviceId,
@@ -1498,12 +1553,11 @@ export function createDeviceKeyStore({
       } catch (error) {
         const failure = flowFailure(error);
         if (isUnconfirmed(failure))
-          return {
-            status: "pending",
+          return pendingResult(failure, {
             deviceId: prepared.deviceId,
             credential: installed.credential,
             acknowledged: false,
-          };
+          });
         if (failure.status === 401) throw flowError(failure);
         // A replaced credential or a lost race keeps the durable winner; the
         // local proof is retained because the server did not acknowledge it.
@@ -1516,11 +1570,10 @@ export function createDeviceKeyStore({
           acknowledged: false,
         };
       }
-      await acknowledgeRegistration(
-        scope,
-        { deviceId: prepared.deviceId },
-        { fence },
-      );
+      await acknowledgeRegistration(scope, {
+        deviceId: prepared.deviceId,
+        fence,
+      });
       return {
         status: "installed",
         deviceId: prepared.deviceId,
@@ -1532,9 +1585,248 @@ export function createDeviceKeyStore({
     });
   }
 
-  // Shipped renewal continuation and same-session restart. The exact committed
-  // read-back is attempted through the transport with the persisted candidate
-  // (then the predecessor) before any slot is discarded.
+  // Renewal body. The caller holds the per-device flow lock; the plan was
+  // computed inside that lock. The exact committed read-back is attempted
+  // through the transport with the persisted candidate (then the predecessor)
+  // before any slot is discarded.
+  async function renewDeviceFlowLocked(
+    scope,
+    { fence, transport, discriminator, plan },
+  ) {
+    if (plan.action === "restart_recovery")
+      return recoverDeviceFlowLocked(scope, {
+        fence,
+        transport,
+        discriminator,
+      });
+    const device = await readKeyRecordOrThrow(scope);
+    const deviceId = device.deviceId;
+    if (plan.action === "installed_read_back")
+      return {
+        status: "installed",
+        deviceId,
+        credential: plan.current.credential,
+        expiresAt: plan.current.expiresAt,
+        revision: plan.current.revision,
+        ...(plan.current.graceCredential === undefined
+          ? {}
+          : { graceExpiresAt: plan.current.graceExpiresAt }),
+      };
+    const slot = plan.renewalSlot;
+    const headers = [];
+    if (slot !== null) {
+      if (plan.action === "complete_pending")
+        headers.push(plan.current.credential);
+      else if (
+        plan.action === "grace_read_back" &&
+        plan.current.graceCredential !== undefined
+      )
+        headers.push(plan.current.graceCredential);
+      else if (plan.action === "committed_read_back")
+        headers.push(slot.credential, slot.predecessor);
+    }
+    for (const header of headers) {
+      try {
+        const result = await transport.renewConfirm({
+          deviceId,
+          credential: header,
+          rotationId: slot.rotationId,
+          candidate: slot.credential,
+        });
+        return {
+          deviceId,
+          ...(await installRenewalEnvelope(scope, result, slot, fence)),
+        };
+      } catch (error) {
+        const failure = flowFailure(error);
+        if (isUnconfirmed(failure))
+          return pendingResult(failure, {
+            deviceId,
+            rotationId: slot.rotationId,
+            credential: slot.credential,
+          });
+        // A definitive rejection means this header is not the authorized
+        // proof; try the next current/grace header before restarting.
+      }
+    }
+    if (slot !== null) await clearRenewalCandidate(scope, { fence });
+    const current = await readCredential(scope);
+    if (current === null) throw new DeviceKeyError("credential_missing");
+    let renewed;
+    try {
+      renewed = await transport.renewOptions({
+        deviceId,
+        credential: current.credential,
+      });
+    } catch (error) {
+      const failure = flowFailure(error);
+      if (isUnconfirmed(failure))
+        return pendingResult(failure, {
+          deviceId,
+          phase: "renew_options",
+        });
+      throw flowError(failure);
+    }
+    const rotationId = requireServerValue(renewed.rotation_id, 16);
+    const candidate = requireServerValue(renewed.credential, 32);
+    const stagingExpiresAt = requireTimestamp(
+      renewed.expires_at,
+      "malformed_response",
+    );
+    await stageRenewalCandidate(
+      scope,
+      {
+        rotationId,
+        credential: candidate,
+        expiresAt: stagingExpiresAt,
+        sessionDigest: discriminator,
+      },
+      { fence },
+    );
+    try {
+      const result = await transport.renewConfirm({
+        deviceId,
+        credential: current.credential,
+        rotationId,
+        candidate,
+      });
+      return {
+        deviceId,
+        ...(await installRenewalEnvelope(
+          scope,
+          result,
+          { rotationId, credential: candidate },
+          fence,
+        )),
+      };
+    } catch (error) {
+      const failure = flowFailure(error);
+      if (isUnconfirmed(failure))
+        return pendingResult(failure, {
+          deviceId,
+          rotationId,
+          credential: candidate,
+        });
+      await clearRenewalCandidate(scope, { fence });
+      throw flowError(failure);
+    }
+  }
+
+  // Recovery body. The caller holds the per-device flow lock.
+  async function recoverDeviceFlowLocked(
+    scope,
+    { fence, transport, discriminator },
+  ) {
+    const device = await readKeyRecordOrThrow(scope);
+    const deviceId = device.deviceId;
+    const slot = await readRecoveryCandidate(scope);
+    if (slot !== null) {
+      if (slot.sessionDigest === discriminator && slot.expiresAt > now()) {
+        try {
+          const result = await transport.recoveryConfirm({
+            deviceId,
+            recoveryId: slot.recoveryId,
+            credential: slot.credential,
+          });
+          return {
+            deviceId,
+            ...(await installRecoveryEnvelope(scope, result, slot, fence)),
+          };
+        } catch (error) {
+          const failure = flowFailure(error);
+          if (isUnconfirmed(failure))
+            return pendingResult(failure, {
+              deviceId,
+              recoveryId: slot.recoveryId,
+              credential: slot.credential,
+            });
+          await clearRecoveryCandidate(scope, { fence });
+        }
+      } else {
+        await clearRecoveryCandidate(scope, { fence });
+      }
+    }
+    let optionsResponse;
+    try {
+      optionsResponse = await transport.recoveryOptions({ deviceId });
+    } catch (error) {
+      const failure = flowFailure(error);
+      if (isUnconfirmed(failure))
+        return pendingResult(failure, {
+          deviceId,
+          phase: "recovery_options",
+        });
+      throw flowError(failure);
+    }
+    const challengeId = requireServerValue(optionsResponse.challenge_id, 16);
+    const challenge = requireServerValue(optionsResponse.challenge, 32);
+    const signed = await signRecoveryChallenge(
+      scope,
+      { accountHandle: scope.accountHandle, deviceId, challenge },
+      { fence },
+    );
+    let verified;
+    try {
+      verified = await transport.recoveryVerify({
+        deviceId,
+        challengeId,
+        signature: signed.signature,
+      });
+    } catch (error) {
+      const failure = flowFailure(error);
+      if (isUnconfirmed(failure))
+        return pendingResult(failure, {
+          deviceId,
+          phase: "recovery_verify",
+        });
+      throw flowError(failure);
+    }
+    const recoveryId = requireServerValue(verified.recovery_id, 16);
+    const credential = requireServerValue(verified.credential, 32);
+    const stagingExpiresAt = requireTimestamp(
+      verified.expires_at,
+      "malformed_response",
+    );
+    await stageRecoveryCandidate(
+      scope,
+      {
+        recoveryId,
+        credential,
+        expiresAt: stagingExpiresAt,
+        sessionDigest: discriminator,
+      },
+      { fence },
+    );
+    try {
+      const result = await transport.recoveryConfirm({
+        deviceId,
+        recoveryId,
+        credential,
+      });
+      return {
+        deviceId,
+        ...(await installRecoveryEnvelope(
+          scope,
+          result,
+          { recoveryId, credential },
+          fence,
+        )),
+      };
+    } catch (error) {
+      const failure = flowFailure(error);
+      if (isUnconfirmed(failure))
+        return pendingResult(failure, {
+          deviceId,
+          recoveryId,
+          credential,
+        });
+      await clearRecoveryCandidate(scope, { fence });
+      throw flowError(failure);
+    }
+  }
+
+  // Shipped renewal continuation. The plan is selected and executed under the
+  // same per-device flow lock; a lost-proof plan dispatches to recovery.
   async function renewDeviceFlow(scopeInput, options = {}) {
     const scope = requireScope(scopeInput, profileId);
     const fence = requireFence(options.fence);
@@ -1544,121 +1836,17 @@ export function createDeviceKeyStore({
       options.sessionToken,
     );
     return withDeviceFlow(scope, { fence }, async () => {
-      const device = await readKeyRecordOrThrow(scope);
-      const deviceId = device.deviceId;
       const plan = await resolveCredentialMaintenance(scope, {
         now: now(),
         sessionDigest: discriminator,
         fence,
       });
-      if (plan.action === "installed_read_back")
-        return {
-          status: "installed",
-          deviceId,
-          credential: plan.current.credential,
-          expiresAt: plan.current.expiresAt,
-          revision: plan.current.revision,
-          ...(plan.current.graceCredential === undefined
-            ? {}
-            : { graceExpiresAt: plan.current.graceExpiresAt }),
-        };
-      const slot = plan.renewalSlot;
-      const headers = [];
-      if (slot !== null) {
-        if (plan.action === "complete_pending")
-          headers.push(plan.current.credential);
-        else if (
-          plan.action === "grace_read_back" &&
-          plan.current.graceCredential !== undefined
-        )
-          headers.push(plan.current.graceCredential);
-        else if (plan.action === "committed_read_back")
-          headers.push(slot.credential, slot.predecessor);
-      }
-      for (const header of headers) {
-        try {
-          const result = await transport.renewConfirm({
-            deviceId,
-            credential: header,
-            rotationId: slot.rotationId,
-            candidate: slot.credential,
-          });
-          return {
-            deviceId,
-            ...(await installRenewalEnvelope(scope, result, slot, fence)),
-          };
-        } catch (error) {
-          const failure = flowFailure(error);
-          if (isUnconfirmed(failure))
-            return {
-              status: "pending",
-              deviceId,
-              rotationId: slot.rotationId,
-              credential: slot.credential,
-            };
-          // A definitive rejection means this header is not the authorized
-          // proof; try the next current/grace header before restarting.
-        }
-      }
-      if (slot !== null) await clearRenewalCandidate(scope, { fence });
-      const current = await readCredential(scope);
-      if (current === null) throw new DeviceKeyError("credential_missing");
-      let renewed;
-      try {
-        renewed = await transport.renewOptions({
-          deviceId,
-          credential: current.credential,
-        });
-      } catch (error) {
-        const failure = flowFailure(error);
-        if (isUnconfirmed(failure))
-          return { status: "pending", deviceId, phase: "renew_options" };
-        throw flowError(failure);
-      }
-      const rotationId = requireServerValue(renewed.rotation_id, 16);
-      const candidate = requireServerValue(renewed.credential, 32);
-      const stagingExpiresAt = requireTimestamp(
-        renewed.expires_at,
-        "malformed_response",
-      );
-      await stageRenewalCandidate(
-        scope,
-        {
-          rotationId,
-          credential: candidate,
-          expiresAt: stagingExpiresAt,
-          sessionDigest: discriminator,
-        },
-        { fence },
-      );
-      try {
-        const result = await transport.renewConfirm({
-          deviceId,
-          credential: current.credential,
-          rotationId,
-          candidate,
-        });
-        return {
-          deviceId,
-          ...(await installRenewalEnvelope(
-            scope,
-            result,
-            { rotationId, credential: candidate },
-            fence,
-          )),
-        };
-      } catch (error) {
-        const failure = flowFailure(error);
-        if (isUnconfirmed(failure))
-          return {
-            status: "pending",
-            deviceId,
-            rotationId,
-            credential: candidate,
-          };
-        await clearRenewalCandidate(scope, { fence });
-        throw flowError(failure);
-      }
+      return renewDeviceFlowLocked(scope, {
+        fence,
+        transport,
+        discriminator,
+        plan,
+      });
     });
   }
 
@@ -1672,116 +1860,46 @@ export function createDeviceKeyStore({
       cryptoProvider,
       options.sessionToken,
     );
-    return withDeviceFlow(scope, { fence }, async () => {
-      const device = await readKeyRecordOrThrow(scope);
-      const deviceId = device.deviceId;
-      const slot = await readRecoveryCandidate(scope);
-      if (slot !== null) {
-        if (slot.sessionDigest === discriminator && slot.expiresAt > now()) {
-          try {
-            const result = await transport.recoveryConfirm({
-              deviceId,
-              recoveryId: slot.recoveryId,
-              credential: slot.credential,
-            });
-            return {
-              deviceId,
-              ...(await installRecoveryEnvelope(scope, result, slot, fence)),
-            };
-          } catch (error) {
-            const failure = flowFailure(error);
-            if (isUnconfirmed(failure))
-              return {
-                status: "pending",
-                deviceId,
-                recoveryId: slot.recoveryId,
-                credential: slot.credential,
-              };
-            await clearRecoveryCandidate(scope, { fence });
-          }
-        } else {
-          await clearRecoveryCandidate(scope, { fence });
-        }
-      }
-      let optionsResponse;
-      try {
-        optionsResponse = await transport.recoveryOptions({ deviceId });
-      } catch (error) {
-        const failure = flowFailure(error);
-        if (isUnconfirmed(failure))
-          return { status: "pending", deviceId, phase: "recovery_options" };
-        throw flowError(failure);
-      }
-      const challengeId = requireServerValue(optionsResponse.challenge_id, 16);
-      const challenge = requireServerValue(optionsResponse.challenge, 32);
-      const signed = await signRecoveryChallenge(
-        scope,
-        { accountHandle: scope.accountHandle, deviceId, challenge },
-        { fence },
-      );
-      let verified;
-      try {
-        verified = await transport.recoveryVerify({
-          deviceId,
-          challengeId,
-          signature: signed.signature,
-        });
-      } catch (error) {
-        const failure = flowFailure(error);
-        if (isUnconfirmed(failure))
-          return { status: "pending", deviceId, phase: "recovery_verify" };
-        throw flowError(failure);
-      }
-      const recoveryId = requireServerValue(verified.recovery_id, 16);
-      const credential = requireServerValue(verified.credential, 32);
-      const stagingExpiresAt = requireTimestamp(
-        verified.expires_at,
-        "malformed_response",
-      );
-      await stageRecoveryCandidate(
-        scope,
-        {
-          recoveryId,
-          credential,
-          expiresAt: stagingExpiresAt,
-          sessionDigest: discriminator,
-        },
-        { fence },
-      );
-      try {
-        const result = await transport.recoveryConfirm({
-          deviceId,
-          recoveryId,
-          credential,
-        });
-        return {
-          deviceId,
-          ...(await installRecoveryEnvelope(
-            scope,
-            result,
-            { recoveryId, credential },
-            fence,
-          )),
-        };
-      } catch (error) {
-        const failure = flowFailure(error);
-        if (isUnconfirmed(failure))
-          return { status: "pending", deviceId, recoveryId, credential };
-        await clearRecoveryCandidate(scope, { fence });
-        throw flowError(failure);
-      }
-    });
+    return withDeviceFlow(scope, { fence }, () =>
+      recoverDeviceFlowLocked(scope, { fence, transport, discriminator }),
+    );
   }
 
-  // The same-session restart entry point. A durable renewal slot goes through
-  // the committed read-back path; a recovery slot retries its confirm.
+  // The same-session restart entry point. Selection and execution happen under
+  // ONE flow lock: a second tab that queues behind an installation sees no
+  // slot and returns idle instead of starting a spurious new renewal. A
+  // definitively lost renewal proof dispatches the recovery branch.
   async function maintainDeviceFlow(scopeInput, options = {}) {
     const scope = requireScope(scopeInput, profileId);
-    const renewal = await readRenewalCandidate(scope);
-    if (renewal !== null) return renewDeviceFlow(scope, options);
-    const recovery = await readRecoveryCandidate(scope);
-    if (recovery !== null) return recoverDeviceFlow(scope, options);
-    return { status: "idle" };
+    const fence = requireFence(options.fence);
+    const transport = requireTransport(options.transport);
+    const discriminator = await deriveSessionDiscriminator(
+      cryptoProvider,
+      options.sessionToken,
+    );
+    return withDeviceFlow(scope, { fence }, async () => {
+      const plan = await resolveCredentialMaintenance(scope, {
+        now: now(),
+        sessionDigest: discriminator,
+        fence,
+      });
+      if (plan.action === "none") return { status: "idle" };
+      if (
+        plan.action === "recovery_confirm" ||
+        plan.action === "restart_recovery"
+      )
+        return recoverDeviceFlowLocked(scope, {
+          fence,
+          transport,
+          discriminator,
+        });
+      return renewDeviceFlowLocked(scope, {
+        fence,
+        transport,
+        discriminator,
+        plan,
+      });
+    });
   }
 
   return Object.freeze({
