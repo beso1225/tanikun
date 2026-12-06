@@ -505,6 +505,7 @@ const retryable = (result) =>
       if (snapshot?.storageVersion === 1)
         throw new SyncCoordinatorError("planner_not_migrated");
       let metadata = await metadataStore.read(metadataKey());
+      let recoveringPlanner = false;
       if (snapshot === null) {
         // A missing planner means any outbox/seen entries belong to a plan
         // that no longer exists. Clear them before a scan can re-upload a
@@ -517,9 +518,13 @@ const retryable = (result) =>
           discardedMissing += (await syncStore.listOutbox(syncScope())).length;
           await withAuthMutation(() => syncStore.clear(syncScope()));
         }
-        if (metadata.mergedCursor > 0) {
-          // Rebuild the missing planner from the start of the log. The outbox
-          // is untouched for E2EE and is reconciled only after the commit.
+        if (metadata.mergedCursor > 0 && e2ee) {
+          // Rebuild from the start in memory. The durable merged cursor is
+          // reset only after this recovery page has been validated and is
+          // immediately about to commit; the outbox is never cleared.
+          metadata = { ...metadata, mergedCursor: 0 };
+          recoveringPlanner = true;
+        } else if (metadata.mergedCursor > 0) {
           metadata = await metadataStore.resetMerged(
             metadataKey(),
             fenceOptions(),
@@ -670,6 +675,13 @@ const retryable = (result) =>
 
         await withAuthMutation(() => syncStore.markRemote(syncScope(), hashes));
         await checkFence();
+        if (recoveringPlanner) {
+          metadata = await metadataStore.resetMerged(
+            metadataKey(),
+            fenceOptions(),
+          );
+          recoveringPlanner = false;
+        }
         await metadataStore.applyPage({
           key: metadataKey(),
           plannerKey,
