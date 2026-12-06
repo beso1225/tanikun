@@ -850,6 +850,9 @@ globalThis.tanikunSyncShell = Object.freeze({
     return account ? { account } : null;
   },
   sync: triggerSync,
+  renderStatusForTest(state, code, detail) {
+    setStatus(state, code, undefined, detail);
+  },
   pauseForAuthChange,
   async refresh() {
     await refreshAfterBootstrap();

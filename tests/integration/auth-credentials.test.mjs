@@ -386,6 +386,28 @@ test(
     const before = await page.evaluate(async () => ({
       state: await globalThis.tanikunAuthState.read(),
     }));
+    const cancellation = await page.evaluate(async () => {
+      const controller = globalThis.tanikunAuthController;
+      const scope = await globalThis.tanikunAuthState.currentScope();
+      const sessionBefore = JSON.stringify(controller.state.session);
+      const aborter = new AbortController();
+      let code = "no_error";
+      try {
+        await controller.ensureRecentAuth(scope, {
+          signal: aborter.signal,
+          beforeCommit: () => aborter.abort(),
+        });
+      } catch (error) {
+        code = error.code;
+      }
+      return {
+        code,
+        recentAuth: controller.state.session?.recent_auth === true,
+        sessionBefore,
+      };
+    });
+    assert.equal(cancellation.code, "aborted");
+    assert.equal(cancellation.recentAuth, false);
 
     await openAccount(page);
     await page.waitForFunction(() =>
