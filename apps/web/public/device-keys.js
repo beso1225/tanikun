@@ -561,12 +561,18 @@ const DEFINITIVE_FLOW_CODES = new Set([
   "device_session_invalid",
   "device_recovery_failed",
   "device_pending",
-  "device_limit_exceeded",
-  "device_key_conflict",
-  "malformed_request",
   "challenge_expired",
   "challenge_replayed",
   "invalid_signature",
+]);
+
+// Registration-only dispositions. They must not erase a possibly committed
+// renewal or recovery candidate: session admission can return
+// `400 malformed_request` before it evaluates the candidate.
+const REGISTRATION_DEFINITIVE_FLOW_CODES = new Set([
+  "device_limit_exceeded",
+  "device_key_conflict",
+  "malformed_request",
 ]);
 
 function flowFailure(error) {
@@ -596,11 +602,13 @@ function flowFailure(error) {
 // Those outcomes must keep the only durable proof of a possibly committed
 // candidate. Only the route's definitive candidate/proof dispositions may
 // discard the slot.
-function isUnconfirmed(failure) {
+function isUnconfirmed(failure, { registration = false } = {}) {
   // A definitive code wins over the HTTP class: `401 device_recovery_failed`
   // is a rejected ECDSA proof, while `401 unauthorized` is a session admission
   // failure that must preserve any staged state.
   if (DEFINITIVE_FLOW_CODES.has(failure.code)) return false;
+  if (registration && REGISTRATION_DEFINITIVE_FLOW_CODES.has(failure.code))
+    return false;
   if (
     failure.status === 0 ||
     failure.status === 401 ||
@@ -1501,7 +1509,7 @@ export function createDeviceKeyStore({
         registration = await transport.register(request);
       } catch (error) {
         const failure = flowFailure(error);
-        if (isUnconfirmed(failure))
+        if (isUnconfirmed(failure, { registration: true }))
           return pendingResult(failure, {
             deviceId: prepared.deviceId,
             registrationRecovery: prepared.registrationRecovery,

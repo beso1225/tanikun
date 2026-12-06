@@ -371,13 +371,13 @@ no UI and no payload encryption.
   failure, and any unknown 4xx keep the durable slot and return `pending` with
   the reason and optional `retryAfterSeconds`; only the route's definitive
   candidate/proof codes (`credential_rotation_stale`,
-  `device_session_invalid`, `device_recovery_failed`, `device_limit_exceeded`,
-  `device_key_conflict`, `malformed_request`, expired or replayed challenges,
-  and an invalid signature) may discard it. A definitive code wins over `401`,
-  so `401 unauthorized` preserves staged state while `401
-  device_recovery_failed` is a rejected ECDSA proof. Registration throws the
-  definitive `device_limit_exceeded`, `device_key_conflict`, and
-  `malformed_request` instead of returning `pending`. `maintainDeviceFlow`
+  `device_session_invalid`, `device_recovery_failed`, expired or replayed
+  challenges, and an invalid signature) may discard a renewal or recovery
+  slot. A definitive code wins over `401`, so `401 unauthorized` preserves
+  staged state while `401 device_recovery_failed` is a rejected ECDSA proof.
+  `device_limit_exceeded`, `device_key_conflict`, and `malformed_request` are
+  registration-only definitive throws; the same `400 malformed_request` during
+  a renewal or recovery confirm read-back keeps the possibly committed slot. `maintainDeviceFlow`
   selects and executes the restart action under one flow lock, returns `idle`
   when another tab has already cleared the slot, and dispatches
   `restart_recovery` to the recovery branch. When both renewal read-backs are

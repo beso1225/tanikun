@@ -3207,3 +3207,171 @@ test("throws definitive registration errors and keeps rate limits pending", asyn
     await context.close();
   }
 });
+
+test("keeps a committed candidate through a malformed confirm read-back", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const current = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xb7));
+    const candidate = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xb8));
+    const rotationId = e2ee.encodeBase64Url(new Uint8Array(16).fill(0xb9));
+    const sessionToken = e2ee.encodeBase64Url(new Uint8Array(32).fill(0xba));
+    const prepared = await page.evaluate(
+      (value) => store.prepareRegistration(value),
+      scope,
+    );
+    await page.evaluate(
+      ({ value, deviceId, credential, expiry }) =>
+        store.completeRegistration(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+          credentialRevision: 0,
+        }),
+      {
+        value: scope,
+        deviceId: prepared.deviceId,
+        credential: current,
+        expiry: 1_800_000_000_000,
+      },
+    );
+    await page.evaluate(
+      async ({ value, candidateValue, rotationValue, session }) => {
+        const transport = {
+          async register() {},
+          async renewOptions() {
+            return {
+              rotation_id: rotationValue,
+              credential: candidateValue,
+              expires_at: Date.now() - 60_000,
+            };
+          },
+          async renewConfirm() {
+            throw Object.assign(new Error("dropped"), {
+              status: 0,
+              code: "network",
+            });
+          },
+          async recoveryOptions() {},
+          async recoveryVerify() {},
+          async recoveryConfirm() {},
+        };
+        const flow = await store.renewDeviceFlow(value, {
+          transport,
+          sessionToken: session,
+        });
+        if (flow.status !== "pending") throw new Error("expected pending");
+      },
+      {
+        value: scope,
+        candidateValue: candidate,
+        rotationValue: rotationId,
+        session: sessionToken,
+      },
+    );
+    const malformed = await page.evaluate(
+      async ({ value, candidateValue, session }) => {
+        let optionsCalled = false;
+        const transport = {
+          async register() {},
+          async renewOptions() {
+            optionsCalled = true;
+          },
+          async renewConfirm({ credential }) {
+            if (credential !== candidateValue)
+              throw new Error("unexpected read-back header");
+            throw Object.assign(new Error("malformed"), {
+              status: 400,
+              code: "malformed_request",
+            });
+          },
+          async recoveryOptions() {},
+          async recoveryVerify() {},
+          async recoveryConfirm() {},
+        };
+        const flow = await store.maintainDeviceFlow(value, {
+          transport,
+          sessionToken: session,
+        });
+        return {
+          flow,
+          optionsCalled,
+          slot: await store.readRenewalCandidate(value),
+        };
+      },
+      { value: scope, candidateValue: candidate, session: sessionToken },
+    );
+    assert.equal(malformed.flow.status, "pending");
+    assert.equal(malformed.flow.reason, "malformed_request");
+    assert.equal(malformed.optionsCalled, false);
+    assert.notEqual(malformed.slot, null);
+    assert.equal(malformed.slot.candidate, candidate);
+
+    // A corrected confirm installs the same saved candidate.
+    const retry = await page.evaluate(
+      async ({ value, candidateValue, session }) => {
+        const transport = {
+          async register() {},
+          async renewOptions() {
+            throw new Error("renewOptions must not restart after a commit");
+          },
+          async renewConfirm({ credential }) {
+            if (credential !== candidateValue)
+              throw new Error("unexpected read-back header");
+            return {
+              device: { credential_expires_at: 1_810_000_000_000 },
+              grace_expires_at: 1_700_000_000_000,
+              credential_revision: 1,
+            };
+          },
+          async recoveryOptions() {},
+          async recoveryVerify() {},
+          async recoveryConfirm() {},
+        };
+        const flow = await store.maintainDeviceFlow(value, {
+          transport,
+          sessionToken: session,
+        });
+        return { flow, slot: await store.readRenewalCandidate(value) };
+      },
+      { value: scope, candidateValue: candidate, session: sessionToken },
+    );
+    assert.equal(retry.flow.status, "installed");
+    assert.equal(retry.flow.credential, candidate);
+    assert.equal(retry.slot, null);
+
+    // Registration still treats the same code as definitive.
+    const registration = await page.evaluate(
+      async ({ value, session }) => {
+        const transport = {
+          async register() {
+            throw Object.assign(new Error("malformed"), {
+              status: 400,
+              code: "malformed_request",
+            });
+          },
+          async renewOptions() {},
+          async renewConfirm() {},
+          async recoveryOptions() {},
+          async recoveryVerify() {},
+          async recoveryConfirm() {},
+        };
+        try {
+          await store.registerDeviceFlow(value, {
+            transport,
+            sessionToken: session,
+          });
+          return { threw: false };
+        } catch (error) {
+          return { threw: true, code: error.code };
+        }
+      },
+      { value: scope, session: sessionToken },
+    );
+    assert.equal(registration.threw, true);
+    assert.equal(registration.code, "malformed_request");
+  } finally {
+    await context.close();
+  }
+});
