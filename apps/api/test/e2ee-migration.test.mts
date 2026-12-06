@@ -1649,6 +1649,11 @@ it("permits repeated AES nonces in the change log and enforces the session ledge
       .run(),
   ).rejects.toThrow(/ledger_immutable/u);
   await expect(
+    env.DB.prepare("DELETE FROM e2ee_operation_ledger WHERE operation_id = ?1")
+      .bind("z".repeat(22))
+      .run(),
+  ).rejects.toThrow(/ledger_immutable/u);
+  await expect(
     insertRow("e2ee_operation_ledger", {
       document_id: documentId,
       operation_kind: "activation",

@@ -38,10 +38,17 @@ CREATE TABLE e2ee_operation_ledger (
   PRIMARY KEY (document_id, operation_kind, operation_id)
 );
 
--- A committed operation is immutable history. Only the cleanup of a document
--- may remove it, and Phase 6 never deletes a document.
+-- A committed operation is immutable history. It is neither updated nor
+-- deleted: Phase 6 never deletes a document, and the idempotency fence would be
+-- incomplete if a row could be removed and its identifier reused.
 CREATE TRIGGER e2ee_operation_ledger_immutable
 BEFORE UPDATE ON e2ee_operation_ledger
+BEGIN
+  SELECT RAISE(ABORT, 'ledger_immutable');
+END;
+
+CREATE TRIGGER e2ee_operation_ledger_immutable_delete
+BEFORE DELETE ON e2ee_operation_ledger
 BEGIN
   SELECT RAISE(ABORT, 'ledger_immutable');
 END;
