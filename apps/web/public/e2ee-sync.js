@@ -353,6 +353,14 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     return (await read("keys", keyName(EPOCH_RECORD, scope))) ?? null;
   }
 
+  async function updateEpoch(scope, record) {
+    const keysKey = keyName(EPOCH_RECORD, scope);
+    const database = await open();
+    const transaction = database.transaction("keys", "readwrite");
+    transaction.objectStore("keys").put(record, keysKey);
+    await transactionDone(transaction);
+  }
+
   async function readWrap(scope, keyVersion) {
     return (
       (await read("wraps", keyName(WRAP_RECORD, scope, String(keyVersion)))) ??
@@ -482,6 +490,7 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
   return {
     readEpoch,
     persistEpoch,
+    updateEpoch,
     readWrap,
     writeWrap,
     readCounter,
@@ -1367,6 +1376,7 @@ export function createE2eeSession({
           : new E2eeSessionError("decrypt_failed");
       }
     } else {
+      if (keys.compromised === true) fail("nonce_reuse");
       const counter = await store.readCounter(scope, keyVersion);
       if (counter === null) fail("nonce_counter_lost");
     }
@@ -1919,6 +1929,9 @@ export function createE2eeSession({
       if (prepared) {
         prepared.stopped = true;
         prepared.stoppedCode = "nonce_reuse";
+        const epoch = await store.readEpoch(scope);
+        if (epoch !== null)
+          await store.updateEpoch(scope, { ...epoch, compromised: true });
       }
     },
 

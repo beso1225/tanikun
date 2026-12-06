@@ -1028,6 +1028,50 @@ test("reports pending, revoked, and unconfirmed states distinctly", async () => 
   });
 });
 
+test("persists a nonce_reuse stop so a reloaded device refuses the epoch", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker();
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+      });
+      await session.prepare({ syncTransport: worker.transport });
+      await session.noteAppendResult({ code: "nonce_reuse" });
+      const status = session.status();
+      let immediate;
+      try {
+        await session.envelopeFor(harness.encoder.encode("x"), {
+          changeId: "e".repeat(64),
+        });
+        immediate = "no_error";
+      } catch (error) {
+        immediate = error.code;
+      }
+      const reloaded = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+      });
+      let afterReload;
+      try {
+        await reloaded.prepare({ syncTransport: worker.transport });
+        afterReload = "no_error";
+      } catch (error) {
+        afterReload = error.code;
+      }
+      return { status, immediate, afterReload };
+    });
+    assert.equal(result.status.state, "stopped");
+    assert.equal(result.immediate, "nonce_reuse");
+    assert.equal(result.afterReload, "nonce_reuse");
+  });
+});
+
 test("rechecks the session after network continuations and reports logout", async () => {
   await withPage(async (page) => {
     const result = await page.evaluate(async () => {
