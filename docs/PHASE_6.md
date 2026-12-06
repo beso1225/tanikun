@@ -418,6 +418,14 @@ Rules:
   uniqueness index on `(document_id, key_version, nonce)` for AES change rows,
   and a foreign-device rejection against the owning account's registered
   devices.
+
+  > Amendment 2026-12-05 (#205): the nonce uniqueness rule is stored in the
+  > session-only `session_change_nonces` ledger keyed by
+  > `(document_id, key_version, nonce)`, not as a partial index on `changes`.
+  > Only a session AES append writes the ledger, so dev-bearer stays exempt and
+  > `0004_e2ee_storage.sql` applies to a Phase 5 log that already contains
+  > repeated AES nonces. A dev-bearer AES collision changes no ledger row.
+
 - Confirmation and transition rows have no Automerge sequence and no
   `change_id`. `/pull` never returns them. They are served only by the key-state
   resource and its epoch pages.
@@ -443,6 +451,14 @@ Rules:
   recovery secret is different: it is deleted only when registration completes
   (the credential is installed) or the pending device row is permanently
   abandoned, never on a pairing round reset.
+
+  > Amendment 2026-12-05 (#205): Phase 6 cleanup may also delete expired
+  > `device_credential_candidates`, expired `device_recovery_challenges`, and
+  > expired `device_credential_operations` after their explicit lifetimes. These
+  > are credential-staging rows, not document-key or log material. Key
+  > envelopes, memberships, confirmations, transitions, change rows, and epochs
+  > remain never-deleted here. A credential-staging row never carries a document
+  > key, a private key, a tag, or a plaintext value.
 
 ### Epoch acceptance rule
 

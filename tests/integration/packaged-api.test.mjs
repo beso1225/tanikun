@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 import { SYNC_WRANGLER_BIN } from "./sync-harness.mjs";
 
@@ -55,6 +56,7 @@ test(
       "0001_sync.sql",
       "0002_auth_storage.sql",
       "0003_auth_rate_limits.sql",
+      "0004_e2ee_storage.sql",
     ]);
     for (const modulePath of [
       "apps/api/http/api.mjs",
@@ -64,8 +66,16 @@ test(
       "apps/api/rate-limits/policy.mjs",
       "apps/api/repositories/auth-data.mjs",
       "apps/api/repositories/auth.mjs",
+      "apps/api/repositories/changes.mjs",
+      "apps/api/repositories/devices.mjs",
+      "apps/api/repositories/e2ee-data.mjs",
+      "apps/api/repositories/key-envelopes.mjs",
+      "apps/api/repositories/key-state.mjs",
+      "apps/api/repositories/side-records.mjs",
       "apps/api/session/admission.mjs",
       "apps/api/session/cookies.mjs",
+      "packages/sync-contract/contract.mjs",
+      "packages/sync-contract/e2ee.mjs",
     ]) {
       await access(resolve(apiRoot, modulePath));
     }
@@ -75,6 +85,20 @@ test(
     const artifact = join(output, "api");
     await cp(await realpath(apiRoot), artifact, { recursive: true });
     await makeWritable(artifact);
+    // Import the copied modules from the isolated artifact, not the source
+    // tree, so a missing or mispackaged E2EE dependency fails here.
+    for (const modulePath of [
+      "packages/sync-contract/contract.mjs",
+      "packages/sync-contract/e2ee.mjs",
+      "apps/api/repositories/changes.mjs",
+      "apps/api/repositories/devices.mjs",
+      "apps/api/repositories/e2ee-data.mjs",
+      "apps/api/repositories/key-envelopes.mjs",
+      "apps/api/repositories/key-state.mjs",
+      "apps/api/repositories/side-records.mjs",
+    ]) {
+      await import(pathToFileURL(join(artifact, modulePath)).href);
+    }
     const writableConfig = join(artifact, "wrangler.jsonc");
     for (const directory of ["home", "config", "cache", "out"]) {
       await mkdir(join(output, directory), { recursive: true });
