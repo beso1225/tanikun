@@ -36,6 +36,25 @@ function deviceEnv(overrides = {}) {
   };
 }
 
+function devEnv(overrides = {}) {
+  return {
+    DB: env.DB,
+    AUTH_MODE: "dev_bearer",
+    APP_ENV: "local",
+    DEV_AUTH: "true",
+    DEV_AUTH_IDENTITIES: JSON.stringify({
+      "local-fixture-token-alice": "dev-alice",
+      "local-fixture-token-bob": "dev-bob",
+    }),
+    AUTH_ORIGIN: undefined,
+    RP_ID: undefined,
+    AUTH_RATE_LIMIT_KEY: undefined,
+    TEST_NEW_DOCUMENT_ID: undefined,
+    PHASE6_DEVICE_GATE: undefined,
+    ...overrides,
+  };
+}
+
 function makeDependencies(clock) {
   let sequence = 0;
   const next = (length) => () => bytes(length, (0x31 + sequence++) & 0xff);
@@ -233,26 +252,52 @@ async function registerDevice(
   account,
   documentId,
   dependencies,
-  { material, recoveryFill = 0x51, environment = deviceEnv() } = {},
+  {
+    material,
+    recoveryFill = 0x51,
+    environment = deviceEnv(),
+    withBootstrap = true,
+  } = {},
 ) {
   const keys = material ?? (await newDeviceMaterial());
+  const body = {
+    device_id: keys.deviceId,
+    public_key: keys.publicKey,
+    recovery_public_key: keys.recoveryPublicKey,
+    ...(withBootstrap
+      ? { registration_recovery: base64Url(bytes(32, recoveryFill)) }
+      : {}),
+  };
   const response = await callDevice(
     account,
     documentId,
     "",
-    {
-      method: "POST",
-      body: {
-        device_id: keys.deviceId,
-        public_key: keys.publicKey,
-        recovery_public_key: keys.recoveryPublicKey,
-        registration_recovery: base64Url(bytes(32, recoveryFill)),
-      },
-    },
+    { method: "POST", body },
     dependencies,
     environment,
   );
   return { keys, response };
+}
+
+async function responseSnapshot(response) {
+  return {
+    status: response.status,
+    body: await response.text(),
+    headers: [...response.headers].toSorted(),
+  };
+}
+
+async function sessionDigestFor(account) {
+  const match = /__Host-tanikun_session=([A-Za-z0-9_-]{43})/u.exec(
+    account.cookie,
+  );
+  const token = e2ee.decodeBase64Url(match[1], 32);
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", token));
+}
+
+function expectRateLimited(response) {
+  expect(response.status).toBe(429);
+  expect(response.headers.get("Retry-After")).toMatch(/^[0-9]+$/u);
 }
 
 async function deviceRow(deviceId) {
@@ -756,32 +801,58 @@ describe("Phase 6 device registration and listing", () => {
     expect(documentId).toBeDefined();
   });
 
-  it("closes every device route with an indistinguishable 404 when the gate is off", async () => {
+  it("treats a disabled device path exactly like an unknown route in every mode and Origin", async () => {
     const { account, documentId, dependencies } = context;
-    const closed = deviceEnv({ PHASE6_DEVICE_GATE: undefined });
-    const response = await callDevice(
-      account,
-      documentId,
-      "",
-      { method: "POST", body: {} },
-      dependencies,
-      closed,
-    );
-    expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({ error: { code: "not_found" } });
-
-    // The gate runs before Origin, so a wrong Origin still receives 404 and
-    // never 403 origin_forbidden.
-    const wrongOrigin = await callDevice(
-      account,
-      documentId,
-      "",
-      { method: "POST", body: {}, origin: "https://evil.example" },
-      dependencies,
-      closed,
-    );
-    expect(wrongOrigin.status).toBe(404);
-    expect(await wrongOrigin.json()).toEqual({ error: { code: "not_found" } });
+    const closedSession = deviceEnv({ PHASE6_DEVICE_GATE: undefined });
+    const modes = [
+      { name: "session", env: closedSession, origin: ORIGIN },
+      { name: "dev_bearer", env: devEnv(), origin: "http://127.0.0.1:4300" },
+      {
+        name: "default",
+        env: { DB: env.DB, AUTH_MODE: undefined },
+        origin: ORIGIN,
+      },
+    ];
+    const origins = [
+      (mode) => mode.origin,
+      () => "https://evil.example",
+      () => null,
+    ];
+    for (const mode of modes) {
+      for (const pickOrigin of origins) {
+        const origin = pickOrigin(mode);
+        const unknown = await handleApiRequest(
+          request(`/api/v1/sync/documents/${documentId}/unknown`, {
+            method: "POST",
+            body: {},
+            cookie: account.cookie,
+            csrf: account.csrf,
+            origin,
+          }),
+          mode.env,
+          dependencies,
+        );
+        const device = await handleApiRequest(
+          deviceRequest(account, documentId, "", {
+            method: "POST",
+            body: {
+              device_id: base64Url(bytes(32, mode.name.length)),
+              public_key: (await newDeviceMaterial()).publicKey,
+              recovery_public_key: (await newDeviceMaterial())
+                .recoveryPublicKey,
+              registration_recovery: base64Url(bytes(32, 0x31)),
+            },
+            origin,
+          }),
+          mode.env,
+          dependencies,
+        );
+        expect(await responseSnapshot(device)).toEqual(
+          await responseSnapshot(unknown),
+        );
+        expect([403, 404]).toContain(unknown.status);
+      }
+    }
   });
 
   it("refuses a revoked profile presenting another device's identity", async () => {
@@ -1017,9 +1088,9 @@ describe("Phase 6 two-phase credential renewal", () => {
       },
       dependencies,
     );
-    expect(graceDifferent.status).toBe(409);
+    expect(graceDifferent.status).toBe(403);
     expect(await graceDifferent.json()).toEqual({
-      error: { code: "credential_rotation_stale" },
+      error: { code: "device_session_invalid" },
     });
     const graceOptions = await callDevice(
       account,
@@ -1825,5 +1896,741 @@ describe("Phase 6 recovery-key replacement", () => {
     expect(await replay.json()).toEqual({
       error: { code: "device_recovery_failed" },
     });
+  });
+});
+
+async function sha256Bytes(value) {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", value));
+}
+
+describe("Phase 6 staging time, authorization guards, and retry races", () => {
+  it("samples staging time once and returns the persisted expiry", async () => {
+    const { account, documentId, dependencies, clock } = context;
+    const registered = await registerDevice(account, documentId, dependencies);
+    const issued = await registered.response.json();
+    await activateDevice(account.userId, registered.keys.deviceId, clock);
+    await setCredentialExpiry(
+      registered.keys.deviceId,
+      clock.current() + 20 * DAY,
+    );
+    const start = clock.current();
+    let tick = 0;
+    const advancing = () => start + tick++ * 3;
+    const advancingDependencies = { ...dependencies, now: advancing };
+    const options = await callDevice(
+      account,
+      documentId,
+      "renew/options",
+      {
+        method: "POST",
+        deviceId: registered.keys.deviceId,
+        device: issued.credential,
+      },
+      advancingDependencies,
+    );
+    expect(options.status).toBe(200);
+    const candidate = await options.json();
+    const renewalRow = await queryFirst(
+      "SELECT created_at, expires_at FROM device_credential_candidates WHERE device_id = ?1 AND purpose = 'renewal'",
+      registered.keys.deviceId,
+    );
+    expect(renewalRow.expires_at - renewalRow.created_at).toBe(600_000);
+    expect(candidate.expires_at).toBe(renewalRow.expires_at);
+
+    const recoveryDependencies = { ...dependencies, now: advancing };
+    const recovery = await callDevice(
+      account,
+      documentId,
+      "recovery/options",
+      { method: "POST", deviceId: registered.keys.deviceId },
+      recoveryDependencies,
+    );
+    expect(recovery.status).toBe(200);
+    const challenge = await recovery.json();
+    const challengeRow = await queryFirst(
+      "SELECT created_at, expires_at FROM device_recovery_challenges WHERE challenge_id = ?1",
+      challenge.challenge_id,
+    );
+    expect(challengeRow.expires_at - challengeRow.created_at).toBe(300_000);
+    expect(challenge.expires_at).toBe(challengeRow.expires_at);
+
+    const signature = await signRecovery(
+      registered.keys,
+      account.handle,
+      registered.keys.deviceId,
+      challenge.challenge,
+    );
+    const verify = await recoveryVerify(
+      account,
+      documentId,
+      registered.keys.deviceId,
+      { challenge_id: challenge.challenge_id, signature },
+      { ...dependencies, now: advancing },
+    );
+    expect(verify.status).toBe(200);
+    const candidateBody = await verify.json();
+    const recoveryRow = await queryFirst(
+      "SELECT created_at, expires_at FROM device_credential_candidates WHERE device_id = ?1 AND purpose = 'recovery'",
+      registered.keys.deviceId,
+    );
+    expect(recoveryRow.expires_at - recoveryRow.created_at).toBe(600_000);
+    expect(candidateBody.expires_at).toBe(recoveryRow.expires_at);
+  });
+
+  it("rejects staging when the device revision changed after admission", async () => {
+    const { account, documentId, dependencies, clock } = context;
+    const registered = await registerDevice(account, documentId, dependencies);
+    const issued = await registered.response.json();
+    await activateDevice(account.userId, registered.keys.deviceId, clock);
+    const repository = createDeviceRepository(env.DB, { now: clock.now });
+    const view = await repository.findDeviceCredentials(
+      account.userId,
+      registered.keys.deviceId,
+    );
+    const sessionDigest = await sessionDigestFor(account);
+    const presentedDigest = await sha256Bytes(
+      e2ee.decodeBase64Url(issued.credential, 32),
+    );
+    const candidateDigest = await sha256Bytes(bytes(32, 0x71));
+    await env.DB.prepare(
+      "UPDATE devices SET credential_revision = credential_revision + 1 WHERE device_id = ?1",
+    )
+      .bind(registered.keys.deviceId)
+      .run();
+    await expect(
+      repository.stageCredentialCandidate({
+        ownerId: account.userId,
+        deviceId: registered.keys.deviceId,
+        purpose: "renewal",
+        operationId: base64Url(bytes(16, 0x72)),
+        credentialDigest: candidateDigest,
+        sessionDigest,
+        expectedCredentialRevision: view.credentialRevision,
+        expectedRecoveryKeyRevision: view.recoveryKeyRevision,
+        expectedCredentialDigest: presentedDigest,
+      }),
+    ).rejects.toMatchObject({ code: "credential_rotation_stale" });
+    expect(
+      await queryFirst(
+        "SELECT 1 AS found FROM device_credential_candidates WHERE device_id = ?1",
+        registered.keys.deviceId,
+      ),
+    ).toBeNull();
+
+    await expect(
+      repository.stageRecoveryChallenge({
+        ownerId: account.userId,
+        deviceId: registered.keys.deviceId,
+        challengeId: base64Url(bytes(16, 0x73)),
+        challenge: base64Url(bytes(32, 0x74)),
+        sessionDigest,
+        expectedCredentialRevision: view.credentialRevision,
+        expectedRecoveryKeyRevision: view.recoveryKeyRevision,
+      }),
+    ).rejects.toMatchObject({ code: "credential_rotation_stale" });
+  });
+
+  it("rejects a recovery candidate when the revision changed after signature verification", async () => {
+    const { account, documentId, dependencies, clock } = context;
+    const registered = await registerDevice(account, documentId, dependencies);
+    const issued = await registered.response.json();
+    await activateDevice(account.userId, registered.keys.deviceId, clock);
+    const repository = createDeviceRepository(env.DB, { now: clock.now });
+    const sessionDigest = await sessionDigestFor(account);
+    const view = await repository.findDeviceCredentials(
+      account.userId,
+      registered.keys.deviceId,
+    );
+    const challenge = await repository.stageRecoveryChallenge({
+      ownerId: account.userId,
+      deviceId: registered.keys.deviceId,
+      challengeId: base64Url(bytes(16, 0x75)),
+      challenge: base64Url(bytes(32, 0x76)),
+      sessionDigest,
+      expectedCredentialRevision: view.credentialRevision,
+      expectedRecoveryKeyRevision: view.recoveryKeyRevision,
+    });
+    await env.DB.prepare(
+      "UPDATE devices SET credential_revision = credential_revision + 1 WHERE device_id = ?1",
+    )
+      .bind(registered.keys.deviceId)
+      .run();
+    await expect(
+      repository.stageRecoveryCandidate({
+        ownerId: account.userId,
+        deviceId: registered.keys.deviceId,
+        challengeId: challenge.challengeId,
+        recoveryId: base64Url(bytes(16, 0x77)),
+        credentialDigest: await sha256Bytes(bytes(32, 0x78)),
+        sessionDigest,
+        expectedCredentialRevision: view.credentialRevision,
+        expectedRecoveryKeyRevision: view.recoveryKeyRevision,
+      }),
+    ).rejects.toMatchObject({ code: "device_recovery_failed" });
+    expect(issued.credential).toHaveLength(43);
+  });
+
+  it("clears the bootstrap digest with an authenticated completion acknowledgement", async () => {
+    const { account, documentId, dependencies } = context;
+    const registered = await registerDevice(account, documentId, dependencies);
+    const issued = await registered.response.json();
+    const before = await deviceRow(registered.keys.deviceId);
+    expect(before.registration_recovery_digest).not.toBeNull();
+
+    const ack = await callDevice(
+      account,
+      documentId,
+      "",
+      {
+        method: "POST",
+        device: issued.credential,
+        body: {
+          device_id: registered.keys.deviceId,
+          public_key: registered.keys.publicKey,
+          recovery_public_key: registered.keys.recoveryPublicKey,
+        },
+      },
+      dependencies,
+    );
+    expect(ack.status).toBe(200);
+    const ackBody = await ack.json();
+    expect(Object.hasOwn(ackBody, "credential")).toBe(false);
+    expect(
+      (await deviceRow(registered.keys.deviceId)).registration_recovery_digest,
+    ).toBeNull();
+
+    const replay = await registerDevice(account, documentId, dependencies, {
+      material: registered.keys,
+      recoveryFill: 0x51,
+    });
+    expect(replay.response.status).toBe(403);
+    expect(await replay.response.json()).toEqual({
+      error: { code: "device_session_invalid" },
+    });
+  });
+
+  it("rechecks the live session and recent auth in the install batch", async () => {
+    const { account, documentId, dependencies, clock } = context;
+    const registered = await registerDevice(account, documentId, dependencies);
+    const issued = await registered.response.json();
+    await activateDevice(account.userId, registered.keys.deviceId, clock);
+    await setCredentialExpiry(
+      registered.keys.deviceId,
+      clock.current() + 20 * DAY,
+    );
+    const repository = createDeviceRepository(env.DB, { now: clock.now });
+    const sessionDigest = await sessionDigestFor(account);
+    const options = await callDevice(
+      account,
+      documentId,
+      "renew/options",
+      {
+        method: "POST",
+        deviceId: registered.keys.deviceId,
+        device: issued.credential,
+      },
+      dependencies,
+    );
+    const candidate = await options.json();
+    const view = await repository.findDeviceCredentials(
+      account.userId,
+      registered.keys.deviceId,
+    );
+    const installArguments = {
+      ownerId: account.userId,
+      deviceId: registered.keys.deviceId,
+      purpose: "renewal",
+      operationId: candidate.rotation_id,
+      sessionDigest,
+      expectedCandidateDigest: await sha256Bytes(
+        e2ee.decodeBase64Url(candidate.credential, 32),
+      ),
+      expectedCredentialRevision: view.credentialRevision,
+      expectedRecoveryKeyRevision: view.recoveryKeyRevision,
+      credentialExpiresAt: clock.current() + YEAR,
+      graceExpiresAt: clock.current() + 600_000,
+      readBackExpiresAt: clock.current() + YEAR,
+    };
+    await env.DB.prepare(
+      "UPDATE sessions SET revoked_at = ?2, revoke_reason = 'logout' WHERE user_id = ?1",
+    )
+      .bind(account.userId, clock.current())
+      .run();
+    await expect(
+      repository.installCredentialCandidate(installArguments),
+    ).rejects.toMatchObject({ code: "unauthorized" });
+    expect(
+      (await deviceRow(registered.keys.deviceId)).credential_revision,
+    ).toBe(0);
+
+    // Recent-auth window on the recovery install.
+    const second = await registerAccount(deviceEnv(), dependencies, {
+      idFill: 2,
+      displayName: "Bob Example",
+    });
+    const secondDocument = await bootstrap(second, dependencies);
+    const recoveryDevice = await registerDevice(
+      second,
+      secondDocument,
+      dependencies,
+    );
+    const recoveryIssued = await recoveryDevice.response.json();
+    await activateDevice(second.userId, recoveryDevice.keys.deviceId, clock);
+    const recoveryOptionsResponse = await recoveryOptions(
+      second,
+      secondDocument,
+      recoveryDevice.keys.deviceId,
+      dependencies,
+    );
+    const challenge = await recoveryOptionsResponse.json();
+    const signature = await signRecovery(
+      recoveryDevice.keys,
+      second.handle,
+      recoveryDevice.keys.deviceId,
+      challenge.challenge,
+    );
+    const verified = await recoveryVerify(
+      second,
+      secondDocument,
+      recoveryDevice.keys.deviceId,
+      { challenge_id: challenge.challenge_id, signature },
+      dependencies,
+    );
+    const recoveryCandidate = await verified.json();
+    const secondRepository = createDeviceRepository(env.DB, {
+      now: clock.now,
+    });
+    const secondView = await secondRepository.findDeviceCredentials(
+      second.userId,
+      recoveryDevice.keys.deviceId,
+    );
+    await env.DB.prepare(
+      "UPDATE sessions SET recent_auth_at = ?2 WHERE user_id = ?1",
+    )
+      .bind(second.userId, clock.current() - 301_000)
+      .run();
+    await expect(
+      secondRepository.installCredentialCandidate({
+        ownerId: second.userId,
+        deviceId: recoveryDevice.keys.deviceId,
+        purpose: "recovery",
+        operationId: recoveryCandidate.recovery_id,
+        sessionDigest: await sessionDigestFor(second),
+        expectedCandidateDigest: await sha256Bytes(
+          e2ee.decodeBase64Url(recoveryCandidate.credential, 32),
+        ),
+        expectedCredentialRevision: secondView.credentialRevision,
+        expectedRecoveryKeyRevision: secondView.recoveryKeyRevision,
+        credentialExpiresAt: clock.current() + YEAR,
+        graceExpiresAt: clock.current() + 600_000,
+        readBackExpiresAt: clock.current() + YEAR,
+        requireRecentAuth: true,
+      }),
+    ).rejects.toMatchObject({ code: "recent_auth_required" });
+    expect(
+      (await deviceRow(recoveryDevice.keys.deviceId)).credential_revision,
+    ).toBe(0);
+    expect(recoveryIssued.credential).toHaveLength(43);
+  });
+
+  it("rechecks the live session and recent auth in recovery-key replacement", async () => {
+    const { account, documentId, dependencies, clock } = context;
+    const registered = await registerDevice(account, documentId, dependencies);
+    const issued = await registered.response.json();
+    await activateDevice(account.userId, registered.keys.deviceId, clock);
+    const repository = createDeviceRepository(env.DB, { now: clock.now });
+    const view = await repository.findDeviceCredentials(
+      account.userId,
+      registered.keys.deviceId,
+    );
+    const sessionDigest = await sessionDigestFor(account);
+    const replacement = await newDeviceMaterial();
+    const replacementArguments = {
+      ownerId: account.userId,
+      deviceId: registered.keys.deviceId,
+      operationId: base64Url(bytes(16, 0x79)),
+      recoveryPublicKey: replacement.recoveryPublicKey,
+      expectedCredentialRevision: view.credentialRevision,
+      expectedRecoveryKeyRevision: view.recoveryKeyRevision,
+      credentialDigest: await sha256Bytes(
+        e2ee.decodeBase64Url(issued.credential, 32),
+      ),
+      sessionDigest,
+    };
+    await env.DB.prepare(
+      "UPDATE sessions SET recent_auth_at = ?2 WHERE user_id = ?1",
+    )
+      .bind(account.userId, clock.current() - 301_000)
+      .run();
+    await expect(
+      repository.replaceRecoveryKey(replacementArguments),
+    ).rejects.toMatchObject({ code: "recent_auth_required" });
+    expect(
+      (await deviceRow(registered.keys.deviceId)).recovery_key_revision,
+    ).toBe(0);
+
+    await refreshRecentAuth(account.userId, clock);
+    await env.DB.prepare(
+      "UPDATE sessions SET revoked_at = ?2, revoke_reason = 'logout' WHERE user_id = ?1",
+    )
+      .bind(account.userId, clock.current())
+      .run();
+    await expect(
+      repository.replaceRecoveryKey({
+        ...replacementArguments,
+        operationId: base64Url(bytes(16, 0x7a)),
+      }),
+    ).rejects.toMatchObject({ code: "unauthorized" });
+    expect(
+      (await deviceRow(registered.keys.deviceId)).recovery_key_revision,
+    ).toBe(0);
+  });
+
+  it("resolves concurrent duplicate renewal confirms to one commit and two 200s", async () => {
+    const { account, documentId, dependencies, clock } = context;
+    const registered = await registerDevice(account, documentId, dependencies);
+    const issued = await registered.response.json();
+    await activateDevice(account.userId, registered.keys.deviceId, clock);
+    await setCredentialExpiry(
+      registered.keys.deviceId,
+      clock.current() + 20 * DAY,
+    );
+    const options = await callDevice(
+      account,
+      documentId,
+      "renew/options",
+      {
+        method: "POST",
+        deviceId: registered.keys.deviceId,
+        device: issued.credential,
+      },
+      dependencies,
+    );
+    const candidate = await options.json();
+    const body = {
+      rotation_id: candidate.rotation_id,
+      credential: candidate.credential,
+    };
+    const confirm = () =>
+      callDevice(
+        account,
+        documentId,
+        "renew/confirm",
+        {
+          method: "POST",
+          deviceId: registered.keys.deviceId,
+          device: issued.credential,
+          body,
+        },
+        dependencies,
+      );
+    const results = await Promise.all([confirm(), confirm()]);
+    expect(results.map((response) => response.status).toSorted()).toEqual([
+      200, 200,
+    ]);
+    expect(
+      (await deviceRow(registered.keys.deviceId)).credential_revision,
+    ).toBe(1);
+  });
+
+  it("resolves concurrent duplicate recovery confirms and recovery-key retries", async () => {
+    const { account, documentId, dependencies, clock } = context;
+    const registered = await registerDevice(account, documentId, dependencies);
+    await activateDevice(account.userId, registered.keys.deviceId, clock);
+    const options = await recoveryOptions(
+      account,
+      documentId,
+      registered.keys.deviceId,
+      dependencies,
+    );
+    const challenge = await options.json();
+    const signature = await signRecovery(
+      registered.keys,
+      account.handle,
+      registered.keys.deviceId,
+      challenge.challenge,
+    );
+    const verified = await recoveryVerify(
+      account,
+      documentId,
+      registered.keys.deviceId,
+      { challenge_id: challenge.challenge_id, signature },
+      dependencies,
+    );
+    const candidate = await verified.json();
+    const body = {
+      recovery_id: candidate.recovery_id,
+      credential: candidate.credential,
+    };
+    const confirm = () =>
+      recoveryConfirm(
+        account,
+        documentId,
+        registered.keys.deviceId,
+        body,
+        dependencies,
+      );
+    const results = await Promise.all([confirm(), confirm()]);
+    expect(results.map((response) => response.status).toSorted()).toEqual([
+      200, 200,
+    ]);
+    expect(
+      (await deviceRow(registered.keys.deviceId)).credential_revision,
+    ).toBe(1);
+
+    const second = await registerDevice(account, documentId, dependencies, {
+      recoveryFill: 0x61,
+    });
+    const secondIssued = await second.response.json();
+    await activateDevice(account.userId, second.keys.deviceId, clock);
+    const replacement = await newDeviceMaterial();
+    const operationId = base64Url(bytes(16, 0x62));
+    const replace = () =>
+      callDevice(
+        account,
+        documentId,
+        "recovery-key",
+        {
+          method: "POST",
+          deviceId: second.keys.deviceId,
+          device: secondIssued.credential,
+          body: {
+            operation_id: operationId,
+            recovery_public_key: replacement.recoveryPublicKey,
+          },
+        },
+        dependencies,
+      );
+    const replaced = await Promise.all([replace(), replace()]);
+    expect(replaced.map((response) => response.status).toSorted()).toEqual([
+      200, 200,
+    ]);
+    expect((await deviceRow(second.keys.deviceId)).recovery_key_revision).toBe(
+      1,
+    );
+  });
+
+  it("validates request shape before charging the rate bucket", async () => {
+    const { account, documentId, dependencies } = context;
+    for (let index = 0; index < 10; index += 1) {
+      const registered = await registerDevice(
+        account,
+        documentId,
+        dependencies,
+        { recoveryFill: 0x90 + index },
+      );
+      expect(registered.response.status).toBe(200);
+    }
+    const malformed = await callDevice(
+      account,
+      documentId,
+      "",
+      { method: "POST", body: {} },
+      dependencies,
+    );
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toEqual({
+      error: { code: "malformed_request" },
+    });
+    const valid = await registerDevice(account, documentId, dependencies, {
+      recoveryFill: 0xa1,
+    });
+    expectRateLimited(valid.response);
+  });
+
+  it("applies each credential-maintenance rate bucket", async () => {
+    const { account, documentId, dependencies, clock } = context;
+    const registered = await registerDevice(account, documentId, dependencies);
+    const issued = await registered.response.json();
+    await activateDevice(account.userId, registered.keys.deviceId, clock);
+    await setCredentialExpiry(
+      registered.keys.deviceId,
+      clock.current() + 20 * DAY,
+    );
+    const option = () =>
+      callDevice(
+        account,
+        documentId,
+        "renew/options",
+        {
+          method: "POST",
+          deviceId: registered.keys.deviceId,
+          device: issued.credential,
+        },
+        dependencies,
+      );
+    for (let index = 0; index < 10; index += 1)
+      expect((await option()).status).toBe(200);
+    expectRateLimited(await option());
+
+    const bogusConfirm = () =>
+      callDevice(
+        account,
+        documentId,
+        "renew/confirm",
+        {
+          method: "POST",
+          deviceId: registered.keys.deviceId,
+          device: issued.credential,
+          body: {
+            rotation_id: base64Url(bytes(16, 0xb1)),
+            credential: base64Url(bytes(32, 0xb2)),
+          },
+        },
+        dependencies,
+      );
+    for (let index = 0; index < 20; index += 1)
+      expect((await bogusConfirm()).status).toBe(409);
+    expectRateLimited(await bogusConfirm());
+
+    const recoveryOption = () =>
+      callDevice(
+        account,
+        documentId,
+        "recovery/options",
+        { method: "POST", deviceId: registered.keys.deviceId },
+        dependencies,
+      );
+    for (let index = 0; index < 5; index += 1)
+      expect((await recoveryOption()).status).toBe(200);
+    expectRateLimited(await recoveryOption());
+
+    const bogusVerify = () =>
+      callDevice(
+        account,
+        documentId,
+        "recovery/verify",
+        {
+          method: "POST",
+          deviceId: registered.keys.deviceId,
+          body: {
+            challenge_id: base64Url(bytes(16, 0xb3)),
+            signature: base64Url(bytes(64, 0xb4)),
+          },
+        },
+        dependencies,
+      );
+    for (let index = 0; index < 10; index += 1)
+      expect((await bogusVerify()).status).toBe(401);
+    expectRateLimited(await bogusVerify());
+
+    const bogusRecoveryConfirm = () =>
+      callDevice(
+        account,
+        documentId,
+        "recovery/confirm",
+        {
+          method: "POST",
+          deviceId: registered.keys.deviceId,
+          body: {
+            recovery_id: base64Url(bytes(16, 0xb5)),
+            credential: base64Url(bytes(32, 0xb6)),
+          },
+        },
+        dependencies,
+      );
+    for (let index = 0; index < 20; index += 1)
+      expect((await bogusRecoveryConfirm()).status).toBe(409);
+    expectRateLimited(await bogusRecoveryConfirm());
+
+    const recoveryKey = async (index) =>
+      callDevice(
+        account,
+        documentId,
+        "recovery-key",
+        {
+          method: "POST",
+          deviceId: registered.keys.deviceId,
+          device: issued.credential,
+          body: {
+            operation_id: base64Url(bytes(16, 0xc0 + index)),
+            recovery_public_key: (await newDeviceMaterial()).recoveryPublicKey,
+          },
+        },
+        dependencies,
+      );
+    for (let index = 0; index < 5; index += 1)
+      expect((await recoveryKey(index)).status).toBe(200);
+    expectRateLimited(await recoveryKey(5));
+  });
+
+  it("returns the server-derived grace deadline on confirm", async () => {
+    const { account, documentId, dependencies, clock } = context;
+    const registered = await registerDevice(account, documentId, dependencies);
+    const issued = await registered.response.json();
+    await activateDevice(account.userId, registered.keys.deviceId, clock);
+    await setCredentialExpiry(
+      registered.keys.deviceId,
+      clock.current() + 20 * DAY,
+    );
+    const options = await callDevice(
+      account,
+      documentId,
+      "renew/options",
+      {
+        method: "POST",
+        deviceId: registered.keys.deviceId,
+        device: issued.credential,
+      },
+      dependencies,
+    );
+    const candidate = await options.json();
+    const confirm = await callDevice(
+      account,
+      documentId,
+      "renew/confirm",
+      {
+        method: "POST",
+        deviceId: registered.keys.deviceId,
+        device: issued.credential,
+        body: {
+          rotation_id: candidate.rotation_id,
+          credential: candidate.credential,
+        },
+      },
+      dependencies,
+    );
+    expect(confirm.status).toBe(200);
+    const body = await confirm.json();
+    expect(body.grace_expires_at).toBe(clock.current() + 600_000);
+    expect((await deviceRow(registered.keys.deviceId)).grace_expires_at).toBe(
+      body.grace_expires_at,
+    );
+  });
+
+  it("scopes recovery-key operation lookups by owner", async () => {
+    const { account, accountEnv, documentId, dependencies, clock } = context;
+    const registered = await registerDevice(account, documentId, dependencies);
+    const issued = await registered.response.json();
+    await activateDevice(account.userId, registered.keys.deviceId, clock);
+    const operationId = base64Url(bytes(16, 0xd1));
+    const replaced = await callDevice(
+      account,
+      documentId,
+      "recovery-key",
+      {
+        method: "POST",
+        deviceId: registered.keys.deviceId,
+        device: issued.credential,
+        body: {
+          operation_id: operationId,
+          recovery_public_key: (await newDeviceMaterial()).recoveryPublicKey,
+        },
+      },
+      dependencies,
+    );
+    expect(replaced.status).toBe(200);
+    const bob = await registerAccount(accountEnv, dependencies, {
+      idFill: 2,
+      displayName: "Bob Example",
+    });
+    const repository = createDeviceRepository(env.DB, { now: clock.now });
+    expect(
+      await repository.findRecoveryKeyOperation(bob.userId, operationId),
+    ).toBeNull();
+    expect(
+      (await repository.findRecoveryKeyOperation(account.userId, operationId))
+        .operationId,
+    ).toBe(operationId);
   });
 });

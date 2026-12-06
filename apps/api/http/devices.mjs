@@ -7,10 +7,11 @@
 // key, a document key, or a payload. It stores opaque credential digests and
 // verifies a device-recovery ECDSA signature as authentication plumbing.
 //
-// Every route is closed before routing, Origin, session, and D1 unless
-// `PHASE6_DEVICE_GATE` is exactly `enabled` in a local or test session
-// configuration. A closed gate is the same `404 not_found` as an unknown
-// route, so it reveals nothing about the endpoints.
+// Every route is closed unless `PHASE6_DEVICE_GATE` is exactly `enabled` in a
+// local or test session configuration. A disabled device path is not handled
+// here: the API router leaves it to the active mode's ordinary unknown-route
+// path, so it is indistinguishable from any other unknown route (including its
+// Origin, CORS, status, body, and headers).
 import {
   SyncError,
   requireDocumentId,
@@ -143,8 +144,8 @@ const statusByCode = Object.freeze({
 // configuration: session mode, a local or test app environment, the exact
 // configured origin and RP ID, and a valid rate-limit key are all required in
 // addition to the explicit gate value. A missing, unknown, or conflicting
-// configuration returns null, which the handler turns into `404 not_found`
-// before Origin, session, or D1 work.
+// configuration returns null, which the API router treats as a disabled
+// namespace.
 export function readPhase6DeviceConfig(env) {
   const session = readSessionAuthConfig(env);
   if (!session) return null;
@@ -194,15 +195,30 @@ function deviceWire(record) {
   };
 }
 
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function exactObject(value, keys) {
-  if (value === null || typeof value !== "object" || Array.isArray(value))
-    throw new ApiError("malformed_request");
+  if (!isRecord(value)) throw new ApiError("malformed_request");
   const actual = Object.keys(value);
   if (
     actual.length !== keys.length ||
     !keys.every((key) => Object.hasOwn(value, key))
   )
     throw new ApiError("malformed_request");
+  return value;
+}
+
+function shapeObject(value, required, optional = []) {
+  if (!isRecord(value)) throw new ApiError("malformed_request");
+  const allowed = new Set([...required, ...optional]);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) throw new ApiError("malformed_request");
+  }
+  for (const key of required) {
+    if (!Object.hasOwn(value, key)) throw new ApiError("malformed_request");
+  }
   return value;
 }
 
@@ -310,6 +326,78 @@ async function verifyRecoverySignature({
   }
 }
 
+// Request shape and canonical values are validated before the fixed-window
+// rate bucket. The handlers keep state, window, session-binding, and signature
+// validation after it, matching the Phase 5 order.
+function parseDeviceBody(kind, body) {
+  if (kind === "register") {
+    shapeObject(
+      body,
+      ["device_id", "public_key", "recovery_public_key"],
+      ["registration_recovery"],
+    );
+    const deviceId = requireDeviceId(body.device_id);
+    const publicKey = requirePublicKey(body.public_key);
+    const recoveryPublicKey = requirePublicKey(
+      body.recovery_public_key,
+      "recovery_public_key",
+    );
+    const registrationRecovery =
+      body.registration_recovery === undefined
+        ? null
+        : decodeBase64Url(
+            requireCredential(body.registration_recovery),
+            32,
+            "device_credential",
+          );
+    return { deviceId, publicKey, recoveryPublicKey, registrationRecovery };
+  }
+  if (kind === "renew_confirm") {
+    exactObject(body, ["rotation_id", "credential"]);
+    return {
+      rotationId: requireRotationId(body.rotation_id),
+      credential: decodeBase64Url(
+        requireCredential(body.credential),
+        32,
+        "device_credential",
+      ),
+    };
+  }
+  if (kind === "recovery_verify") {
+    exactObject(body, ["challenge_id", "signature"]);
+    return {
+      challengeId: requireChallengeId(body.challenge_id),
+      signature: decodeBase64Url(
+        requireSignature(body.signature),
+        64,
+        "ecdsa_signature",
+      ),
+    };
+  }
+  if (kind === "recovery_confirm") {
+    exactObject(body, ["recovery_id", "credential"]);
+    return {
+      recoveryId: requireRecoveryId(body.recovery_id),
+      credential: decodeBase64Url(
+        requireCredential(body.credential),
+        32,
+        "device_credential",
+      ),
+    };
+  }
+  if (kind === "recovery_key") {
+    exactObject(body, ["operation_id", "recovery_public_key"]);
+    return {
+      operationId: requireOperationId(body.operation_id),
+      recoveryPublicKey: requirePublicKey(
+        body.recovery_public_key,
+        "recovery_public_key",
+      ),
+    };
+  }
+  throw new ApiError("not_found");
+}
+
 async function enforceRouteRate({
   request,
   env,
@@ -349,78 +437,99 @@ async function registerDevice({
   dependencies,
   deviceRepository,
   clock,
-  body,
+  parsed,
 }) {
-  exactObject(body, [
-    "device_id",
-    "public_key",
-    "recovery_public_key",
-    "registration_recovery",
-  ]);
-  const deviceId = requireDeviceId(body.device_id);
-  const publicKey = requirePublicKey(body.public_key);
-  const recoveryPublicKey = requirePublicKey(
-    body.recovery_public_key,
-    "recovery_public_key",
-  );
-  const registrationRecovery = decodeBase64Url(
-    requireCredential(body.registration_recovery),
-    32,
-    "device_credential",
-  );
-  const bootstrapDigest = await sha256(registrationRecovery);
+  const sessionDigest = admitted.session.digest;
   const now = clock();
   const credentialLifetime = E2EE_STORAGE_LIMITS.deviceCredentialLifetimeMs;
-
   const credential = requireGenerator(
     dependencies.newCredential ?? (() => randomBytes(32)),
     32,
   );
-  const outcome = await deviceRepository.registerPendingDevice({
-    ownerId: admitted.session.userId,
-    deviceId,
-    publicKey,
-    recoveryPublicKey,
-    credentialDigest: await sha256(credential),
-    registrationRecoveryDigest: bootstrapDigest,
-    credentialExpiresAt: now + credentialLifetime,
-  });
-  if (outcome.created)
+  const credentialDigest = await sha256(credential);
+  const credentialExpiresAt = now + credentialLifetime;
+
+  let outcome = null;
+  if (parsed.registrationRecovery !== null) {
+    outcome = await deviceRepository.registerPendingDevice({
+      ownerId: admitted.session.userId,
+      deviceId: parsed.deviceId,
+      publicKey: parsed.publicKey,
+      recoveryPublicKey: parsed.recoveryPublicKey,
+      credentialDigest,
+      registrationRecoveryDigest: await sha256(parsed.registrationRecovery),
+      credentialExpiresAt,
+      sessionDigest,
+    });
+  }
+  let existing;
+  if (outcome !== null && outcome.created) {
     return jsonResponse(200, {
       device: deviceWire(outcome.device),
       credential: encodeBase64Url(credential),
     });
-
-  const existing = await deviceRepository.findDeviceCredentials(
+  }
+  existing = await deviceRepository.findDeviceCredentials(
     admitted.session.userId,
-    deviceId,
+    parsed.deviceId,
   );
-  if (!existing) throw new SyncError("not_found");
+  if (existing === null) {
+    // A new row always needs the browser's pre-written bootstrap proof.
+    if (parsed.registrationRecovery === null)
+      throw new ApiError("malformed_request");
+    throw new SyncError("not_found");
+  }
+  if (outcome === null && !samePublicKey(existing.publicKey, parsed.publicKey))
+    throw new SyncError("device_key_conflict");
 
   // A current credential, including one held by an active or revoked row, is
-  // idempotent and never re-issues. A plain session-only re-registration is
-  // refused because the server cannot distinguish it from another
-  // same-account browser.
+  // idempotent and never re-issues. It also proves the credential is installed,
+  // so this is the authenticated completion acknowledgement that clears the
+  // retained bootstrap digest on a pending row. A plain session-only
+  // re-registration is refused because the server cannot distinguish it from
+  // another same-account browser.
   let presented = null;
   try {
     presented = await readCredentialHeader(request);
   } catch {
     presented = null;
   }
-  if (
-    presented !== null &&
-    credentialKind(existing, await sha256(presented), now) === "current"
-  )
-    return jsonResponse(200, { device: deviceWire(existing) });
+  if (presented !== null) {
+    const presentedDigest = await sha256(presented);
+    if (
+      credentialKind(existing, presentedDigest, now) === "current" &&
+      existing.publicKey.crv === parsed.publicKey.crv &&
+      existing.publicKey.x === parsed.publicKey.x &&
+      existing.publicKey.y === parsed.publicKey.y
+    ) {
+      const acknowledged =
+        existing.state === "pending" &&
+        existing.registrationRecoveryDigest !== null
+          ? await deviceRepository.clearRegistrationRecoveryDigest({
+              ownerId: admitted.session.userId,
+              deviceId: parsed.deviceId,
+              credentialDigest: presentedDigest,
+              sessionDigest,
+            })
+          : null;
+      return jsonResponse(200, {
+        device: deviceWire(acknowledged?.device ?? existing),
+      });
+    }
+  }
 
   // A lost first response is recovered once by the bootstrap recovery secret
   // the browser wrote before the request. The conditional update clears the
   // digest, so a second presentation is refused.
   if (
+    parsed.registrationRecovery !== null &&
     existing.state === "pending" &&
     existing.activatedAt === null &&
     existing.registrationRecoveryDigest !== null &&
-    sameBytes(existing.registrationRecoveryDigest, bootstrapDigest)
+    sameBytes(
+      existing.registrationRecoveryDigest,
+      await sha256(parsed.registrationRecovery),
+    )
   ) {
     const issued = requireGenerator(
       dependencies.newCredential ?? (() => randomBytes(32)),
@@ -428,10 +537,13 @@ async function registerDevice({
     );
     const installed = await deviceRepository.installRegistrationCredential({
       ownerId: admitted.session.userId,
-      deviceId,
-      expectedRegistrationRecoveryDigest: bootstrapDigest,
+      deviceId: parsed.deviceId,
+      expectedRegistrationRecoveryDigest: await sha256(
+        parsed.registrationRecovery,
+      ),
       credentialDigest: await sha256(issued),
       credentialExpiresAt: now + credentialLifetime,
+      sessionDigest,
     });
     if (installed.updated)
       return jsonResponse(200, {
@@ -440,6 +552,10 @@ async function registerDevice({
       });
   }
   throw new SyncError("device_session_invalid");
+}
+
+function samePublicKey(left, right) {
+  return left.crv === right.crv && left.x === right.x && left.y === right.y;
 }
 
 async function listDevices({ admitted, deviceRepository }) {
@@ -458,7 +574,8 @@ async function renewOptions({
 }) {
   const now = clock();
   const presented = await readCredentialHeader(request);
-  if (credentialKind(device, await sha256(presented), now) !== "current")
+  const presentedDigest = await sha256(presented);
+  if (credentialKind(device, presentedDigest, now) !== "current")
     throw new SyncError("device_session_invalid");
   requireMaintenanceState(device);
   if (
@@ -475,21 +592,56 @@ async function renewOptions({
     dependencies.newCredential ?? (() => randomBytes(32)),
     32,
   );
-  const expiresAt = now + E2EE_STORAGE_LIMITS.credentialCandidateLifetimeMs;
-  await deviceRepository.stageCredentialCandidate({
+  const staged = await deviceRepository.stageCredentialCandidate({
     ownerId: admitted.session.userId,
     deviceId,
     purpose: "renewal",
     operationId: encodeBase64Url(rotationId),
     credentialDigest: await sha256(credential),
     sessionDigest: admitted.session.digest,
-    expiresAt,
+    expectedCredentialRevision: device.credentialRevision,
+    expectedRecoveryKeyRevision: device.recoveryKeyRevision,
+    expectedCredentialDigest: presentedDigest,
   });
   return jsonResponse(200, {
     rotation_id: encodeBase64Url(rotationId),
     credential: encodeBase64Url(credential),
-    expires_at: expiresAt,
+    expires_at: staged.expiresAt,
   });
+}
+
+async function readBackRenewal({
+  admitted,
+  deviceRepository,
+  deviceId,
+  rotationId,
+  candidateDigest,
+  presentedDigest,
+  clock,
+}) {
+  const view = await deviceRepository.findDeviceCredentials(
+    admitted.session.userId,
+    deviceId,
+  );
+  if (view === null) throw new SyncError("not_found");
+  const kind = credentialKind(view, presentedDigest, clock());
+  if (kind === null) throw new SyncError("device_session_invalid");
+  const committed = await deviceRepository.findCommittedCredentialOperation({
+    ownerId: admitted.session.userId,
+    deviceId,
+    purpose: "renewal",
+    operationId: rotationId,
+  });
+  if (
+    committed === null ||
+    !sameBytes(committed.credentialDigest, candidateDigest)
+  ) {
+    if (kind === "grace") throw new SyncError("device_session_invalid");
+    throw new SyncError("credential_rotation_stale");
+  }
+  if (kind === "current") return view;
+  if (kind === "grace" && view.graceExpiresAt > clock()) return view;
+  throw new SyncError("device_session_invalid");
 }
 
 async function renewConfirm({
@@ -499,60 +651,85 @@ async function renewConfirm({
   deviceId,
   deviceRepository,
   clock,
-  body,
+  parsed,
 }) {
-  exactObject(body, ["rotation_id", "credential"]);
-  const rotationId = requireRotationId(body.rotation_id);
-  const credential = decodeBase64Url(
-    requireCredential(body.credential),
-    32,
-    "device_credential",
-  );
-  const candidateDigest = await sha256(credential);
+  const candidateDigest = await sha256(parsed.credential);
   const now = clock();
   const presented = await readCredentialHeader(request);
-  const kind = credentialKind(device, await sha256(presented), now);
+  const presentedDigest = await sha256(presented);
+  const kind = credentialKind(device, presentedDigest, now);
   if (kind === null) throw new SyncError("device_session_invalid");
   requireMaintenanceState(device);
 
   // An exact committed retry is idempotent and returns the installed device
   // without reapplying, whether the caller presents the installed candidate or
   // the matching grace predecessor. The grace predecessor authorizes nothing
-  // else.
+  // else: any other request with it is credential misuse (403).
   const committed = await deviceRepository.findCommittedCredentialOperation({
     ownerId: admitted.session.userId,
     deviceId,
     purpose: "renewal",
-    operationId: rotationId,
+    operationId: parsed.rotationId,
   });
   if (
     committed !== null &&
     sameBytes(committed.credentialDigest, candidateDigest)
   ) {
     if (kind === "current")
-      return jsonResponse(200, { device: deviceWire(device) });
+      return jsonResponse(200, {
+        device: deviceWire(device),
+        grace_expires_at: device.graceExpiresAt,
+      });
     if (kind === "grace" && device.graceExpiresAt > now)
-      return jsonResponse(200, { device: deviceWire(device) });
+      return jsonResponse(200, {
+        device: deviceWire(device),
+        grace_expires_at: device.graceExpiresAt,
+      });
   }
-  if (kind === "grace") throw new SyncError("credential_rotation_stale");
+  if (kind === "grace") throw new SyncError("device_session_invalid");
 
   const lifetime = E2EE_STORAGE_LIMITS.deviceCredentialLifetimeMs;
-  const installed = await deviceRepository.installCredentialCandidate({
-    ownerId: admitted.session.userId,
-    deviceId,
-    purpose: "renewal",
-    operationId: rotationId,
-    sessionDigest: admitted.session.digest,
-    expectedCandidateDigest: candidateDigest,
-    expectedCredentialRevision: device.credentialRevision,
-    expectedRecoveryKeyRevision: device.recoveryKeyRevision,
-    credentialExpiresAt: now + lifetime,
-    graceExpiresAt: now + E2EE_STORAGE_LIMITS.credentialGraceLifetimeMs,
-    // Keep the committed read-back available beyond the predecessor's
-    // ten-minute grace, until the installed credential itself expires.
-    readBackExpiresAt: now + lifetime,
-  });
-  return jsonResponse(200, { device: deviceWire(installed.device) });
+  const graceLifetime = E2EE_STORAGE_LIMITS.credentialGraceLifetimeMs;
+  try {
+    const installed = await deviceRepository.installCredentialCandidate({
+      ownerId: admitted.session.userId,
+      deviceId,
+      purpose: "renewal",
+      operationId: parsed.rotationId,
+      sessionDigest: admitted.session.digest,
+      expectedCandidateDigest: candidateDigest,
+      expectedCredentialRevision: device.credentialRevision,
+      expectedRecoveryKeyRevision: device.recoveryKeyRevision,
+      credentialExpiresAt: now + lifetime,
+      graceExpiresAt: now + graceLifetime,
+      // Keep the committed read-back available beyond the predecessor's
+      // ten-minute grace, until the installed credential itself expires.
+      readBackExpiresAt: now + lifetime,
+      requireRecentAuth: false,
+    });
+    return jsonResponse(200, {
+      device: deviceWire(installed.device),
+      grace_expires_at: installed.graceExpiresAt,
+    });
+  } catch (error) {
+    if (error?.code !== "credential_rotation_stale") throw error;
+    // A concurrent duplicate can lose the CAS after the operation committed.
+    // Resolve the exact committed read-back against a fresh authorization view
+    // and return 200 only for that operation and proof.
+    const readBack = await readBackRenewal({
+      admitted,
+      deviceRepository,
+      deviceId,
+      rotationId: parsed.rotationId,
+      candidateDigest,
+      presentedDigest,
+      clock,
+    });
+    return jsonResponse(200, {
+      device: deviceWire(readBack),
+      grace_expires_at: readBack.graceExpiresAt,
+    });
+  }
 }
 
 async function recoveryOptions({
@@ -561,10 +738,8 @@ async function recoveryOptions({
   device,
   deviceId,
   deviceRepository,
-  clock,
 }) {
   requireMaintenanceState(device);
-  const now = clock();
   const challengeId = requireGenerator(
     dependencies.newDeviceChallengeId ?? (() => randomBytes(16)),
     16,
@@ -573,19 +748,19 @@ async function recoveryOptions({
     dependencies.newChallenge ?? (() => randomBytes(32)),
     32,
   );
-  const expiresAt = now + E2EE_STORAGE_LIMITS.recoveryChallengeLifetimeMs;
-  await deviceRepository.stageRecoveryChallenge({
+  const staged = await deviceRepository.stageRecoveryChallenge({
     ownerId: admitted.session.userId,
     deviceId,
     challengeId: encodeBase64Url(challengeId),
     challenge: encodeBase64Url(challenge),
     sessionDigest: admitted.session.digest,
-    expiresAt,
+    expectedCredentialRevision: device.credentialRevision,
+    expectedRecoveryKeyRevision: device.recoveryKeyRevision,
   });
   return jsonResponse(200, {
     challenge_id: encodeBase64Url(challengeId),
     challenge: encodeBase64Url(challenge),
-    expires_at: expiresAt,
+    expires_at: staged.expiresAt,
   });
 }
 
@@ -596,22 +771,15 @@ async function recoveryVerify({
   deviceId,
   deviceRepository,
   clock,
-  body,
+  parsed,
 }) {
-  exactObject(body, ["challenge_id", "signature"]);
-  const challengeId = requireChallengeId(body.challenge_id);
-  const signature = decodeBase64Url(
-    requireSignature(body.signature),
-    64,
-    "ecdsa_signature",
-  );
   const now = clock();
   requireMaintenanceState(device);
 
   const challenge = await deviceRepository.findRecoveryChallenge(
     admitted.session.userId,
     deviceId,
-    challengeId,
+    parsed.challengeId,
   );
   if (
     challenge === null ||
@@ -628,7 +796,7 @@ async function recoveryVerify({
     accountHandle: admitted.session.account.handle,
     deviceId,
     challenge: encodeBase64Url(challenge.challenge),
-    signature,
+    signature: parsed.signature,
   });
   if (!verified) {
     // A failed signature still consumes the one-time challenge, so it cannot
@@ -636,7 +804,7 @@ async function recoveryVerify({
     await deviceRepository.consumeRecoveryChallenge({
       ownerId: admitted.session.userId,
       deviceId,
-      challengeId,
+      challengeId: parsed.challengeId,
     });
     throw new SyncError("device_recovery_failed");
   }
@@ -649,22 +817,20 @@ async function recoveryVerify({
     dependencies.newCredential ?? (() => randomBytes(32)),
     32,
   );
-  const expiresAt = now + E2EE_STORAGE_LIMITS.credentialCandidateLifetimeMs;
-  await deviceRepository.stageRecoveryCandidate({
+  const staged = await deviceRepository.stageRecoveryCandidate({
     ownerId: admitted.session.userId,
     deviceId,
-    challengeId,
+    challengeId: parsed.challengeId,
     recoveryId: encodeBase64Url(recoveryId),
     credentialDigest: await sha256(credential),
     sessionDigest: admitted.session.digest,
     expectedCredentialRevision: device.credentialRevision,
     expectedRecoveryKeyRevision: device.recoveryKeyRevision,
-    expiresAt,
   });
   return jsonResponse(200, {
     recovery_id: encodeBase64Url(recoveryId),
     credential: encodeBase64Url(credential),
-    expires_at: expiresAt,
+    expires_at: staged.expiresAt,
   });
 }
 
@@ -674,16 +840,9 @@ async function recoveryConfirm({
   deviceId,
   deviceRepository,
   clock,
-  body,
+  parsed,
 }) {
-  exactObject(body, ["recovery_id", "credential"]);
-  const recoveryId = requireRecoveryId(body.recovery_id);
-  const credential = decodeBase64Url(
-    requireCredential(body.credential),
-    32,
-    "device_credential",
-  );
-  const candidateDigest = await sha256(credential);
+  const candidateDigest = await sha256(parsed.credential);
   const now = clock();
   requireMaintenanceState(device);
 
@@ -691,29 +850,62 @@ async function recoveryConfirm({
     ownerId: admitted.session.userId,
     deviceId,
     purpose: "recovery",
-    operationId: recoveryId,
+    operationId: parsed.recoveryId,
   });
   if (
     committed !== null &&
     sameBytes(committed.credentialDigest, candidateDigest)
   )
-    return jsonResponse(200, { device: deviceWire(device) });
+    return jsonResponse(200, {
+      device: deviceWire(device),
+      grace_expires_at: device.graceExpiresAt,
+    });
 
   const lifetime = E2EE_STORAGE_LIMITS.deviceCredentialLifetimeMs;
-  const installed = await deviceRepository.installCredentialCandidate({
-    ownerId: admitted.session.userId,
-    deviceId,
-    purpose: "recovery",
-    operationId: recoveryId,
-    sessionDigest: admitted.session.digest,
-    expectedCandidateDigest: candidateDigest,
-    expectedCredentialRevision: device.credentialRevision,
-    expectedRecoveryKeyRevision: device.recoveryKeyRevision,
-    credentialExpiresAt: now + lifetime,
-    graceExpiresAt: now + E2EE_STORAGE_LIMITS.credentialGraceLifetimeMs,
-    readBackExpiresAt: now + lifetime,
-  });
-  return jsonResponse(200, { device: deviceWire(installed.device) });
+  const graceLifetime = E2EE_STORAGE_LIMITS.credentialGraceLifetimeMs;
+  try {
+    const installed = await deviceRepository.installCredentialCandidate({
+      ownerId: admitted.session.userId,
+      deviceId,
+      purpose: "recovery",
+      operationId: parsed.recoveryId,
+      sessionDigest: admitted.session.digest,
+      expectedCandidateDigest: candidateDigest,
+      expectedCredentialRevision: device.credentialRevision,
+      expectedRecoveryKeyRevision: device.recoveryKeyRevision,
+      credentialExpiresAt: now + lifetime,
+      graceExpiresAt: now + graceLifetime,
+      readBackExpiresAt: now + lifetime,
+      requireRecentAuth: true,
+    });
+    return jsonResponse(200, {
+      device: deviceWire(installed.device),
+      grace_expires_at: installed.graceExpiresAt,
+    });
+  } catch (error) {
+    if (error?.code !== "credential_rotation_stale") throw error;
+    // A concurrent duplicate can lose the CAS after the operation committed.
+    const view = await deviceRepository.findDeviceCredentials(
+      admitted.session.userId,
+      deviceId,
+    );
+    if (view === null) throw new SyncError("not_found");
+    const readBack = await deviceRepository.findCommittedCredentialOperation({
+      ownerId: admitted.session.userId,
+      deviceId,
+      purpose: "recovery",
+      operationId: parsed.recoveryId,
+    });
+    if (
+      readBack !== null &&
+      sameBytes(readBack.credentialDigest, candidateDigest)
+    )
+      return jsonResponse(200, {
+        device: deviceWire(view),
+        grace_expires_at: view.graceExpiresAt,
+      });
+    throw error;
+  }
 }
 
 async function replaceRecoveryKey({
@@ -723,46 +915,66 @@ async function replaceRecoveryKey({
   deviceId,
   deviceRepository,
   clock,
-  body,
+  parsed,
 }) {
-  exactObject(body, ["operation_id", "recovery_public_key"]);
-  const operationId = requireOperationId(body.operation_id);
-  const recoveryPublicKey = requirePublicKey(
-    body.recovery_public_key,
-    "recovery_public_key",
-  );
   const now = clock();
   const presented = await readCredentialHeader(request);
-  if (credentialKind(device, await sha256(presented), now) !== "current")
+  const presentedDigest = await sha256(presented);
+  if (credentialKind(device, presentedDigest, now) !== "current")
     throw new SyncError("device_session_invalid");
   requireMaintenanceState(device);
 
-  const existing = await deviceRepository.findRecoveryKeyOperation(operationId);
+  const existing = await deviceRepository.findRecoveryKeyOperation(
+    admitted.session.userId,
+    parsed.operationId,
+  );
   if (existing !== null) {
     const sameKey =
-      existing.recoveryPublicKey.crv === recoveryPublicKey.crv &&
-      existing.recoveryPublicKey.x === recoveryPublicKey.x &&
-      existing.recoveryPublicKey.y === recoveryPublicKey.y;
+      existing.recoveryPublicKey.crv === parsed.recoveryPublicKey.crv &&
+      existing.recoveryPublicKey.x === parsed.recoveryPublicKey.x &&
+      existing.recoveryPublicKey.y === parsed.recoveryPublicKey.y;
     if (existing.deviceId === deviceId && sameKey)
       return jsonResponse(200, { device: deviceWire(device) });
     throw new SyncError("device_key_conflict");
   }
 
-  const replaced = await deviceRepository.replaceRecoveryKey({
-    ownerId: admitted.session.userId,
-    deviceId,
-    operationId,
-    recoveryPublicKey,
-    expectedCredentialRevision: device.credentialRevision,
-    expectedRecoveryKeyRevision: device.recoveryKeyRevision,
-    credentialDigest: await sha256(presented),
-  });
-  return jsonResponse(200, { device: deviceWire(replaced.device) });
+  try {
+    const replaced = await deviceRepository.replaceRecoveryKey({
+      ownerId: admitted.session.userId,
+      deviceId,
+      operationId: parsed.operationId,
+      recoveryPublicKey: parsed.recoveryPublicKey,
+      expectedCredentialRevision: device.credentialRevision,
+      expectedRecoveryKeyRevision: device.recoveryKeyRevision,
+      credentialDigest: presentedDigest,
+      sessionDigest: admitted.session.digest,
+    });
+    return jsonResponse(200, { device: deviceWire(replaced.device) });
+  } catch (error) {
+    if (
+      error?.code !== "credential_rotation_stale" &&
+      error?.code !== "device_key_conflict"
+    )
+      throw error;
+    // A concurrent duplicate with the same operation id can lose the insert.
+    // Resolve the exact committed operation before reporting a conflict.
+    const committed = await deviceRepository.findRecoveryKeyOperation(
+      admitted.session.userId,
+      parsed.operationId,
+    );
+    if (
+      committed !== null &&
+      committed.deviceId === deviceId &&
+      committed.recoveryPublicKey.crv === parsed.recoveryPublicKey.crv &&
+      committed.recoveryPublicKey.x === parsed.recoveryPublicKey.x &&
+      committed.recoveryPublicKey.y === parsed.recoveryPublicKey.y
+    )
+      return jsonResponse(200, { device: deviceWire(device) });
+    throw error;
+  }
 }
 
 async function dispatch(request, env, dependencies) {
-  // Deployment gate: an absent or closed Phase 6 device gate is the same 404 as
-  // an unknown route, before Origin, session, route validation, and D1.
   const config = readPhase6DeviceConfig(env);
   if (!config) throw new SyncError("not_found");
 
@@ -832,12 +1044,16 @@ async function dispatch(request, env, dependencies) {
   }
 
   const body = await readRouteBody(request, spec);
+  const parsed = body === null ? null : parseDeviceBody(kind, body);
+
+  // Shape and canonical field validation run before the fixed-window bucket;
+  // state, window, session binding, and signature validation run after it.
   await enforceRouteRate({
     request,
     env,
     dependencies,
     admitted,
-    kind: route.kind,
+    kind,
     deviceId: route.deviceId,
   });
 
@@ -849,16 +1065,16 @@ async function dispatch(request, env, dependencies) {
     deviceId: route.deviceId,
     deviceRepository,
     clock,
-    body,
+    parsed,
   };
-  if (route.kind === "register") return registerDevice(context);
-  if (route.kind === "list") return listDevices(context);
-  if (route.kind === "renew_options") return renewOptions(context);
-  if (route.kind === "renew_confirm") return renewConfirm(context);
-  if (route.kind === "recovery_options") return recoveryOptions(context);
-  if (route.kind === "recovery_verify") return recoveryVerify(context);
-  if (route.kind === "recovery_confirm") return recoveryConfirm(context);
-  if (route.kind === "recovery_key") return replaceRecoveryKey(context);
+  if (kind === "register") return registerDevice(context);
+  if (kind === "list") return listDevices(context);
+  if (kind === "renew_options") return renewOptions(context);
+  if (kind === "renew_confirm") return renewConfirm(context);
+  if (kind === "recovery_options") return recoveryOptions(context);
+  if (kind === "recovery_verify") return recoveryVerify(context);
+  if (kind === "recovery_confirm") return recoveryConfirm(context);
+  if (kind === "recovery_key") return replaceRecoveryKey(context);
   throw new SyncError("not_found");
 }
 

@@ -41,8 +41,19 @@ const PAGE = `<!doctype html>
   <head><meta charset="utf-8" /><title>device keys</title></head>
   <body>
     <script type="module">
-      import { createDeviceKeyStore } from "/device-keys.js";
-      globalThis.store = createDeviceKeyStore({ profileId: "profile-a" });
+      import {
+        createDeviceKeyStore,
+        planCredentialMaintenance,
+      } from "/device-keys.js";
+      globalThis.testFence = async () => {};
+      globalThis.store = createDeviceKeyStore({
+        profileId: "profile-a",
+        fence: globalThis.testFence,
+      });
+      globalThis.unboundStore = createDeviceKeyStore({
+        profileId: "unbound",
+      });
+      globalThis.planCredentialMaintenance = planCredentialMaintenance;
       globalThis.storeReady = true;
     </script>
   </body>
@@ -542,5 +553,612 @@ test("starts a new pending device in a new browser profile", async () => {
   } finally {
     await first.close();
     await second.close();
+  }
+});
+
+test("serializes an account switch with an in-flight device mutation on the shared auth lock", async () => {
+  const context = await browser.newContext();
+  try {
+    const pageA = await newPage(context);
+    const pageB = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    await pageA.evaluate((value) => {
+      localStorage.removeItem("device-op-started");
+      localStorage.removeItem("device-op-finished");
+      localStorage.removeItem("switch-acquired");
+      globalThis.releaseDeviceGate = null;
+      let waited = false;
+      globalThis.pendingDevice = store.ensureDevice(value, {
+        fence: async () => {
+          localStorage.setItem("device-op-started", "1");
+          if (waited) return;
+          waited = true;
+          await new Promise((done) => {
+            globalThis.releaseDeviceGate = done;
+          });
+        },
+      });
+    }, scope);
+    await pageB.waitForFunction(
+      () => localStorage.getItem("device-op-started") === "1",
+    );
+    const switchRequest = pageB.evaluate(
+      () =>
+        new Promise((done) => {
+          navigator.locks.request(
+            "tanikun-auth-v1",
+            { mode: "exclusive" },
+            () => {
+              localStorage.setItem(
+                "switch-acquired",
+                localStorage.getItem("device-op-finished") ?? "0",
+              );
+              done("acquired");
+            },
+          );
+        }),
+    );
+    await new Promise((done) => setTimeout(done, 100));
+    assert.equal(
+      await pageB.evaluate(() => localStorage.getItem("switch-acquired")),
+      null,
+    );
+    const device = await pageA.evaluate(async () => {
+      globalThis.releaseDeviceGate();
+      const result = await globalThis.pendingDevice;
+      localStorage.setItem("device-op-finished", "1");
+      return result;
+    });
+    assert.equal(device.created, true);
+    await switchRequest;
+    assert.equal(
+      await pageB.evaluate(() => localStorage.getItem("switch-acquired")),
+      "1",
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("creates one bootstrap proof across tabs and retains it through installation", async () => {
+  const context = await browser.newContext();
+  try {
+    const pageA = await newPage(context);
+    const pageB = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const [left, right] = await Promise.all([
+      pageA.evaluate((value) => store.prepareRegistration(value), scope),
+      pageB.evaluate((value) => store.prepareRegistration(value), scope),
+    ]);
+    assert.equal(left.deviceId, right.deviceId);
+    assert.equal(left.registrationRecovery, right.registrationRecovery);
+    assert.equal(
+      (
+        await pageA.evaluate(
+          (value) => store.readRegistrationRecovery(value),
+          scope,
+        )
+      ).secret,
+      left.registrationRecovery,
+    );
+    const credential = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x52));
+    const expiresAt = 1_800_000_000_000;
+    const installed = await pageA.evaluate(
+      ({ value, deviceId, credentialValue, expiry }) =>
+        store.completeRegistration(value, {
+          deviceId,
+          credential: credentialValue,
+          expiresAt: expiry,
+        }),
+      {
+        value: scope,
+        deviceId: left.deviceId,
+        credentialValue: credential,
+        expiry: expiresAt,
+      },
+    );
+    assert.equal(installed.expiresAt, expiresAt);
+    // The proof is retained through durable installation.
+    assert.equal(
+      (
+        await pageA.evaluate(
+          (value) => store.readRegistrationRecovery(value),
+          scope,
+        )
+      ).secret,
+      left.registrationRecovery,
+    );
+    const acknowledgement = await pageA.evaluate(
+      (value) => store.registrationAcknowledgement(value),
+      scope,
+    );
+    assert.equal(acknowledgement.device_id, left.deviceId);
+    assert.deepEqual(Object.keys(acknowledgement).toSorted(), [
+      "device_id",
+      "public_key",
+      "recovery_public_key",
+    ]);
+    await pageA.evaluate(
+      ({ value, deviceId }) =>
+        store.acknowledgeRegistration(value, { deviceId }),
+      { value: scope, deviceId: left.deviceId },
+    );
+    assert.equal(
+      await pageA.evaluate(
+        (value) => store.readRegistrationRecovery(value),
+        scope,
+      ),
+      null,
+    );
+
+    // A completion for a different key is refused.
+    await assert.rejects(
+      pageA.evaluate(
+        ({ value, credentialValue, expiry }) =>
+          store.completeRegistration(value, {
+            deviceId: "A".repeat(43),
+            credential: credentialValue,
+            expiresAt: expiry,
+          }),
+        { value: scope, credentialValue: credential, expiry: expiresAt },
+      ),
+      /device_changed/u,
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("installs the confirmed credential lifetime and restarts from durable slots", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const device = await page.evaluate(
+      (value) => store.ensureDevice(value),
+      scope,
+    );
+    const sessionA = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x61));
+    const sessionB = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x62));
+    const credential1 = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x63));
+    const credential2 = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x64));
+    const credential3 = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x65));
+    const credential4 = e2ee.encodeBase64Url(new Uint8Array(32).fill(0x66));
+    const rotation1 = e2ee.encodeBase64Url(new Uint8Array(16).fill(0x67));
+    const rotation2 = e2ee.encodeBase64Url(new Uint8Array(16).fill(0x68));
+    await page.evaluate(
+      ({ value, deviceId, credential, expiry }) =>
+        store.writeCredential(value, {
+          deviceId,
+          credential,
+          expiresAt: expiry,
+        }),
+      {
+        value: scope,
+        deviceId: device.deviceId,
+        credential: credential1,
+        expiry: 1_800_000_000_000,
+      },
+    );
+
+    const staged = await page.evaluate(
+      ({ value, rotationId, credential, expiry, sessionDigest }) =>
+        store.stageRenewalCandidate(value, {
+          rotationId,
+          credential,
+          expiresAt: expiry,
+          sessionDigest,
+        }),
+      {
+        value: scope,
+        rotationId: rotation1,
+        credential: credential2,
+        expiry: 1_700_000_600_000,
+        sessionDigest: sessionA,
+      },
+    );
+    assert.equal(staged.predecessor, credential1);
+
+    // A still-current predecessor may complete the pending mutation.
+    const complete = await page.evaluate(
+      ({ value, sessionDigest }) =>
+        store.resolveCredentialMaintenance(value, {
+          now: 1_700_000_000_000,
+          sessionDigest,
+        }),
+      { value: scope, sessionDigest: sessionA },
+    );
+    assert.equal(complete.action, "complete_pending");
+    assert.equal(complete.renewalSlot.rotationId, rotation1);
+
+    // A re-sign-in changes the session digest and drops the slot.
+    const switched = await page.evaluate(
+      ({ value, sessionDigest }) =>
+        store.resolveCredentialMaintenance(value, {
+          now: 1_700_000_100_000,
+          sessionDigest,
+        }),
+      { value: scope, sessionDigest: sessionB },
+    );
+    assert.equal(switched.action, "restart_renewal");
+    assert.equal(switched.discard, "renewal");
+    assert.equal(
+      await page.evaluate((value) => store.readRenewalCandidate(value), scope),
+      null,
+    );
+
+    // The pure decision exposes the installed read-back branch.
+    const installedReadBack = await page.evaluate(() =>
+      globalThis.planCredentialMaintenance({
+        now: 10,
+        sessionDigest: "S",
+        current: {
+          credential: "C2",
+          expiresAt: 100,
+          graceCredential: "C1",
+          graceExpiresAt: 20,
+        },
+        renewalSlot: {
+          rotationId: "R",
+          credential: "C2",
+          expiresAt: 30,
+          sessionDigest: "S",
+          predecessor: "C1",
+        },
+        recoverySlot: null,
+      }),
+    );
+    assert.equal(installedReadBack.action, "installed_read_back");
+
+    // Confirm installs the one-year lifetime, not the staging deadline.
+    await page.evaluate(
+      ({ value, rotationId, credential, expiry, sessionDigest }) =>
+        store.stageRenewalCandidate(value, {
+          rotationId,
+          credential,
+          expiresAt: expiry,
+          sessionDigest,
+        }),
+      {
+        value: scope,
+        rotationId: rotation2,
+        credential: credential3,
+        expiry: 1_700_000_600_000,
+        sessionDigest: sessionA,
+      },
+    );
+    const installed = await page.evaluate(
+      ({
+        value,
+        rotationId,
+        credential,
+        credentialExpiresAt,
+        graceExpiresAt,
+      }) =>
+        store.installRenewalCandidate(value, {
+          rotationId,
+          credential,
+          credentialExpiresAt,
+          graceExpiresAt,
+        }),
+      {
+        value: scope,
+        rotationId: rotation2,
+        credential: credential3,
+        credentialExpiresAt: 1_810_000_000_000,
+        graceExpiresAt: 1_700_000_600_000,
+      },
+    );
+    assert.equal(installed.expiresAt, 1_810_000_000_000);
+    assert.equal(installed.graceCredential, credential1);
+    assert.equal(installed.graceExpiresAt, 1_700_000_600_000);
+    const readBack = await page.evaluate(
+      (value) => store.readCredential(value),
+      scope,
+    );
+    assert.equal(readBack.expiresAt, 1_810_000_000_000);
+    assert.equal(
+      await page.evaluate((value) => store.readRenewalCandidate(value), scope),
+      null,
+    );
+
+    // A second tab replacing the slot makes an older confirm fail exactly.
+    await page.evaluate(
+      ({ value, rotationId, credential, expiry, sessionDigest }) =>
+        store.stageRenewalCandidate(value, {
+          rotationId,
+          credential,
+          expiresAt: expiry,
+          sessionDigest,
+        }),
+      {
+        value: scope,
+        rotationId: rotation1,
+        credential: credential2,
+        expiry: 1_700_000_900_000,
+        sessionDigest: sessionA,
+      },
+    );
+    const secondPage = await newPage(context);
+    await secondPage.evaluate(
+      ({ value, rotationId, credential, expiry, sessionDigest }) =>
+        store.stageRenewalCandidate(value, {
+          rotationId,
+          credential,
+          expiresAt: expiry,
+          sessionDigest,
+        }),
+      {
+        value: scope,
+        rotationId: rotation2,
+        credential: credential4,
+        expiry: 1_700_000_900_000,
+        sessionDigest: sessionA,
+      },
+    );
+    await assert.rejects(
+      page.evaluate(
+        ({ value, rotationId, credential }) =>
+          store.installRenewalCandidate(value, {
+            rotationId,
+            credential,
+            credentialExpiresAt: 1_810_000_000_000,
+            graceExpiresAt: 1_700_000_900_000,
+          }),
+        { value: scope, rotationId: rotation1, credential: credential2 },
+      ),
+      /candidate_mismatch/u,
+    );
+    const installedBySecond = await secondPage.evaluate(
+      ({ value, rotationId, credential }) =>
+        store.installRenewalCandidate(value, {
+          rotationId,
+          credential,
+          credentialExpiresAt: 1_810_000_000_000,
+          graceExpiresAt: 1_700_000_900_000,
+        }),
+      { value: scope, rotationId: rotation2, credential: credential4 },
+    );
+    assert.equal(installedBySecond.credential, credential4);
+
+    // An expired slot with a still-current predecessor restarts renewal and
+    // is deleted. A slot that no longer matches either predecessor branch
+    // restarts recovery; the pure decision pins that branch.
+    await page.evaluate(
+      ({ value, rotationId, credential, expiry, sessionDigest }) =>
+        store.stageRenewalCandidate(value, {
+          rotationId,
+          credential,
+          expiresAt: expiry,
+          sessionDigest,
+        }),
+      {
+        value: scope,
+        rotationId: rotation1,
+        credential: credential2,
+        expiry: 1_700_000_000_000,
+        sessionDigest: sessionA,
+      },
+    );
+    const stale = await page.evaluate(
+      ({ value, sessionDigest }) =>
+        store.resolveCredentialMaintenance(value, {
+          now: 1_700_001_000_000,
+          sessionDigest,
+        }),
+      { value: scope, sessionDigest: sessionA },
+    );
+    assert.equal(stale.action, "restart_renewal");
+    assert.equal(
+      await page.evaluate((value) => store.readRenewalCandidate(value), scope),
+      null,
+    );
+    const orphaned = await page.evaluate(() =>
+      globalThis.planCredentialMaintenance({
+        now: 10,
+        sessionDigest: "S",
+        current: {
+          credential: "OTHER",
+          expiresAt: 100,
+        },
+        renewalSlot: {
+          rotationId: "R",
+          credential: "C2",
+          expiresAt: 20,
+          sessionDigest: "S",
+          predecessor: "C1",
+        },
+        recoverySlot: null,
+      }),
+    );
+    assert.equal(orphaned.action, "restart_recovery");
+
+    // Recovery candidates are durable, restartable, and installed atomically.
+    await page.evaluate(
+      ({ value, recoveryId, credential, expiry, sessionDigest }) =>
+        store.stageRecoveryCandidate(value, {
+          recoveryId,
+          credential,
+          expiresAt: expiry,
+          sessionDigest,
+        }),
+      {
+        value: scope,
+        recoveryId: e2ee.encodeBase64Url(new Uint8Array(16).fill(0x69)),
+        credential: credential2,
+        expiry: 1_700_001_600_000,
+        sessionDigest: sessionA,
+      },
+    );
+    const recoveryPlan = await page.evaluate(
+      ({ value, sessionDigest }) =>
+        store.resolveCredentialMaintenance(value, {
+          now: 1_700_001_000_000,
+          sessionDigest,
+        }),
+      { value: scope, sessionDigest: sessionA },
+    );
+    assert.equal(recoveryPlan.action, "recovery_confirm");
+    const recoverySwitched = await page.evaluate(
+      ({ value, sessionDigest }) =>
+        store.resolveCredentialMaintenance(value, {
+          now: 1_700_001_000_000,
+          sessionDigest,
+        }),
+      { value: scope, sessionDigest: sessionB },
+    );
+    assert.equal(recoverySwitched.action, "restart_recovery");
+    assert.equal(
+      await page.evaluate((value) => store.readRecoveryCandidate(value), scope),
+      null,
+    );
+
+    await page.evaluate(
+      ({ value, recoveryId, credential, expiry, sessionDigest }) =>
+        store.stageRecoveryCandidate(value, {
+          recoveryId,
+          credential,
+          expiresAt: expiry,
+          sessionDigest,
+        }),
+      {
+        value: scope,
+        recoveryId: e2ee.encodeBase64Url(new Uint8Array(16).fill(0x6a)),
+        credential: credential2,
+        expiry: 1_700_001_600_000,
+        sessionDigest: sessionA,
+      },
+    );
+    const recoveryInstall = await page.evaluate(
+      ({ value, recoveryId, credential }) =>
+        store.installRecoveryCandidate(value, {
+          recoveryId,
+          credential,
+          credentialExpiresAt: 1_820_000_000_000,
+          graceExpiresAt: 1_700_001_600_000,
+        }),
+      {
+        value: scope,
+        recoveryId: e2ee.encodeBase64Url(new Uint8Array(16).fill(0x6a)),
+        credential: credential2,
+      },
+    );
+    assert.equal(recoveryInstall.expiresAt, 1_820_000_000_000);
+    assert.equal(
+      await page.evaluate((value) => store.readRecoveryCandidate(value), scope),
+      null,
+    );
+    await assert.rejects(
+      page.evaluate(
+        ({ value, recoveryId, credential }) =>
+          store.installRecoveryCandidate(value, {
+            recoveryId,
+            credential,
+            credentialExpiresAt: 1_820_000_000_000,
+            graceExpiresAt: 1_700_001_600_000,
+          }),
+        {
+          value: scope,
+          recoveryId: e2ee.encodeBase64Url(new Uint8Array(16).fill(0x6a)),
+          credential: credential2,
+        },
+      ),
+      /candidate_mismatch/u,
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("requires a bound generation for every session continuation", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    await assert.rejects(
+      page.evaluate((value) => unboundStore.ensureDevice(value), scope),
+      /generation_required/u,
+    );
+    await page.evaluate((value) => store.ensureDevice(value), scope);
+    await assert.rejects(
+      page.evaluate(
+        ({ value, deviceId }) =>
+          unboundStore.acknowledgeRegistration(value, { deviceId }),
+        {
+          value: scope,
+          deviceId: (
+            await page.evaluate((value) => store.readDevice(value), scope)
+          ).deviceId,
+        },
+      ),
+      /generation_required/u,
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("keeps the Phase 5 planner database at version 1 with unchanged bytes", async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await newPage(context);
+    const scope = scopeFor(aliceHandle);
+    const plannerKey = `account:${aliceHandle}:planner`;
+    const beforeState = await page.evaluate(async (key) => {
+      const database = await new Promise((done, fail) => {
+        const request = indexedDB.open("tanikun-planner", 1);
+        request.onupgradeneeded = () => {
+          if (!request.result.objectStoreNames.contains("documents"))
+            request.result.createObjectStore("documents");
+        };
+        request.onsuccess = () => done(request.result);
+        request.onerror = () => fail(request.error);
+      });
+      await new Promise((done, fail) => {
+        const transaction = database.transaction("documents", "readwrite");
+        transaction.objectStore("documents").put(
+          {
+            storageVersion: 2,
+            bytes: new Uint8Array([1, 2, 3, 4]),
+          },
+          key,
+        );
+        transaction.addEventListener("complete", done, { once: true });
+        transaction.addEventListener("abort", () => fail(transaction.error), {
+          once: true,
+        });
+      });
+      database.close();
+      return { version: 1, key };
+    }, plannerKey);
+    await page.evaluate((value) => store.ensureDevice(value), scope);
+    const afterState = await page.evaluate(async (key) => {
+      const database = await new Promise((done, fail) => {
+        const request = indexedDB.open("tanikun-planner");
+        request.onsuccess = () => done(request.result);
+        request.onerror = () => fail(request.error);
+      });
+      const transaction = database.transaction("documents", "readonly");
+      const record = await new Promise((done, fail) => {
+        const request = transaction.objectStore("documents").get(key);
+        request.onsuccess = () => done(request.result);
+        request.onerror = () => fail(request.error);
+      });
+      const version = database.version;
+      database.close();
+      return {
+        version,
+        bytes: Array.from(record.bytes),
+        storageVersion: record.storageVersion,
+        names: (await indexedDB.databases()).map((entry) => entry.name),
+      };
+    }, plannerKey);
+    assert.equal(afterState.version, beforeState.version);
+    assert.deepEqual(afterState.bytes, [1, 2, 3, 4]);
+    assert.equal(afterState.storageVersion, 2);
+    assert.ok(afterState.names.includes("tanikun-planner"));
+    assert.ok(afterState.names.includes("tanikun-e2ee"));
+  } finally {
+    await context.close();
   }
 });

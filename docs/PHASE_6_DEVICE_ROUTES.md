@@ -19,28 +19,55 @@ Phase 6 device gate:
 | `AUTH_RATE_LIMIT_KEY` | 32-byte key    | canonical base64url, as in Phase 5                              |
 | `DEV_AUTH`            | absent         | dev-bearer configuration is never combined with session devices |
 
-A missing, unknown, or conflicting value returns the same `404 not_found` as
-an unknown route, before Origin, session, route validation, or D1 access. The
-default, preview, and production Wrangler configurations never carry the gate;
+A missing, unknown, or conflicting value keeps the device namespace closed. The
+API router does not dispatch a disabled device path to the device handler: the
+path takes the active mode's ordinary unknown-route path, so its status, body,
+headers, Origin handling, and CORS behavior are byte-identical to any other
+unknown route. In session mode a wrong Origin is therefore `403
+origin_forbidden`, exactly as for an unknown path, and in dev-bearer mode the
+ordinary CORS headers are applied. The default, preview, and production
+Wrangler configurations never carry the gate;
 `scripts/check-deployment-config.mjs` rejects it in every config section and
 `tests/integration/deployment-config.test.mjs` verifies the rejection.
 
+> Amendment (#207, round 1): the earlier "404 before Origin" reading of the
+> Phase 6 deployment-gate row is superseded for this namespace. The gate stays
+> fail-closed, but indistinguishability is defined against the active mode's
+> unknown-route response, because a closed device path must not reveal that the
+> namespace exists by skipping the mode's normal Origin and CORS behavior.
+
+For local manual development, the gate is still an explicit operator step:
+
+```sh
+pnpm exec wrangler dev --local --config wrangler.jsonc \
+  --var AUTH_MODE:session --var APP_ENV:local \
+  --var AUTH_ORIGIN:https://localhost:4300 --var RP_ID:localhost \
+  --var AUTH_RATE_LIMIT_KEY:<32-byte-base64url-key> \
+  --var PHASE6_DEVICE_GATE:enabled
+```
+
 ## Rejection order
 
-The device routes follow the Phase 5 order, with the gate first:
+The device routes follow the Phase 5 order. A disabled namespace never enters
+this list; it is the mode's unknown-route path. For an enabled namespace:
 
-1. Phase 6 device gate: `404`.
-2. Exact Origin and `Sec-Fetch-Site`: `403`.
-3. Route existence: `404`.
-4. Method: `405` with `Allow`.
-5. Session: `401`; an `Authorization` header is `400`.
-6. CSRF on every state-changing route: `403`.
-7. Recent auth on the recovery and recovery-key routes: `403`.
-8. Document ownership, then a foreign or missing device: `404`.
-9. Media type and body, then the fixed-window rate buckets: `415`, `413`,
-   `400`, `429`.
-10. Device credential policy, then the operation: `403`, `401`, `409`, `200`.
+1. Exact Origin and `Sec-Fetch-Site`: `403`.
+2. Route existence: `404`.
+3. Method: `405` with `Allow`.
+4. Session: `401`; an `Authorization` header is `400`.
+5. CSRF on every state-changing route: `403`.
+6. Recent auth on the recovery and recovery-key routes: `403`.
+7. Document ownership, then a foreign or missing device: `404`.
+8. Media type, body syntax, and canonical request-shape validation: `415`,
+   `413`, `400`.
+9. Fixed-window rate buckets: `429`.
+10. Credential policy, state, window, session binding, signature, and the
+    operation: `403`, `401`, `409`, `200`.
 11. Storage or unexpected failure: redacted `503`.
+
+Request shape and canonical field values are validated before the rate bucket;
+state, window, session binding, and signature checks stay after it, matching
+the Phase 5 order.
 
 A missing and a foreign document or device are indistinguishable `404`.
 Recovery options, verify, and confirm are the only routes exempt from
@@ -101,6 +128,9 @@ POST /api/v1/sync/documents/{id}/devices
 }
 ```
 
+`registration_recovery` is required for a new row and optional for an
+authenticated completion acknowledgement on an existing row.
+
 A new row is created `pending` and the response adds a one-time
 `credential`:
 
@@ -116,7 +146,9 @@ A new row is created `pending` and the response adds a one-time
   stored identifiers.
 - Re-registering the same `(device_id, public_key)` with the current,
   unexpired credential returns `200` and never re-issues. The response omits
-  `credential`.
+  `credential`. This is also the authenticated completion acknowledgement: it
+  proves the credential is installed and clears the retained bootstrap digest on
+  a pending row, so the bootstrap proof is not left usable after installation.
 - Re-registering with the body's bootstrap `registration_recovery` while the
   row is still `pending` and never approved issues one replacement credential,
   then clears the stored digest. A second presentation is
@@ -133,6 +165,11 @@ A new row is created `pending` and the response adds a one-time
   pending row, and activation and key retrieval require a fresh approved grant
   owned by #209. A same-account profile without the credential, the bootstrap
   secret, or the recovery key cannot act as that device.
+- If the local bootstrap proof is gone while the server row is still `pending`
+  with a different digest, `prepareRegistration` necessarily creates a fresh
+  proof the server will refuse. That is an unrecoverable registration attempt:
+  the browser must create a new pending device, not silently reuse the old row
+  or assume the proof still matches.
 
 ## Two-phase credential renewal
 
@@ -158,10 +195,18 @@ compare-and-sets the candidate digest, the session digest, and both revisions,
 installs the credential, keeps the predecessor for ten minutes, and resets the
 expiry. An exact committed retry returns `200` with either the installed
 candidate or the matching grace predecessor. The grace predecessor authorizes
-only that exact read-back: it is `409 credential_rotation_stale` for a
-different candidate and `403 device_session_invalid` on every other route. A
-stale, expired, superseded, or different-session candidate is `409
-credential_rotation_stale`.
+only that exact read-back: any other request with it is `403
+device_session_invalid`. A stale, expired, superseded, or different-session
+candidate presented with the current credential is `409
+credential_rotation_stale`. The confirm response adds the server-derived
+`grace_expires_at`, so the browser installs the one-year credential lifetime and
+the ten-minute grace deadline instead of the candidate's staging expiry.
+
+> Amendment (#207, round 1): a renewal options call more than 30 days before
+> `credential_expires_at` returns `409 credential_rotation_stale`. The Phase 6
+> error table defines that code for confirm; the route reuses it for the
+> pre-window refusal until the contract adds a dedicated code. An expired
+> credential remains `403 device_session_invalid`.
 
 ## Two-phase ECDSA recovery
 
@@ -189,9 +234,9 @@ consumes it.
 
 `POST .../recovery/confirm` (recent auth, no device header) takes
 `{ "recovery_id": "...", "credential": "..." }` and installs the candidate
-with the same revision and session compare-and-set as renewal. An exact
-committed retry returns `200`; a delayed or superseded confirm returns `409
-credential_rotation_stale`. A newer credential or recovery-key revision
+with the same revision, session, and recent-auth compare-and-set as renewal.
+The response adds `grace_expires_at`. An exact committed retry returns `200`; a
+delayed or superseded confirm returns `409 credential_rotation_stale`. A newer credential or recovery-key revision
 invalidates every older challenge and candidate, so the first of a renewal and
 a recovery wins and the loser restarts.
 
@@ -243,23 +288,40 @@ no UI and no payload encryption.
   `account:<handle>:planner` key and not the Phase 5 sync key.
 - The device key is an ECDH P-256 private `CryptoKey` with `deriveKey` and
   `deriveBits` usages. The recovery key is an ECDSA P-256 private `CryptoKey`
-  with the `sign` usage. Both persisted private keys are non-extractable.
-  Generation exports the public point once and re-imports the private scalar as
-  a non-extractable key; no code path returns, logs, or serializes it.
+  with the `sign` usage. Both keypairs are generated with
+  `extractable: false`; Web Crypto still exports the public point, and the
+  persisted private `CryptoKey` is used directly. No code path exports, returns,
+  logs, or serializes the private scalar.
 - The device identifier is the canonical base64url SHA-256 of
   `encodeDeviceIdPreimage` from `packages/sync-contract/e2ee.mjs`.
-- The store persists the account-scoped credential and the pending renewal
-  candidate. `prepareRegistration` writes the bootstrap recovery secret before
-  the request; `completeRegistration` installs the credential and deletes that
-  secret in one transaction.
+- The store persists the account-scoped credential and the durable renewal and
+  recovery slots. `prepareRegistration` creates the keypair and the bootstrap
+  recovery secret under one lock before the request; `completeRegistration`
+  installs the credential and retains the bootstrap proof through the durable
+  write. `acknowledgeRegistration` deletes the local proof only after the
+  authenticated completion acknowledgement succeeds. Installation writes the
+  one-year `credential_expires_at` and the server's `grace_expires_at`, and a
+  recovery installation updates the credential and removes its staged record in
+  one transaction.
+- `resolveCredentialMaintenance` implements the contract's restart branch over
+  the durable slots: `installed_read_back`, `grace_read_back`,
+  `complete_pending`, `recovery_confirm`, or a fenced discard plus
+  `restart_renewal`/`restart_recovery`. A re-sign-in (different session digest)
+  never reuses an old candidate, and a second tab that replaces the slot makes
+  an older confirm fail `candidate_mismatch` instead of installing the wrong
+  candidate.
 - Key creation takes the per-device Web Lock
   `tanikun-e2ee-device:<scope>` and falls back to an IndexedDB `add` when Web
   Locks are unavailable, so concurrent tabs of one account create exactly one
-  identity. Candidate writes take
+  identity and one bootstrap proof. Candidate writes take
   `tanikun-e2ee-credential:<scope>`.
-- Every write accepts a caller `fence` (the account generation check) and runs
-  it before the commit. A sign-in switch therefore aborts a registration or
-  candidate continuation instead of adopting it.
+- Every session continuation takes the shared Phase 5 auth mutation lock
+  `tanikun-auth-v1` (the same lock `auth-state.js` and `sync-coordinator.js`
+  use) and requires a bound `fence`. The fence is checked inside the lock before
+  the operation and again before the lock is released, so an account switch
+  cannot interleave with the IndexedDB commit. A missing fence is
+  `generation_required`; a stale generation aborts without adopting the
+  continuation.
 - Cleared storage or a new browser profile has a new partition, so it creates a
   new pending device with a new key. A registered device is never silently
   replaced; the old server row stays until a later explicit revocation (#210).
@@ -276,15 +338,23 @@ just lint
 ```
 
 The Worker/D1 suite covers ownership, pending-by-default registration,
-idempotency without re-issue, the lost-response bootstrap reissue,
-`device_key_conflict`, the ten-device cap, `429` with `Retry-After`, the closed
-gate, foreign and missing `404`, a revoked profile presenting another device's
-identity, both two-phase flows including the grace committed read-back and
-misuse refusal, real P-256 ECDSA signatures, replay, concurrent verify, cross-
-account refusal, candidate expiry, race resolution, and recovery-key
-replacement. The Chromium suite covers key generation, identifier derivation,
-non-extractability, persistence across reload, account switching, single
-creation across tabs, generation fencing, and a new browser profile.
+idempotency without re-issue, the lost-response bootstrap reissue and its
+authenticated completion acknowledgement, `device_key_conflict`, the ten-device
+cap, every rate bucket with `Retry-After`, the disabled namespace matching an
+unknown route in session, dev-bearer, and default modes and across Origin
+values, foreign and missing `404`, a revoked profile presenting another
+device's identity, both two-phase flows including the grace committed read-back,
+grace misuse `403`, real P-256 ECDSA signatures, replay, concurrent verify,
+concurrent duplicate confirms and recovery-key retries, staging-time samples,
+revision-change staging guards, live-session and recent-auth mutation guards,
+cross-account refusal, candidate expiry, race resolution, and recovery-key
+replacement. The Chromium suite covers non-extractable key generation,
+identifier derivation, persistence across reload, account switching, single
+creation across tabs, shared-auth-lock serialization with an in-flight switch,
+generation fencing, concurrent registration with one bootstrap proof, the
+retained proof and acknowledgement, installed credential expiry, atomic recovery
+installation, the restart decision branches, a second tab replacing a candidate,
+and the unchanged `tanikun-planner` database.
 
 ## Deferred
 

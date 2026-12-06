@@ -2,11 +2,11 @@
  * Phase 6 device identity and E2EE local store (#207).
  *
  * One account, one browser profile, and one planner document get one ECDH
- * P-256 device key and one ECDSA P-256 recovery key. The persisted private
- * keys are non-extractable `CryptoKey` objects: IndexedDB stores them through
- * structured clone, and script can only use them through `crypto.subtle`.
- * Only the public P-256 point and the derived device identifier ever leave
- * this module.
+ * P-256 device key and one ECDSA P-256 recovery key. Both keypairs are
+ * generated non-extractable; the public point is exported and the private
+ * `CryptoKey` objects are persisted directly through structured clone. Only
+ * the public P-256 point and the derived device identifier ever leave this
+ * module.
  *
  * Storage is a separate database, `tanikun-e2ee`, so it never reuses the Phase
  * 5 `tanikun-planner` account key scope. Records are keyed by account handle,
@@ -15,10 +15,13 @@
  * becomes a new pending device rather than silently replacing a registered
  * one.
  *
- * Counting tabs of the same account use the Web Locks API, and every write
- * takes a caller-supplied `fence` callback (the account generation check) both
- * before and after the commit. A stale continuation throws before it can
- * write, so a sign-in switch cannot adopt or overwrite the wrong scope.
+ * Every session continuation takes the shared Phase 5 auth mutation lock
+ * (`tanikun-auth-v1`, the same lock `auth-state.js` and `sync-coordinator.js`
+ * use), rechecks the caller's account-generation fence inside that lock, and
+ * commits its IndexedDB transaction before releasing it. An account switch
+ * therefore cannot interleave with a device write, and a stale continuation
+ * throws instead of adopting or overwriting the wrong scope. Concurrent tabs of
+ * one account create the keypair and the bootstrap recovery proof exactly once.
  *
  * This module does no payload encryption, no key-state initialization, and no
  * pairing. It never logs, serializes, or returns private key material.
@@ -34,6 +37,11 @@ import {
 
 export const E2EE_DEVICE_DATABASE = "tanikun-e2ee";
 export const E2EE_DEVICE_VERSION = 1;
+
+// The Phase 5 auth mutation lock. Sign-in, sign-out, and account switch take
+// this lock before writing a new generation; every device session write takes
+// it while it checks the generation and commits.
+export const AUTH_MUTATION_LOCK = "tanikun-auth-v1";
 
 // Layout from docs/PHASE_6.md. #207 writes `keys`, `credentials`, `recoveries`,
 // `recovery_keys`, and `recovery`; the other stores stay empty until #208 and
@@ -101,6 +109,12 @@ function normalizeOrigin(value) {
   return url.origin;
 }
 
+function requireProfile(value) {
+  if (typeof value !== "string" || !PROFILE.test(value))
+    throw new DeviceKeyError("invalid_scope");
+  return value;
+}
+
 function requireScope(scope, profileId) {
   if (!isRecord(scope)) throw new DeviceKeyError("invalid_scope");
   if (
@@ -112,14 +126,8 @@ function requireScope(scope, profileId) {
     accountHandle: requireHandle(scope.accountHandle),
     apiOrigin: normalizeOrigin(scope.apiOrigin),
     documentId: scope.documentId,
-    profileId: requireHandleScopeProfile(scope.profileId ?? profileId),
+    profileId: requireProfile(scope.profileId ?? profileId),
   };
-}
-
-function requireHandleScopeProfile(value) {
-  if (typeof value !== "string" || !PROFILE.test(value))
-    throw new DeviceKeyError("invalid_scope");
-  return value;
 }
 
 function scopeKey(scope) {
@@ -167,6 +175,16 @@ function requireBytes(value, length, code) {
   }
 }
 
+function requireToken(value, code) {
+  if (typeof value !== "string") throw new DeviceKeyError(code);
+  try {
+    decodeBase64Url(value, 32, code);
+  } catch {
+    throw new DeviceKeyError(code);
+  }
+  return value;
+}
+
 function requireTimestamp(value, code = "invalid_record") {
   if (!Number.isSafeInteger(value) || value < 0) throw new DeviceKeyError(code);
   return value;
@@ -200,14 +218,30 @@ function transactionDone(transaction) {
   });
 }
 
-async function checkFence(fence) {
-  if (typeof fence === "function") await fence();
-}
-
 function withLock(locks, name, operation) {
   if (locks?.request)
     return locks.request(name, { mode: "exclusive" }, operation);
   return operation();
+}
+
+async function checkFence(fence) {
+  await fence();
+}
+
+// Every session continuation is bound to the caller's account generation via
+// the fence, and serialized with sign-in and sign-out on the shared auth lock.
+// The fence runs before the operation and again immediately before the lock is
+// released. A switch cannot commit in between because it needs the same lock.
+function withAuthMutation(locks, authLock, fence, operation) {
+  const run = async () => {
+    await checkFence(fence);
+    const result = await operation();
+    await checkFence(fence);
+    return result;
+  };
+  if (locks?.request)
+    return locks.request(authLock, { mode: "exclusive" }, run);
+  return run();
 }
 
 function randomBytes(cryptoProvider, length) {
@@ -218,27 +252,20 @@ function randomBytes(cryptoProvider, length) {
   return bytes;
 }
 
-// Generate a P-256 private key that cannot be exported. The pair is created
-// extractable only long enough to export the public point once; the persisted
-// private key is a fresh non-extractable import and the original pair is
-// dropped. No code path returns, logs, or serializes the private JWK.
-async function generateKeypair(
-  cryptoProvider,
-  algorithm,
-  pairUsages,
-  privateUsages,
-) {
+// Generate a non-extractable P-256 keypair. A generated asymmetric pair keeps
+// an exportable public key even when the pair is non-extractable, so the public
+// point can be exported without ever materializing the private scalar. The
+// persisted private `CryptoKey` is the generated key itself.
+async function generateKeypair(cryptoProvider, algorithm, usages) {
   let pair;
   let publicJwk;
-  let privateJwk;
   try {
     pair = await cryptoProvider.subtle.generateKey(
       { name: algorithm, namedCurve: "P-256" },
-      true,
-      [...pairUsages],
+      false,
+      [...usages],
     );
     publicJwk = await cryptoProvider.subtle.exportKey("jwk", pair.publicKey);
-    privateJwk = await cryptoProvider.subtle.exportKey("jwk", pair.privateKey);
   } catch {
     throw new DeviceKeyError("crypto_unavailable");
   }
@@ -247,25 +274,7 @@ async function generateKeypair(
     x: publicJwk.x,
     y: publicJwk.y,
   });
-  let privateKey;
-  try {
-    privateKey = await cryptoProvider.subtle.importKey(
-      "jwk",
-      {
-        kty: "EC",
-        crv: "P-256",
-        x: publicKey.x,
-        y: publicKey.y,
-        d: privateJwk.d,
-      },
-      { name: algorithm, namedCurve: "P-256" },
-      false,
-      [...privateUsages],
-    );
-  } catch {
-    throw new DeviceKeyError("crypto_unavailable");
-  }
-  return { publicKey, privateKey };
+  return { publicKey, privateKey: pair.privateKey };
 }
 
 async function deriveDeviceId(cryptoProvider, publicKey) {
@@ -330,23 +339,37 @@ function validateCredentialRecord(value) {
   const record = {
     version: CREDENTIAL_RECORD_VERSION,
     deviceId: requireHandle(value.deviceId, "invalid_device_id"),
-    credential: encodeBase64Url(
-      requireBytes(value.credential, 32, "invalid_credential"),
-    ),
+    credential: requireToken(value.credential, "invalid_credential"),
     expiresAt: requireTimestamp(value.expiresAt),
   };
-  if (value.graceCredential !== undefined) {
-    record.graceCredential = encodeBase64Url(
-      requireBytes(value.graceCredential, 32, "invalid_credential"),
+  if (
+    value.graceCredential !== undefined ||
+    value.graceExpiresAt !== undefined
+  ) {
+    record.graceCredential = requireToken(
+      value.graceCredential,
+      "invalid_credential",
     );
     record.graceExpiresAt = requireTimestamp(value.graceExpiresAt);
   }
-  if (value.rotationId !== undefined) {
+  const hasCandidate =
+    value.rotationId !== undefined ||
+    value.candidate !== undefined ||
+    value.candidateExpiresAt !== undefined ||
+    value.candidateSessionDigest !== undefined ||
+    value.candidatePredecessor !== undefined;
+  if (hasCandidate) {
     record.rotationId = encodeBase64Url(requireRotationId(value.rotationId));
-    record.candidate = encodeBase64Url(
-      requireBytes(value.candidate, 32, "invalid_credential"),
-    );
+    record.candidate = requireToken(value.candidate, "invalid_credential");
     record.candidateExpiresAt = requireTimestamp(value.candidateExpiresAt);
+    record.candidateSessionDigest = requireToken(
+      value.candidateSessionDigest,
+      "invalid_session",
+    );
+    record.candidatePredecessor = requireToken(
+      value.candidatePredecessor,
+      "invalid_credential",
+    );
   }
   return record;
 }
@@ -356,15 +379,18 @@ function validateCandidateRecord(value) {
   if (!isRecord(value)) throw new DeviceKeyError("invalid_record");
   if (value.version !== CREDENTIAL_RECORD_VERSION)
     throw new DeviceKeyError("invalid_record");
-  return {
+  const record = {
     version: CREDENTIAL_RECORD_VERSION,
     deviceId: requireHandle(value.deviceId, "invalid_device_id"),
     recoveryId: encodeBase64Url(requireRotationId(value.recoveryId)),
-    credential: encodeBase64Url(
-      requireBytes(value.credential, 32, "invalid_credential"),
-    ),
+    credential: requireToken(value.credential, "invalid_credential"),
     expiresAt: requireTimestamp(value.expiresAt),
+    sessionDigest: requireToken(value.sessionDigest, "invalid_session"),
   };
+  if (value.predecessor !== undefined) {
+    record.predecessor = requireToken(value.predecessor, "invalid_credential");
+  }
+  return record;
 }
 
 function openDatabase(indexedDBProvider) {
@@ -400,18 +426,70 @@ function openDatabase(indexedDBProvider) {
   });
 }
 
+// Pure restart decision from docs/PHASE_6.md: a committed candidate proves
+// success through an authenticated read; the matching grace predecessor may
+// perform the exact read-back; a still-current predecessor may complete the
+// pending mutation; a different session or a dead slot drops the slot and
+// restarts. The caller owns the HTTP sends; this module owns the durable slot.
+export function planCredentialMaintenance({
+  now,
+  sessionDigest,
+  current = null,
+  renewalSlot = null,
+  recoverySlot = null,
+}) {
+  if (renewalSlot !== null) {
+    if (renewalSlot.sessionDigest !== sessionDigest)
+      return { action: "restart_renewal", discard: "renewal" };
+    if (renewalSlot.expiresAt <= now) {
+      if (current !== null && current.credential === renewalSlot.predecessor)
+        return { action: "restart_renewal", discard: "renewal" };
+      return { action: "restart_recovery", discard: "renewal" };
+    }
+    if (current !== null && current.credential === renewalSlot.credential)
+      return { action: "installed_read_back", discard: "renewal" };
+    if (current !== null && current.credential === renewalSlot.predecessor)
+      return { action: "complete_pending" };
+    if (
+      current !== null &&
+      current.graceCredential === renewalSlot.predecessor &&
+      current.graceExpiresAt > now
+    )
+      return { action: "grace_read_back" };
+    return { action: "restart_recovery", discard: "renewal" };
+  }
+  if (recoverySlot !== null) {
+    if (
+      recoverySlot.sessionDigest !== sessionDigest ||
+      recoverySlot.expiresAt <= now
+    )
+      return { action: "restart_recovery", discard: "recovery" };
+    return { action: "recovery_confirm" };
+  }
+  return { action: "none" };
+}
+
 export function createDeviceKeyStore({
   indexedDB: indexedDBProvider = globalThis.indexedDB,
   crypto: cryptoProvider = globalThis.crypto,
   locks = globalThis.navigator?.locks,
+  authLock = AUTH_MUTATION_LOCK,
   profileId = "default",
   now = Date.now,
+  fence: defaultFence = null,
 } = {}) {
   if (!indexedDBProvider) throw new DeviceKeyError("unavailable");
   if (!cryptoProvider?.subtle) throw new DeviceKeyError("crypto_unavailable");
-  requireHandleScopeProfile(profileId);
+  requireProfile(profileId);
   let opening;
   let closed = false;
+
+  function requireFence(fence) {
+    const checked = fence ?? defaultFence;
+    if (typeof checked !== "function")
+      throw new DeviceKeyError("generation_required");
+    return checked;
+  }
 
   function open() {
     if (closed) return Promise.reject(new DeviceKeyError("closed"));
@@ -465,10 +543,10 @@ export function createDeviceKeyStore({
   }
 
   // A new keypair means a new pending device. The same transaction drops the
-  // old scope's credential, candidate, and bootstrap records so a partially
-  // cleared profile never presents a registered device's credential beside a
-  // new public key. The server row is never replaced: the new key registers as
-  // its own pending device.
+  // old scope's credential, candidate, recovery-key, and bootstrap records so
+  // a partially cleared profile never presents a registered device's
+  // credential beside a new public key. The server row is never replaced: the
+  // new key registers as its own pending device.
   async function createKeyRecord(scope, record) {
     const database = await open();
     const key = scopeKey(scope);
@@ -501,59 +579,82 @@ export function createDeviceKeyStore({
     });
   }
 
-  async function ensureDevice(scopeInput, { fence } = {}) {
-    const scope = requireScope(scopeInput, profileId);
-    return withLock(locks, deviceLockName(scope), async () => {
-      await checkFence(fence);
-      const existing = await readKeyRecord(scope);
-      if (existing !== null) {
-        const expected = await deriveDeviceId(
-          cryptoProvider,
-          existing.publicKey,
-        );
-        if (expected !== existing.deviceId)
-          throw new DeviceKeyError("invalid_record");
-        return { ...publicIdentity(existing), created: false };
-      }
-      const deviceKeys = await generateKeypair(
-        cryptoProvider,
-        "ECDH",
-        ["deriveKey", "deriveBits"],
-        ["deriveKey", "deriveBits"],
-      );
-      const recoveryKeys = await generateKeypair(
-        cryptoProvider,
-        "ECDSA",
-        ["sign", "verify"],
-        ["sign"],
-      );
-      const deviceId = await deriveDeviceId(
-        cryptoProvider,
-        deviceKeys.publicKey,
-      );
-      const record = {
-        version: DEVICE_RECORD_VERSION,
-        deviceId,
-        publicKey: deviceKeys.publicKey,
-        recoveryPublicKey: recoveryKeys.publicKey,
-        devicePrivateKey: deviceKeys.privateKey,
-        recoveryPrivateKey: recoveryKeys.privateKey,
+  async function readRegistrationRecoveryLocked(scope) {
+    const value = await readStore("recovery", scopeKey(scope));
+    if (value === undefined || value === null) return null;
+    if (!isRecord(value)) throw new DeviceKeyError("invalid_record");
+    return {
+      secret: requireToken(value.secret, "invalid_recovery_secret"),
+      createdAt: requireTimestamp(value.createdAt),
+    };
+  }
+
+  async function ensureDeviceLocked(scope) {
+    const existing = await readKeyRecord(scope);
+    if (existing !== null) {
+      const expected = await deriveDeviceId(cryptoProvider, existing.publicKey);
+      if (expected !== existing.deviceId)
+        throw new DeviceKeyError("invalid_record");
+      return { ...publicIdentity(existing), created: false };
+    }
+    const deviceKeys = await generateKeypair(cryptoProvider, "ECDH", [
+      "deriveKey",
+      "deriveBits",
+    ]);
+    const recoveryKeys = await generateKeypair(cryptoProvider, "ECDSA", [
+      "sign",
+      "verify",
+    ]);
+    const deviceId = await deriveDeviceId(cryptoProvider, deviceKeys.publicKey);
+    const record = {
+      version: DEVICE_RECORD_VERSION,
+      deviceId,
+      publicKey: deviceKeys.publicKey,
+      recoveryPublicKey: recoveryKeys.publicKey,
+      devicePrivateKey: deviceKeys.privateKey,
+      recoveryPrivateKey: recoveryKeys.privateKey,
+      createdAt: now(),
+    };
+    requireTimestamp(record.createdAt);
+    try {
+      await createKeyRecord(scope, record);
+    } catch (error) {
+      // Without Web Locks, a concurrent tab can win the `add`. Adopt the
+      // winner instead of generating a second device identity.
+      const winner = await readKeyRecord(scope);
+      if (error?.name !== "ConstraintError" || winner === null) throw error;
+      return { ...publicIdentity(winner), created: false };
+    }
+    return { ...publicIdentity(record), created: true };
+  }
+
+  async function ensureDeviceLockedWithBootstrap(scope) {
+    const device = await ensureDeviceLocked(scope);
+    let recovery = await readRegistrationRecoveryLocked(scope);
+    if (recovery === null) {
+      recovery = {
+        secret: encodeBase64Url(randomBytes(cryptoProvider, 32)),
         createdAt: now(),
       };
-      requireTimestamp(record.createdAt);
-      await checkFence(fence);
-      try {
-        await createKeyRecord(scope, record);
-      } catch (error) {
-        // Without Web Locks, a concurrent tab can win the `add`. Adopt the
-        // winner instead of generating a second device identity.
-        const winner = await readKeyRecord(scope);
-        if (error?.name !== "ConstraintError" || winner === null) throw error;
-        return { ...publicIdentity(winner), created: false };
-      }
-      await checkFence(fence);
-      return { ...publicIdentity(record), created: true };
-    });
+      await writeStore("recovery", scopeKey(scope), recovery);
+    }
+    return { ...device, registrationRecovery: recovery.secret };
+  }
+
+  async function credentialLocked(scope, operation) {
+    return withLock(locks, credentialLockName(scope), operation);
+  }
+
+  async function deviceLocked(scope, operation) {
+    return withLock(locks, deviceLockName(scope), operation);
+  }
+
+  async function ensureDevice(scopeInput, options = {}) {
+    const scope = requireScope(scopeInput, profileId);
+    const fence = requireFence(options.fence);
+    return withAuthMutation(locks, authLock, fence, () =>
+      deviceLocked(scope, () => ensureDeviceLocked(scope)),
+    );
   }
 
   async function readDevice(scopeInput) {
@@ -571,44 +672,40 @@ export function createDeviceKeyStore({
   async function signRecoveryChallenge(
     scopeInput,
     { accountHandle, deviceId, challenge },
-    { fence } = {},
+    options = {},
   ) {
     const scope = requireScope(scopeInput, profileId);
+    const fence = requireFence(options.fence);
     const handle = requireHandle(accountHandle);
     if (handle !== scope.accountHandle)
       throw new DeviceKeyError("invalid_account_handle");
     requireDeviceId(deviceId);
     const challengeBytes = requireBytes(challenge, 32, "invalid_challenge");
-    return withLock(locks, credentialLockName(scope), async () => {
-      await checkFence(fence);
-      const record = await readKeyRecordOrThrow(scope);
-      if (record.deviceId !== deviceId)
-        throw new DeviceKeyError("invalid_device_id");
-      let preimage;
-      try {
-        preimage = encodeDeviceRecoveryPreimage({
-          account_handle: handle,
-          device_id: deviceId,
-          challenge: encodeBase64Url(challengeBytes),
-        });
-      } catch {
-        throw new DeviceKeyError("invalid_challenge");
-      }
-      let signature;
-      try {
-        signature = await cryptoProvider.subtle.sign(
-          { name: "ECDSA", hash: "SHA-256" },
-          record.recoveryPrivateKey,
-          preimage,
-        );
-      } catch {
-        throw new DeviceKeyError("crypto_unavailable");
-      }
-      const bytes = new Uint8Array(signature);
-      if (bytes.length !== 64) throw new DeviceKeyError("invalid_signature");
-      await checkFence(fence);
-      return { signature: encodeBase64Url(bytes) };
+    const preimage = encodeDeviceRecoveryPreimage({
+      account_handle: handle,
+      device_id: deviceId,
+      challenge: encodeBase64Url(challengeBytes),
     });
+    return withAuthMutation(locks, authLock, fence, () =>
+      credentialLocked(scope, async () => {
+        const record = await readKeyRecordOrThrow(scope);
+        if (record.deviceId !== deviceId)
+          throw new DeviceKeyError("invalid_device_id");
+        let signature;
+        try {
+          signature = await cryptoProvider.subtle.sign(
+            { name: "ECDSA", hash: "SHA-256" },
+            record.recoveryPrivateKey,
+            preimage,
+          );
+        } catch {
+          throw new DeviceKeyError("crypto_unavailable");
+        }
+        const bytes = new Uint8Array(signature);
+        if (bytes.length !== 64) throw new DeviceKeyError("invalid_signature");
+        return { signature: encodeBase64Url(bytes) };
+      }),
+    );
   }
 
   async function readCredential(scopeInput) {
@@ -618,52 +715,58 @@ export function createDeviceKeyStore({
     );
   }
 
-  async function writeCredential(scopeInput, record, { fence } = {}) {
+  async function writeCredential(scopeInput, record, options = {}) {
     const scope = requireScope(scopeInput, profileId);
+    const fence = requireFence(options.fence);
     const checked = validateCredentialRecord(record);
     if (checked === null) throw new DeviceKeyError("invalid_credential");
-    return withLock(locks, credentialLockName(scope), async () => {
-      await checkFence(fence);
-      await writeStore("credentials", scopeKey(scope), checked);
-      await checkFence(fence);
-      return { ...checked };
-    });
+    return withAuthMutation(locks, authLock, fence, () =>
+      credentialLocked(scope, async () => {
+        await writeStore("credentials", scopeKey(scope), checked);
+        return { ...checked };
+      }),
+    );
   }
 
-  // A candidate is persisted before its confirm request, fenced by the
-  // per-device lock. The installed candidate never extends the predecessor's
-  // authority; the caller keeps the grace fields explicit.
+  // A candidate is persisted durably before its confirm request. The slot
+  // carries the staging expiry, the bound session, and the predecessor it was
+  // staged against; the installed lifetime only arrives with the confirm
+  // response.
   async function stageRenewalCandidate(
     scopeInput,
-    { rotationId, credential, expiresAt },
-    { fence } = {},
+    { rotationId, credential, expiresAt, sessionDigest },
+    options = {},
   ) {
     const scope = requireScope(scopeInput, profileId);
+    const fence = requireFence(options.fence);
     const checkedRotationId = encodeBase64Url(requireRotationId(rotationId));
-    const checkedCredential = encodeBase64Url(
-      requireBytes(credential, 32, "invalid_credential"),
-    );
+    const checkedCredential = requireToken(credential, "invalid_credential");
     const checkedExpiry = requireTimestamp(expiresAt);
-    return withLock(locks, credentialLockName(scope), async () => {
-      await checkFence(fence);
-      const current = validateCredentialRecord(
-        await readStore("credentials", scopeKey(scope)),
-      );
-      if (current === null) throw new DeviceKeyError("credential_missing");
-      const next = {
-        ...current,
-        rotationId: checkedRotationId,
-        candidate: checkedCredential,
-        candidateExpiresAt: checkedExpiry,
-      };
-      await writeStore("credentials", scopeKey(scope), next);
-      await checkFence(fence);
-      return {
-        rotationId: checkedRotationId,
-        candidate: checkedCredential,
-        candidateExpiresAt: checkedExpiry,
-      };
-    });
+    const checkedSession = requireToken(sessionDigest, "invalid_session");
+    return withAuthMutation(locks, authLock, fence, () =>
+      credentialLocked(scope, async () => {
+        const current = validateCredentialRecord(
+          await readStore("credentials", scopeKey(scope)),
+        );
+        if (current === null) throw new DeviceKeyError("credential_missing");
+        const next = {
+          ...current,
+          rotationId: checkedRotationId,
+          candidate: checkedCredential,
+          candidateExpiresAt: checkedExpiry,
+          candidateSessionDigest: checkedSession,
+          candidatePredecessor: current.credential,
+        };
+        await writeStore("credentials", scopeKey(scope), next);
+        return {
+          rotationId: checkedRotationId,
+          candidate: checkedCredential,
+          candidateExpiresAt: checkedExpiry,
+          sessionDigest: checkedSession,
+          predecessor: current.credential,
+        };
+      }),
+    );
   }
 
   async function readRenewalCandidate(scopeInput) {
@@ -674,52 +777,82 @@ export function createDeviceKeyStore({
       rotationId: current.rotationId,
       candidate: current.candidate,
       candidateExpiresAt: current.candidateExpiresAt,
+      sessionDigest: current.candidateSessionDigest,
+      predecessor: current.candidatePredecessor,
     };
   }
 
+  // Install the confirmed candidate. The caller must present the exact
+  // operation identity and the credential lifetime from the confirm response;
+  // the staging expiry is never promoted to the installed credential. The
+  // record write clears the candidate fields atomically.
   async function installRenewalCandidate(
     scopeInput,
-    { graceExpiresAt },
-    { fence } = {},
+    confirmation,
+    options = {},
   ) {
     const scope = requireScope(scopeInput, profileId);
-    const checkedGrace = requireTimestamp(graceExpiresAt);
-    return withLock(locks, credentialLockName(scope), async () => {
-      await checkFence(fence);
-      const current = validateCredentialRecord(
-        await readStore("credentials", scopeKey(scope)),
-      );
-      if (current === null || current.rotationId === undefined)
-        throw new DeviceKeyError("candidate_missing");
-      const next = {
-        version: CREDENTIAL_RECORD_VERSION,
-        deviceId: current.deviceId,
-        credential: current.candidate,
-        expiresAt: current.candidateExpiresAt,
-        graceCredential: current.credential,
-        graceExpiresAt: checkedGrace,
-      };
-      await writeStore("credentials", scopeKey(scope), next);
-      await checkFence(fence);
-      return { ...next };
-    });
+    const fence = requireFence(options.fence);
+    const rotationId = encodeBase64Url(
+      requireRotationId(confirmation.rotationId),
+    );
+    const credential = requireToken(
+      confirmation.credential,
+      "invalid_credential",
+    );
+    const credentialExpiresAt = requireTimestamp(
+      confirmation.credentialExpiresAt,
+    );
+    const graceExpiresAt = requireTimestamp(confirmation.graceExpiresAt);
+    return withAuthMutation(locks, authLock, fence, () =>
+      credentialLocked(scope, async () => {
+        const current = validateCredentialRecord(
+          await readStore("credentials", scopeKey(scope)),
+        );
+        if (
+          current === null ||
+          current.rotationId !== rotationId ||
+          current.candidate !== credential
+        )
+          throw new DeviceKeyError("candidate_mismatch");
+        const next = {
+          version: CREDENTIAL_RECORD_VERSION,
+          deviceId: current.deviceId,
+          credential,
+          expiresAt: credentialExpiresAt,
+          graceCredential: current.credential,
+          graceExpiresAt,
+        };
+        await writeStore("credentials", scopeKey(scope), next);
+        return { ...next };
+      }),
+    );
   }
 
-  async function clearRenewalCandidate(scopeInput, { fence } = {}) {
+  async function clearRenewalCandidate(scopeInput, options = {}) {
     const scope = requireScope(scopeInput, profileId);
-    return withLock(locks, credentialLockName(scope), async () => {
-      await checkFence(fence);
-      const current = validateCredentialRecord(
-        await readStore("credentials", scopeKey(scope)),
-      );
-      if (current === null) return;
-      const next = { ...current };
-      delete next.rotationId;
-      delete next.candidate;
-      delete next.candidateExpiresAt;
-      await writeStore("credentials", scopeKey(scope), next);
-      await checkFence(fence);
-    });
+    const fence = requireFence(options.fence);
+    return withAuthMutation(locks, authLock, fence, () =>
+      credentialLocked(scope, async () => {
+        const current = validateCredentialRecord(
+          await readStore("credentials", scopeKey(scope)),
+        );
+        if (current === null || current.rotationId === undefined) return;
+        const next = {
+          version: CREDENTIAL_RECORD_VERSION,
+          deviceId: current.deviceId,
+          credential: current.credential,
+          expiresAt: current.expiresAt,
+          ...(current.graceCredential === undefined
+            ? {}
+            : {
+                graceCredential: current.graceCredential,
+                graceExpiresAt: current.graceExpiresAt,
+              }),
+        };
+        await writeStore("credentials", scopeKey(scope), next);
+      }),
+    );
   }
 
   async function readRecoveryCandidate(scopeInput) {
@@ -731,73 +864,182 @@ export function createDeviceKeyStore({
 
   async function stageRecoveryCandidate(
     scopeInput,
-    { recoveryId, credential, expiresAt },
-    { fence } = {},
+    { recoveryId, credential, expiresAt, sessionDigest },
+    options = {},
   ) {
     const scope = requireScope(scopeInput, profileId);
+    const fence = requireFence(options.fence);
     const checkedRecoveryId = encodeBase64Url(requireRotationId(recoveryId));
-    const checkedCredential = encodeBase64Url(
-      requireBytes(credential, 32, "invalid_credential"),
-    );
+    const checkedCredential = requireToken(credential, "invalid_credential");
     const checkedExpiry = requireTimestamp(expiresAt);
-    return withLock(locks, credentialLockName(scope), async () => {
-      await checkFence(fence);
-      const device = await readKeyRecordOrThrow(scope);
-      const record = {
-        version: CREDENTIAL_RECORD_VERSION,
-        deviceId: device.deviceId,
-        recoveryId: checkedRecoveryId,
-        credential: checkedCredential,
-        expiresAt: checkedExpiry,
-      };
-      await writeStore("recoveries", scopeKey(scope), record);
-      await checkFence(fence);
-      return { ...record };
-    });
+    const checkedSession = requireToken(sessionDigest, "invalid_session");
+    return withAuthMutation(locks, authLock, fence, () =>
+      credentialLocked(scope, async () => {
+        const device = await readKeyRecordOrThrow(scope);
+        const current = validateCredentialRecord(
+          await readStore("credentials", scopeKey(scope)),
+        );
+        const record = {
+          version: CREDENTIAL_RECORD_VERSION,
+          deviceId: device.deviceId,
+          recoveryId: checkedRecoveryId,
+          credential: checkedCredential,
+          expiresAt: checkedExpiry,
+          sessionDigest: checkedSession,
+          ...(current === null ? {} : { predecessor: current.credential }),
+        };
+        await writeStore("recoveries", scopeKey(scope), record);
+        return { ...record };
+      }),
+    );
   }
 
+  // Install the confirmed recovery candidate and remove its staged record in
+  // one transaction. The operation identity must match exactly.
   async function installRecoveryCandidate(
     scopeInput,
-    { graceExpiresAt },
-    { fence } = {},
+    confirmation,
+    options = {},
   ) {
     const scope = requireScope(scopeInput, profileId);
-    const checkedGrace = requireTimestamp(graceExpiresAt);
-    return withLock(locks, credentialLockName(scope), async () => {
-      await checkFence(fence);
-      const candidate = validateCandidateRecord(
-        await readStore("recoveries", scopeKey(scope)),
-      );
-      if (candidate === null) throw new DeviceKeyError("candidate_missing");
-      const previous = validateCredentialRecord(
-        await readStore("credentials", scopeKey(scope)),
-      );
-      const next = {
-        version: CREDENTIAL_RECORD_VERSION,
-        deviceId: candidate.deviceId,
-        credential: candidate.credential,
-        expiresAt: candidate.expiresAt,
-        ...(previous === null
-          ? {}
-          : {
-              graceCredential: previous.credential,
-              graceExpiresAt: checkedGrace,
-            }),
-      };
-      await writeStore("credentials", scopeKey(scope), next);
-      await writeStore("recoveries", scopeKey(scope), undefined);
-      await checkFence(fence);
-      return { ...next };
+    const fence = requireFence(options.fence);
+    const recoveryId = encodeBase64Url(
+      requireRotationId(confirmation.recoveryId),
+    );
+    const credential = requireToken(
+      confirmation.credential,
+      "invalid_credential",
+    );
+    const credentialExpiresAt = requireTimestamp(
+      confirmation.credentialExpiresAt,
+    );
+    const graceExpiresAt = requireTimestamp(confirmation.graceExpiresAt);
+    return withAuthMutation(locks, authLock, fence, () =>
+      credentialLocked(scope, async () => {
+        const candidate = validateCandidateRecord(
+          await readStore("recoveries", scopeKey(scope)),
+        );
+        if (
+          candidate === null ||
+          candidate.recoveryId !== recoveryId ||
+          candidate.credential !== credential
+        )
+          throw new DeviceKeyError("candidate_mismatch");
+        const previous = validateCredentialRecord(
+          await readStore("credentials", scopeKey(scope)),
+        );
+        const next = {
+          version: CREDENTIAL_RECORD_VERSION,
+          deviceId: candidate.deviceId,
+          credential,
+          expiresAt: credentialExpiresAt,
+          ...(previous === null
+            ? {}
+            : {
+                graceCredential: previous.credential,
+                graceExpiresAt,
+              }),
+        };
+        const database = await open();
+        const key = scopeKey(scope);
+        await new Promise((resolve, reject) => {
+          const transaction = database.transaction(
+            ["credentials", "recoveries"],
+            "readwrite",
+          );
+          transaction.objectStore("credentials").put(next, key);
+          transaction.objectStore("recoveries").delete(key);
+          transaction.addEventListener("complete", resolve, { once: true });
+          transaction.addEventListener(
+            "abort",
+            () =>
+              reject(transaction.error ?? new DeviceKeyError("unavailable")),
+            { once: true },
+          );
+        });
+        return { ...next };
+      }),
+    );
+  }
+
+  async function clearRecoveryCandidate(scopeInput, options = {}) {
+    const scope = requireScope(scopeInput, profileId);
+    const fence = requireFence(options.fence);
+    return withAuthMutation(locks, authLock, fence, () =>
+      credentialLocked(scope, async () => {
+        await writeStore("recoveries", scopeKey(scope), undefined);
+      }),
+    );
+  }
+
+  async function clearRenewalSlotLocked(scope) {
+    const current = validateCredentialRecord(
+      await readStore("credentials", scopeKey(scope)),
+    );
+    if (current === null || current.rotationId === undefined) return;
+    await writeStore("credentials", scopeKey(scope), {
+      version: CREDENTIAL_RECORD_VERSION,
+      deviceId: current.deviceId,
+      credential: current.credential,
+      expiresAt: current.expiresAt,
+      ...(current.graceCredential === undefined
+        ? {}
+        : {
+            graceCredential: current.graceCredential,
+            graceExpiresAt: current.graceExpiresAt,
+          }),
     });
   }
 
-  async function clearRecoveryCandidate(scopeInput, { fence } = {}) {
+  async function clearRecoverySlotLocked(scope) {
+    await writeStore("recoveries", scopeKey(scope), undefined);
+  }
+
+  // Read the durable slots, apply the restart decision's local discard, and
+  // return the action plus the data the caller needs for its next HTTP send.
+  async function resolveCredentialMaintenance(scopeInput, options = {}) {
     const scope = requireScope(scopeInput, profileId);
-    return withLock(locks, credentialLockName(scope), async () => {
-      await checkFence(fence);
-      await writeStore("recoveries", scopeKey(scope), undefined);
-      await checkFence(fence);
-    });
+    const fence = requireFence(options.fence);
+    const sessionDigest = requireToken(
+      options.sessionDigest,
+      "invalid_session",
+    );
+    const currentNow = requireTimestamp(options.now ?? now());
+    return withAuthMutation(locks, authLock, fence, () =>
+      credentialLocked(scope, async () => {
+        const current = validateCredentialRecord(
+          await readStore("credentials", scopeKey(scope)),
+        );
+        const renewal =
+          current !== null && current.rotationId !== undefined
+            ? {
+                rotationId: current.rotationId,
+                credential: current.candidate,
+                expiresAt: current.candidateExpiresAt,
+                sessionDigest: current.candidateSessionDigest,
+                predecessor: current.candidatePredecessor,
+              }
+            : null;
+        const recovery = validateCandidateRecord(
+          await readStore("recoveries", scopeKey(scope)),
+        );
+        const plan = planCredentialMaintenance({
+          now: currentNow,
+          sessionDigest,
+          current: current === null ? null : { ...current },
+          renewalSlot: renewal,
+          recoverySlot: recovery === null ? null : { ...recovery },
+        });
+        if (plan.discard === "renewal") await clearRenewalSlotLocked(scope);
+        if (plan.discard === "recovery") await clearRecoverySlotLocked(scope);
+        return {
+          ...plan,
+          current: current === null ? null : { ...current },
+          renewalSlot: renewal,
+          recoverySlot: recovery === null ? null : { ...recovery },
+        };
+      }),
+    );
   }
 
   async function readRecoveryKeyOperation(scopeInput) {
@@ -809,139 +1051,155 @@ export function createDeviceKeyStore({
       operationId: encodeBase64Url(requireRotationId(value.operationId)),
       recoveryPublicKey: requirePublicKey(value.recoveryPublicKey),
       createdAt: requireTimestamp(value.createdAt),
+      ...(value.sessionDigest === undefined
+        ? {}
+        : {
+            sessionDigest: requireToken(value.sessionDigest, "invalid_session"),
+          }),
     };
   }
 
   async function stageRecoveryKeyOperation(
     scopeInput,
-    { operationId, recoveryPublicKey },
-    { fence } = {},
+    { operationId, recoveryPublicKey, sessionDigest },
+    options = {},
   ) {
     const scope = requireScope(scopeInput, profileId);
+    const fence = requireFence(options.fence);
     const record = {
       operationId: encodeBase64Url(requireRotationId(operationId)),
       recoveryPublicKey: requirePublicKey(recoveryPublicKey),
       createdAt: requireTimestamp(now()),
+      ...(sessionDigest === undefined
+        ? {}
+        : { sessionDigest: requireToken(sessionDigest, "invalid_session") }),
     };
-    return withLock(locks, credentialLockName(scope), async () => {
-      await checkFence(fence);
-      await writeStore("recovery_keys", scopeKey(scope), record);
-      await checkFence(fence);
-      return {
-        ...record,
-        recoveryPublicKey: { ...record.recoveryPublicKey },
-      };
-    });
+    return withAuthMutation(locks, authLock, fence, () =>
+      credentialLocked(scope, async () => {
+        await writeStore("recovery_keys", scopeKey(scope), record);
+        return {
+          ...record,
+          recoveryPublicKey: { ...record.recoveryPublicKey },
+        };
+      }),
+    );
   }
 
-  async function clearRecoveryKeyOperation(scopeInput, { fence } = {}) {
+  async function clearRecoveryKeyOperation(scopeInput, options = {}) {
     const scope = requireScope(scopeInput, profileId);
-    return withLock(locks, credentialLockName(scope), async () => {
-      await checkFence(fence);
-      await writeStore("recovery_keys", scopeKey(scope), undefined);
-      await checkFence(fence);
-    });
+    const fence = requireFence(options.fence);
+    return withAuthMutation(locks, authLock, fence, () =>
+      credentialLocked(scope, async () => {
+        await writeStore("recovery_keys", scopeKey(scope), undefined);
+      }),
+    );
   }
 
   async function readRegistrationRecovery(scopeInput) {
     const scope = requireScope(scopeInput, profileId);
-    const value = await readStore("recovery", scopeKey(scope));
-    if (value === undefined || value === null) return null;
-    if (!isRecord(value)) throw new DeviceKeyError("invalid_record");
-    return {
-      secret: encodeBase64Url(
-        requireBytes(value.secret, 32, "invalid_recovery_secret"),
-      ),
-      createdAt: requireTimestamp(value.createdAt),
-    };
+    return readRegistrationRecoveryLocked(scope);
   }
 
   async function writeRegistrationRecovery(
     scopeInput,
     { secret },
-    { fence } = {},
+    options = {},
   ) {
     const scope = requireScope(scopeInput, profileId);
-    const checked = encodeBase64Url(
-      requireBytes(secret, 32, "invalid_recovery_secret"),
+    const fence = requireFence(options.fence);
+    const checked = requireToken(secret, "invalid_recovery_secret");
+    const record = { secret: checked, createdAt: requireTimestamp(now()) };
+    return withAuthMutation(locks, authLock, fence, () =>
+      deviceLocked(scope, async () => {
+        await writeStore("recovery", scopeKey(scope), record);
+        return { ...record };
+      }),
     );
-    const record = {
-      secret: checked,
-      createdAt: requireTimestamp(now()),
-    };
-    return withLock(locks, deviceLockName(scope), async () => {
-      await checkFence(fence);
-      await writeStore("recovery", scopeKey(scope), record);
-      await checkFence(fence);
-      return { ...record };
-    });
   }
 
-  async function clearRegistrationRecovery(scopeInput, { fence } = {}) {
+  async function clearRegistrationRecovery(scopeInput, options = {}) {
     const scope = requireScope(scopeInput, profileId);
-    return withLock(locks, deviceLockName(scope), async () => {
-      await checkFence(fence);
-      await writeStore("recovery", scopeKey(scope), undefined);
-      await checkFence(fence);
-    });
+    const fence = requireFence(options.fence);
+    return withAuthMutation(locks, authLock, fence, () =>
+      deviceLocked(scope, async () => {
+        await writeStore("recovery", scopeKey(scope), undefined);
+      }),
+    );
   }
 
-  // Registration continuation. The device key is created exactly once and the
-  // bootstrap recovery secret is written before the HTTP request, both under
-  // the device lock and the account-generation fence.
-  async function prepareRegistration(scopeInput, { fence } = {}) {
+  // Registration continuation. The device key, the bootstrap recovery secret,
+  // and the returned identity are created under one auth+device lock, so two
+  // tabs cannot produce different proofs for the same device. The caller keeps
+  // the proof until the authenticated completion acknowledgement.
+  async function prepareRegistration(scopeInput, options = {}) {
     const scope = requireScope(scopeInput, profileId);
-    const device = await ensureDevice(scope, { fence });
-    let recovery = await readRegistrationRecovery(scope);
-    if (recovery === null) {
-      recovery = await writeRegistrationRecovery(
-        scope,
-        { secret: encodeBase64Url(randomBytes(cryptoProvider, 32)) },
-        { fence },
-      );
-    }
-    await checkFence(fence);
-    return { ...device, registrationRecovery: recovery.secret };
+    const fence = requireFence(options.fence);
+    return withAuthMutation(locks, authLock, fence, () =>
+      deviceLocked(scope, async () => {
+        const device = await ensureDeviceLockedWithBootstrap(scope);
+        return { ...device };
+      }),
+    );
   }
 
-  // Persist the installed credential and delete the spent bootstrap secret in
-  // one transaction. The fence runs before the transaction and again after it;
-  // a switched account throws instead of adopting the response.
-  async function completeRegistration(
-    scopeInput,
-    { credential, expiresAt },
-    { fence } = {},
-  ) {
+  // Persist the installed credential and pin the prepared device identity.
+  // The bootstrap proof is retained through durable installation; the caller
+  // clears it only after the authenticated completion acknowledgement.
+  async function completeRegistration(scopeInput, confirmation, options = {}) {
+    const scope = requireScope(scopeInput, profileId);
+    const fence = requireFence(options.fence);
+    requireDeviceId(confirmation.deviceId);
+    const credential = requireToken(
+      confirmation.credential,
+      "invalid_credential",
+    );
+    const expiresAt = requireTimestamp(confirmation.expiresAt);
+    return withAuthMutation(locks, authLock, fence, () =>
+      credentialLocked(scope, async () => {
+        const device = await readKeyRecordOrThrow(scope);
+        if (device.deviceId !== confirmation.deviceId)
+          throw new DeviceKeyError("device_changed");
+        const record = {
+          version: CREDENTIAL_RECORD_VERSION,
+          deviceId: device.deviceId,
+          credential,
+          expiresAt,
+        };
+        await writeStore("credentials", scopeKey(scope), record);
+        return { ...record };
+      }),
+    );
+  }
+
+  // The authenticated re-registration with the current credential is the
+  // server completion acknowledgement; after it succeeds the local bootstrap
+  // proof is spent.
+  async function acknowledgeRegistration(scopeInput, options = {}) {
+    const scope = requireScope(scopeInput, profileId);
+    const fence = requireFence(options.fence);
+    return withAuthMutation(locks, authLock, fence, () =>
+      deviceLocked(scope, async () => {
+        if (options.deviceId !== undefined) {
+          const device = await readKeyRecordOrThrow(scope);
+          if (device.deviceId !== requireDeviceId(options.deviceId))
+            throw new DeviceKeyError("device_changed");
+        }
+        await writeStore("recovery", scopeKey(scope), undefined);
+        return { acknowledged: true };
+      }),
+    );
+  }
+
+  // The body for the idempotent re-registration that proves the installed
+  // credential and clears the retained server bootstrap digest.
+  async function registrationAcknowledgement(scopeInput) {
     const scope = requireScope(scopeInput, profileId);
     const device = await readKeyRecordOrThrow(scope);
-    const record = {
-      version: CREDENTIAL_RECORD_VERSION,
-      deviceId: device.deviceId,
-      credential: encodeBase64Url(
-        requireBytes(credential, 32, "invalid_credential"),
-      ),
-      expiresAt: requireTimestamp(expiresAt),
+    return {
+      device_id: device.deviceId,
+      public_key: { ...device.publicKey },
+      recovery_public_key: { ...device.recoveryPublicKey },
     };
-    return withLock(locks, credentialLockName(scope), async () => {
-      await checkFence(fence);
-      const database = await open();
-      await new Promise((resolve, reject) => {
-        const transaction = database.transaction(
-          ["credentials", "recovery"],
-          "readwrite",
-        );
-        transaction.objectStore("credentials").put(record, scopeKey(scope));
-        transaction.objectStore("recovery").delete(scopeKey(scope));
-        transaction.addEventListener("complete", resolve, { once: true });
-        transaction.addEventListener(
-          "abort",
-          () => reject(transaction.error ?? new DeviceKeyError("unavailable")),
-          { once: true },
-        );
-      });
-      await checkFence(fence);
-      return { ...record };
-    });
   }
 
   return Object.freeze({
@@ -960,6 +1218,7 @@ export function createDeviceKeyStore({
     stageRecoveryCandidate,
     installRecoveryCandidate,
     clearRecoveryCandidate,
+    resolveCredentialMaintenance,
     readRecoveryKeyOperation,
     stageRecoveryKeyOperation,
     clearRecoveryKeyOperation,
@@ -968,6 +1227,8 @@ export function createDeviceKeyStore({
     clearRegistrationRecovery,
     prepareRegistration,
     completeRegistration,
+    acknowledgeRegistration,
+    registrationAcknowledgement,
     scopeKey: (scope) => scopeKey(requireScope(scope, profileId)),
     deviceLockName: (scope) => deviceLockName(requireScope(scope, profileId)),
     credentialLockName: (scope) =>
@@ -983,10 +1244,12 @@ export function createDeviceKeyStore({
 if (typeof globalThis === "object" && globalThis !== null) {
   globalThis.tanikunDeviceKeysModule = Object.freeze({
     createDeviceKeyStore,
+    planCredentialMaintenance,
     DeviceKeyError,
     E2EE_DEVICE_DATABASE,
     E2EE_DEVICE_VERSION,
     E2EE_DEVICE_STORES,
+    AUTH_MUTATION_LOCK,
     DEVICE_KEY_LOCK_PREFIX,
     DEVICE_CREDENTIAL_LOCK_PREFIX,
   });
