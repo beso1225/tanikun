@@ -480,9 +480,13 @@ Rules:
   > cutover re-resolves its exact revocation identity, or the target's revoked
   > state for a different identifier, before every state-dependent preflight
   > failure: the rotation claim, the target state, the version and roster
-  > compare-and-set, the last-device count, the paused check, and the rotation
-  > admission and spacing limits. A lost race by the same request therefore
-  > reads back instead of reporting a conflict, a limit, or a state code.
+  > compare-and-set, the last-device count, and the paused check. When the
+  > rotation admission or spacing limit rejects a request, it re-resolves the
+  > exact committed result, then the cutover target's revoked state or the
+  > rotation's current key-state tuple, and preserves the original limit with
+  > its retry delay only when none of those moved. A lost race by the same
+  > request therefore reads back, and a different identifier sees its roster or
+  > key-state conflict, instead of a conflict, a limit, or a state code.
 
 - Phase 6 deletes only expired pairing rows and their grant snapshots. A
   snapshot expires at the pairing expiry plus ten minutes. After it expires,

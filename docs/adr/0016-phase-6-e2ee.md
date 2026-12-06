@@ -432,10 +432,13 @@ owns.
   caller-authority gate on both the normal and the lost-batch ledger read-back
   path, and a cutover re-resolves its exact revocation identity, or the
   target's revoked state for a different identifier, before every
-  state-dependent preflight failure, including the last-device count, the
-  paused check, and the rotation admission and spacing limits, so a request
-  that lost a race by winning elsewhere reads back instead of reporting a
-  conflict, a limit, or a state code. Reject retries read the exact
+  state-dependent preflight failure, including the last-device count and the
+  paused check. A rejected rotation admission or spacing limit re-resolves the
+  exact committed result, then the cutover target's revoked state or the
+  rotation's current key-state tuple, and preserves the original limit with its
+  retry delay only when none of those moved, so a request that lost a race by
+  winning elsewhere reads back and a different identifier sees its roster or
+  key-state conflict instead of a limit. Reject retries read the exact
   `(pairing_id, from_round, reject_id)` reset in one snapshot with the pairing
   row, so every earlier round stays readable.
 

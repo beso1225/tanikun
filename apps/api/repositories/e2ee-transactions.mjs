@@ -3060,6 +3060,18 @@ export function createE2eeTransactionRepository(db, options = {}) {
             fingerprint,
           });
           if (committed) return committed;
+          // A different rotation may have moved the key state instead. Report
+          // its conflict, and preserve the limit only while the state matches.
+          const movedKeyState = await keyStateRow(documentId);
+          if (movedKeyState) {
+            if (
+              movedKeyState.active_key_version !== expectedVersion ||
+              movedKeyState.rotation_id !== expectedRotationId
+            )
+              throw conflict("rotation_conflict", keyStateWire(movedKeyState));
+            if (!sameBytes(movedKeyState.roster_hash, expectedRosterBytes))
+              throw conflict("roster_mismatch", keyStateWire(movedKeyState));
+          }
         }
         throw error;
       }
@@ -3419,6 +3431,12 @@ export function createE2eeTransactionRepository(db, options = {}) {
             keyState: caller.keyState,
           });
           if (exact) return exact;
+          // A different identifier may have revoked the target. Report the
+          // documented roster conflict, and preserve the limit only while the
+          // target is still active.
+          const targetAfter = await deviceRow(ownerId, deviceId);
+          if (targetAfter?.state === "revoked")
+            throw conflict("roster_mismatch", keyStateWire(caller.keyState));
         }
         throw error;
       }
