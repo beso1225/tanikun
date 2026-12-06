@@ -464,8 +464,8 @@ Rules:
   > is recomputed from the submitted membership set and compared with the
   > authenticated roster hash, and activation re-checks the live account
   > session in the same batch as the write. Every deadline predicate
-  > (`pairings`, `pairing_grant_snapshots`, `sessions`, and
-  > `device_credential_candidates`) is compared against SQLite's execution
+  > (`pairings`, `pairing_grant_snapshots`, `sessions`, and `devices`) is
+  > compared against SQLite's execution
   > clock (`julianday('now')`) inside the batch, not a timestamp sampled on the
   > host, so a deadline that passes after the last host-side read or between
   > statement assembly and execution still fails the batch. A test clock is
@@ -475,9 +475,9 @@ Rules:
   > in the same snapshot as the pairing row, so an earlier round's recorded
   > reset stays readable after later rounds and after terminal failure. Rotation
   > and cutover apply the caller-authority gate to every read-back path, and a
-  > cutover re-resolves its exact revocation identity before reporting any
-  > preflight conflict, so a lost race by the same request reads back instead of
-  > reporting a conflict.
+  > cutover re-resolves its exact revocation identity before every
+  > state-dependent preflight failure, including the last-device count, so a
+  > lost race by the same request reads back instead of reporting a conflict.
 
 - Phase 6 deletes only expired pairing rows and their grant snapshots. A
   snapshot expires at the pairing expiry plus ten minutes. After it expires,

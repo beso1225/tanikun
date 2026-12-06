@@ -11,7 +11,10 @@ import {
 import { createAuthRateLimiter } from "../rate-limits/limiter.mjs";
 import { E2EE_RATE_LIMIT_POLICIES } from "../rate-limits/policy.mjs";
 import { createSessionChangeRepository } from "../repositories/changes.mjs";
-import { createE2eeTransactionRepository } from "../repositories/e2ee-transactions.mjs";
+import {
+  createE2eeTransactionRepository,
+  E2EE_TRANSACTION_CLOCK_SQL,
+} from "../repositories/e2ee-transactions.mjs";
 import { createE2eeSideRecordRepository } from "../repositories/side-records.mjs";
 import {
   NOW,
@@ -731,23 +734,38 @@ async function prepareApprovedActivation() {
   return fixture;
 }
 
-// A D1 proxy that runs one hook immediately before the rotation-claim read, so a
-// competing identical cutover can commit between the caller's revocation-ledger
-// read and its rotation-claim read.
-function hookedDb({ onRotationClaim }) {
+// A D1 proxy that runs one hook immediately before a selected read, so a
+// competing identical request can commit between two preflight reads. The
+// rotation-claim hook covers the ledger-claim read; the active-count hook covers
+// the last-device count.
+const ROTATION_CLAIM_SQL = "operation_kind = 'rotation'";
+const ACTIVE_COUNT_SQL =
+  "SELECT m.device_id FROM device_memberships m JOIN devices v";
+
+function hookedDb({ onRotationClaim = null, onActiveCount = null }) {
+  const hooks = [
+    [ROTATION_CLAIM_SQL, onRotationClaim],
+    [ACTIVE_COUNT_SQL, onActiveCount],
+  ];
   return {
     prepare(sql) {
       const statement = env.DB.prepare(sql);
-      if (!sql.includes("operation_kind = 'rotation'")) return statement;
+      const hook = hooks.find(
+        ([marker, enabled]) => enabled !== null && sql.includes(marker),
+      )?.[1];
+      if (!hook) return statement;
       return {
         bind(...binds) {
           const bound = statement.bind(...binds);
           return {
             async first(...args) {
-              await onRotationClaim();
+              await hook();
               return bound.first(...args);
             },
-            all: (...args) => bound.all(...args),
+            async all(...args) {
+              await hook();
+              return bound.all(...args);
+            },
             run: (...args) => bound.run(...args),
           };
         },
@@ -3879,6 +3897,100 @@ describe("round 3 regressions", () => {
     expect(result.cutover?.rotationId).toBe(rotationIdOne);
     expect((await liveKeyState()).active_key_version).toBe(2);
     expect(await countRows("e2ee_operation_ledger")).toBe(2);
+  });
+
+  it("reads an exact cutover back when it loses before the last-device count", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const keyState = await liveKeyState();
+    const rosterHash = blobText(keyState.roster_hash);
+    const request = await rotationRequest({
+      rotationId: rotationIdOne,
+      survivors: [deviceA],
+      expectedRosterHash: rosterHash,
+    });
+    const args = {
+      ownerId,
+      documentId,
+      deviceId: deviceB.device_id,
+      revocationId: b64url(bytes(0xd6, 16)),
+      expectedActiveKeyVersion: 1,
+      expectedRotationId: "",
+      expectedRosterHash: rosterHash,
+      cutover: {
+        callerDeviceId: deviceA.device_id,
+        rotationId: rotationIdOne,
+        rosterHash: request.rosterHash,
+        survivors: request.survivors,
+        wraps: request.wraps,
+        memberships: request.memberships,
+        confirmations: request.confirmations,
+        transition: request.transition,
+      },
+    };
+    const racing = repositoryFor(
+      hookedDb({
+        onActiveCount: async () => {
+          await repository.revokeDevice(args);
+        },
+      }),
+    );
+    const result = await racing.revokeDevice(args);
+    expect(result.status).toBe("read_back");
+    expect(result.cutover?.rotationId).toBe(rotationIdOne);
+    expect(await countRows("e2ee_operation_ledger")).toBe(2);
+  });
+
+  it("reads an exact paused revocation back when it loses before the last-device count", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const keyState = await liveKeyState();
+    const rosterHash = blobText(keyState.roster_hash);
+    const args = {
+      ownerId,
+      documentId,
+      deviceId: deviceB.device_id,
+      revocationId: b64url(bytes(0xd7, 16)),
+      expectedActiveKeyVersion: 1,
+      expectedRotationId: "",
+      expectedRosterHash: rosterHash,
+    };
+    const racing = repositoryFor(
+      hookedDb({
+        onActiveCount: async () => {
+          await repository.revokeDevice(args);
+        },
+      }),
+    );
+    const result = await racing.revokeDevice(args);
+    expect(result.status).toBe("read_back");
+    expect(result.cutover).toBe(null);
+    expect(await countRows("e2ee_operation_ledger")).toBe(1);
+  });
+
+  it("evaluates the transaction clock at the exact millisecond", async () => {
+    // The epoch-millisecond expression used by every deadline predicate is
+    // evaluated at a fixed boundary. The truncating float cast this replaced
+    // reports the previous millisecond, which would admit a write exactly at
+    // the expiry instant.
+    const boundary = E2EE_TRANSACTION_CLOCK_SQL.replaceAll("'now'", "?1");
+    const [row] = await rows(
+      `SELECT ${boundary} AS clock_ms,
+              CAST((julianday('2026-12-06 09:00:00.004') - 2440587.5) * 86400000 AS INTEGER) AS truncated,
+              CAST(strftime('%s', '2026-12-06 09:00:00.004') AS INTEGER) * 1000 + CAST(substr(strftime('%f', '2026-12-06 09:00:00.004'), 4, 3) AS INTEGER) AS exact`,
+      "2026-12-06 09:00:00.004",
+    );
+    expect(row.clock_ms).toBe(1_796_547_600_004);
+    expect(row.exact).toBe(1_796_547_600_004);
+    expect(row.truncated).toBe(1_796_547_600_003);
+    // The real statement clock stays within the current wall clock.
+    const [live] = await rows(
+      `SELECT ${E2EE_TRANSACTION_CLOCK_SQL} AS clock_ms`,
+    );
+    expect(Number.isSafeInteger(live.clock_ms)).toBe(true);
+    expect(Math.abs(live.clock_ms - Date.now())).toBeLessThan(5_000);
   });
 
   it("returns roster_mismatch when a different cutover id loses to a completed cutover", async () => {

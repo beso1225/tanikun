@@ -651,12 +651,20 @@ function rejectResultFromSnapshot(snapshot, round, rejectId) {
   return null;
 }
 
+// The exact epoch-millisecond form of SQLite's statement clock. Integral
+// seconds plus the three-digit fractional component never truncates, unlike a
+// float Julian-day cast, so a deadline at the exact millisecond compares
+// `expires_at > now` as expired. Both `strftime` calls observe the same
+// per-statement `now`.
+export const E2EE_TRANSACTION_CLOCK_SQL =
+  "CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER)";
+
 // Deadline predicates evaluate SQLite's clock when the batch executes, so a
 // deadline that passes after host-side statement assembly cannot commit. A test
 // clock shifts that clock by one constant offset, which keeps the seam
 // deterministic without replacing the database evaluation.
 function clockSql(index) {
-  return `CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) + ?${index}`;
+  return `${E2EE_TRANSACTION_CLOCK_SQL} + ?${index}`;
 }
 
 function activationGuardSql(clock) {
@@ -3203,65 +3211,44 @@ export function createE2eeTransactionRepository(db, options = {}) {
           })
         ).keyState;
       }
-      const ledgerRetry = await exactLedgerRetry({
-        documentId,
-        kind: "revocation",
-        operationId: revocationId,
-        fingerprint,
-        keyState,
-      });
+      // Every state-dependent preflight failure resolves the exact authorized
+      // identity first: a request whose own batch won the race reads back
+      // instead of reporting a conflict or a last-device code.
+      const revocationReadBack = () =>
+        exactLedgerRetry({
+          documentId,
+          kind: "revocation",
+          operationId: revocationId,
+          fingerprint,
+          keyState,
+        });
+      const revocationConflict = async (code) => {
+        const exact = await revocationReadBack();
+        if (exact) return exact;
+        throw conflict(code, keyStateWire(keyState));
+      };
+      const revocationFailure = async (code) => {
+        const exact = await revocationReadBack();
+        if (exact) return exact;
+        throw new SyncError(code);
+      };
+      const ledgerRetry = await revocationReadBack();
       if (ledgerRetry) return ledgerRetry;
       if (nextRotationId !== null) {
         // The document-scoped rotation identifier is shared with the standalone
-        // rotation path, so one identifier can never name two transitions. An
-        // identical cutover may have committed since the revocation lookup, so
-        // resolve the exact identity again before reporting a conflict.
+        // rotation path, so one identifier can never name two transitions.
         const rotationClaim = await read(
           `SELECT ${ledgerColumns} FROM e2ee_operation_ledger WHERE document_id = ?1 AND operation_kind = 'rotation' AND operation_id = ?2`,
           documentId,
           nextRotationId,
         );
-        if (rotationClaim) {
-          const exact = await exactLedgerRetry({
-            documentId,
-            kind: "revocation",
-            operationId: revocationId,
-            fingerprint,
-            keyState,
-          });
-          if (exact) return exact;
-          throw conflict("rotation_conflict", keyStateWire(keyState));
-        }
+        if (rotationClaim) return revocationConflict("rotation_conflict");
       }
       const target = await deviceRow(ownerId, deviceId);
       if (!target) throw new SyncError("not_found");
-      if (target.state === "revoked") {
-        // The target may have been revoked by an identical request that won
-        // since the ledger lookup; only an exact identity is a read-back.
-        const exact = await exactLedgerRetry({
-          documentId,
-          kind: "revocation",
-          operationId: revocationId,
-          fingerprint,
-          keyState,
-        });
-        if (exact) return exact;
-        throw conflict("roster_mismatch", keyStateWire(keyState));
-      }
-      if (target.state !== "active") throw new SyncError("device_pending");
-      // Every preflight conflict resolves the exact identity first: a request
-      // whose own batch won the race reads back instead of reporting a conflict.
-      const revocationConflict = async (code) => {
-        const exact = await exactLedgerRetry({
-          documentId,
-          kind: "revocation",
-          operationId: revocationId,
-          fingerprint,
-          keyState,
-        });
-        if (exact) return exact;
-        throw conflict(code, keyStateWire(keyState));
-      };
+      if (target.state === "revoked")
+        return revocationConflict("roster_mismatch");
+      if (target.state !== "active") return revocationFailure("device_pending");
       if (
         keyState.active_key_version !== expectedVersion ||
         keyState.rotation_id !== expectedRotationId
@@ -3278,11 +3265,12 @@ export function createE2eeTransactionRepository(db, options = {}) {
         expectedVersion,
       );
       if (active.length === 1 && acknowledgeUnrecoverable !== true)
-        throw new SyncError("last_device_revocation");
+        return revocationFailure("last_device_revocation");
       const acknowledge = acknowledgeUnrecoverable === true ? 1 : 0;
 
       if (nextRotationId === null) {
-        if (keyState.write_paused === 1) throw new SyncError("write_paused");
+        if (keyState.write_paused === 1)
+          return revocationFailure("write_paused");
         const writeClock = writeClockNow();
         const result = {
           status: "revoked",
