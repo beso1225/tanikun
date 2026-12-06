@@ -2044,3 +2044,46 @@ test("a rolled-back counter stops before uploading a pre-encrypted backlog", asy
   assert.equal(pushes, 0);
   assert.equal((await context.syncStore.listOutbox(syncScope)).length, 1);
 });
+
+test("durable seen hashes finish legacy cleanup after a restart", async () => {
+  const context = await setup();
+  const recovered = Automerge.decodeChange(context.baseChanges[0]).hash;
+  await context.syncStore.markRemote(syncScope, [recovered]);
+  await context.syncStore.enqueue(syncScope, [
+    {
+      change_id: recovered,
+      envelope: { crypto_algorithm: "none" },
+      order: 0,
+    },
+  ]);
+  context.transport.setPull(() => ({
+    kind: "pulled",
+    document_id: documentId,
+    changes: [],
+    next_cursor: 0,
+    has_more: false,
+    cursor: 0,
+  }));
+  let reconciled = null;
+  let pushes = 0;
+  context.transport.push = async () => {
+    pushes += 1;
+    return { kind: "pushed", document_id: documentId, cursor: 0, accepted: [] };
+  };
+  const e2ee = fakeE2ee({
+    async reconcileOutbox({ entries }) {
+      reconciled = entries.map((entry) => entry.change_id);
+      return {
+        dropped: [],
+        reencoded: entries.length,
+        missing: 0,
+        retained: 0,
+        oversized: [],
+      };
+    },
+  });
+  const result = await coordinatorWith(context, e2ee).sync();
+  assert.equal(result.kind, "synced");
+  assert.equal(reconciled, null);
+  assert.deepEqual(await context.syncStore.listOutbox(syncScope), []);
+});

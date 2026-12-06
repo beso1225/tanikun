@@ -484,8 +484,15 @@ const retryable = (result) =>
     const reconcileOutbox = async () => {
       if (!e2ee) return null;
       let entries = await syncStore.listOutbox(syncScope());
-      const committed = entries.filter((entry) =>
-        recoveredChangeIds.has(entry.change_id),
+      // Recovery durably marks every authenticated replay hash in seenHashes
+      // before the separate outbox acknowledgement. Include that evidence so a
+      // failed acknowledgement or restart can finish the cleanup.
+      const seen = await syncStore.seenHashes(syncScope());
+      const committed = entries.filter(
+        (entry) =>
+          entry.envelope?.crypto_algorithm === "none" &&
+          (recoveredChangeIds.has(entry.change_id) ||
+            seen.has(entry.change_id)),
       );
       if (committed.length > 0) {
         await withAuthMutation(() =>
@@ -495,7 +502,10 @@ const retryable = (result) =>
           ),
         );
         entries = entries.filter(
-          (entry) => !recoveredChangeIds.has(entry.change_id),
+          (entry) =>
+            entry.envelope?.crypto_algorithm !== "none" ||
+            (!recoveredChangeIds.has(entry.change_id) &&
+              !seen.has(entry.change_id)),
         );
       }
       if (entries.length === 0) return null;
