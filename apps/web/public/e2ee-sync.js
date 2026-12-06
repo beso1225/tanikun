@@ -1928,9 +1928,15 @@ export function createE2eeSession({
             throw failure;
           }
           if (failure.code === "cutoff_conflict") {
-            await withIdentityMutation(generation, signal, () =>
-              store.clearPendingInit(scope),
-            );
+            await withIdentityMutation(generation, signal, async () => {
+              await store.clearPendingInit(scope);
+              // A completed prefix for the stale cutoff must not short-circuit
+              // the fresh pull for the new cutoff.
+              await store.writePrefix(scope, undefined);
+            });
+            // The stale cutoff is not resubmitted. Fall through to the bounded
+            // fresh-prefix staging and new-cutoff initialization path.
+            break;
           } else if (failure.code === "key_state_conflict") {
             await withIdentityMutation(generation, signal, () =>
               store.clearPendingInit(scope),

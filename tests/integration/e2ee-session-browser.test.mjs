@@ -3406,3 +3406,38 @@ test("a post-renewal second GET surfaces an intervening identity change", async 
     assert.ok(result.repaired >= 1);
   });
 });
+
+test("a stale pending cutoff is cleared and replaced by a fresh prefix", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker({ prefix: 3 });
+      const first = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+        deviceState: async () => "pending",
+      });
+      worker.state.lossNext = true;
+      try {
+        await first.prepare({ syncTransport: worker.transport });
+      } catch {}
+      // The server advanced while the exact response was lost, and the
+      // committed key-state row is no longer present for the stale read-back.
+      worker.state.keyState = null;
+      worker.state.cutoff = 4;
+      const extra = "4".repeat(64);
+      worker.state.changeIds.push(extra);
+      worker.state.rows.push(harness.noneRow(4, extra));
+      const ready = await first.prepare({ syncTransport: worker.transport });
+      return {
+        ready: ready.kind,
+        cutoffs: worker.state.initCalls.map((body) => body.expected_cutoff),
+      };
+    });
+    assert.ok(["initialized", "ready"].includes(result.ready));
+    assert.equal(result.cutoffs.length, 3);
+    assert.deepEqual(result.cutoffs, [3, 3, 4]);
+  });
+});
