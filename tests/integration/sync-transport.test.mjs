@@ -719,6 +719,9 @@ test("malformed JSON, content type, and envelopes are explicit results", async (
   assert.deepEqual(envelopeResult, {
     kind: K.MALFORMED_RESPONSE,
     retryable: false,
+    code: "malformed_response",
+    cursor: valid.cursor,
+    observedCursor: valid.cursor,
   });
   const skippedSequence = structuredClone(valid);
   skippedSequence.changes[0].server_sequence = 2;
@@ -728,6 +731,29 @@ test("malformed JSON, content type, and envelopes are explicit results", async (
   assert.deepEqual(gapResult, {
     kind: K.MALFORMED_RESPONSE,
     retryable: false,
+    code: "malformed_response",
+    cursor: valid.cursor,
+    observedCursor: valid.cursor,
+  });
+
+  const truncated = structuredClone(valid);
+  truncated.changes[0].crypto_algorithm = "AES-256-GCM";
+  truncated.changes[0].key_version = 1;
+  truncated.changes[0].nonce = "AAAAAAAAAAAAAAAA";
+  truncated.changes[0].aad = {
+    ...truncated.changes[0].aad,
+    key_version: 1,
+  };
+  truncated.changes[0].payload = "AAAAAAAAAAAAAAAA";
+  const truncatedResult = await transportFor(
+    scriptedFetch(() => jsonResponse(truncated)).fetch,
+  ).pull(documentId);
+  assert.deepEqual(truncatedResult, {
+    kind: K.MALFORMED_RESPONSE,
+    retryable: false,
+    code: "payload_truncated",
+    cursor: valid.cursor,
+    observedCursor: valid.cursor,
   });
   const wrongDocument = structuredClone(valid);
   wrongDocument.document_id = fixture.foreign_document_id;

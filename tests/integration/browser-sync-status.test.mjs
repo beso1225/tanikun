@@ -64,6 +64,8 @@ async function openPage(
     waitForReady = true,
     mode = "dev_bearer",
     expectedAccountHandle,
+    keyStateRateLimit = false,
+    pushError = null,
   } = {},
 ) {
   const { server, origin } = await startStaticServer(dist);
@@ -90,6 +92,8 @@ async function openPage(
         { expected: expectedAccountHandle },
       );
       api = await installFakeSessionApi(page, origin);
+      if (keyStateRateLimit) api.keyStateRateLimit = true;
+      if (pushError !== null) api.pushError = pushError;
     } else {
       await page.addInitScript(
         ({ apiOrigin, authToken }) => {
@@ -231,7 +235,7 @@ async function installFakeApi(page, origin) {
 
 async function installFakeSessionApi(page, origin) {
   const handle = "S".repeat(43);
-  const csrf = "C".repeat(43);
+  const csrf = Buffer.alloc(32, 0x43).toString("base64url");
   const deviceCredential = Buffer.alloc(32, 0x44).toString("base64url");
   const changes = [];
   const bootstrapCalls = [];
@@ -244,6 +248,10 @@ async function installFakeSessionApi(page, origin) {
   let bootstrapBody = null;
   let bootstrapUrl = null;
   let keyState = null;
+  let pushError = null;
+  let keyStateRateLimit = false;
+  let renewOptionsCalls = 0;
+  let renewConfirmCalls = 0;
   let epoch = null;
   let wrap = null;
   let membership = null;
@@ -296,6 +304,41 @@ async function installFakeSessionApi(page, origin) {
     // before it appends. These in-memory routes echo the client's own canonical
     // records; they never verify crypto, exactly like the real Worker.
     if (
+      /\/devices\/[^/]+\/renew\/options$/u.test(url.pathname) &&
+      request.method() === "POST"
+    ) {
+      renewOptionsCalls += 1;
+      await route.fulfill(
+        syncJson(200, {
+          rotation_id: Buffer.alloc(16, 7).toString("base64url"),
+          credential: deviceCredential,
+          expires_at: Date.now() + 600_000,
+        }),
+      );
+      return;
+    }
+    if (
+      /\/devices\/[^/]+\/renew\/confirm$/u.test(url.pathname) &&
+      request.method() === "POST"
+    ) {
+      renewConfirmCalls += 1;
+      await route.fulfill(
+        syncJson(200, {
+          device: {
+            device_id: deviceId,
+            created_at: 1,
+            state: "active",
+            activated_at: 2,
+            revoked_at: null,
+            credential_expires_at: Date.now() + 86_400_000,
+          },
+          grace_expires_at: Date.now() + 600_000,
+          credential_revision: 1,
+        }),
+      );
+      return;
+    }
+    if (
       url.pathname === `/api/v1/sync/documents/${documentId}/devices` &&
       request.method() === "POST"
     ) {
@@ -347,6 +390,13 @@ async function installFakeSessionApi(page, origin) {
       url.pathname === `/api/v1/sync/documents/${documentId}/key-state` &&
       request.method() === "POST"
     ) {
+      if (keyStateRateLimit) {
+        await route.fulfill({
+          ...syncJson(429, { error: { code: "rate_limited" } }),
+          headers: { "Retry-After": "3" },
+        });
+        return;
+      }
       if (headers["x-csrf-token"] !== csrf) {
         await route.fulfill(
           syncJson(403, { error: { code: "csrf_forbidden" } }),
@@ -469,6 +519,14 @@ async function installFakeSessionApi(page, origin) {
         );
         return;
       }
+      if (pushError !== null) {
+        await route.fulfill(
+          syncJson(pushError.status, {
+            error: { code: pushError.code },
+          }),
+        );
+        return;
+      }
       const accepted = recordPush(envelopes);
       await route.fulfill(
         syncJson(200, {
@@ -526,6 +584,18 @@ async function installFakeSessionApi(page, origin) {
     },
     get changes() {
       return changes.slice();
+    },
+    set pushError(value) {
+      pushError = value;
+    },
+    set keyStateRateLimit(value) {
+      keyStateRateLimit = value;
+    },
+    get renewOptionsCalls() {
+      return renewOptionsCalls;
+    },
+    get renewConfirmCalls() {
+      return renewConfirmCalls;
     },
     get unauthorized() {
       return unauthorized;
@@ -695,7 +765,7 @@ test(
     await waitForSync(page, "同期済み");
     api.mode = "unauthorized";
     await addOffering(page);
-    await waitForSync(page, "同期エラー");
+    await waitForSync(page, "再認証が必要です");
     assert.equal(await page.locator("#sync-retry").isVisible(), false);
     assert.deepEqual(errors, []);
   },
@@ -1329,5 +1399,87 @@ test(
     assert.equal(auth.sessionState, "signed_out");
     assert.equal(auth.accountHandle, null);
     assert.deepEqual(errors, []);
+  },
+);
+
+test(
+  "renders a distinct nonce_reuse state without offering retry",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page } = await openPage(t, undefined, {
+      mode: "session",
+      pushError: { status: 409, code: "nonce_reuse" },
+    });
+    await waitForSync(page, "暗号化キーの更新が必要です");
+    assert.equal(
+      await page.locator("#sync-retry").isVisible(),
+      false,
+      "a definitive epoch stop must not offer retry",
+    );
+    const status = await page.evaluate(
+      () => globalThis.tanikunSyncShell.status,
+    );
+    assert.equal(status.code, "nonce_reuse");
+  },
+);
+
+test(
+  "carries the key-state Retry-After into the cooldown",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page } = await openPage(t, undefined, {
+      mode: "session",
+      keyStateRateLimit: true,
+    });
+    await waitForSync(page, "同期エラー");
+    const status = await page.evaluate(
+      () => globalThis.tanikunSyncShell.status,
+    );
+    assert.equal(status.code, "rate_limited");
+    assert.equal(await page.locator("#sync-retry").isVisible(), true);
+    assert.equal(await page.locator("#sync-retry").isDisabled(), true);
+  },
+);
+
+test(
+  "refreshes an expired active device credential through the #207 lifecycle",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    await page.evaluate(async () => {
+      const request = indexedDB.open("tanikun-e2ee", 1);
+      const database = await new Promise((done, fail) => {
+        request.onsuccess = () => done(request.result);
+        request.onerror = () => fail(request.error);
+      });
+      const transaction = database.transaction("credentials", "readwrite");
+      const store = transaction.objectStore("credentials");
+      const keys = store.getAllKeys();
+      const values = store.getAll();
+      await new Promise((done, fail) => {
+        let ready = 0;
+        const apply = () => {
+          ready += 1;
+          if (ready !== 2) return;
+          for (const [index, value] of values.result.entries())
+            store.put(
+              { ...value, expiresAt: Date.now() - 1 },
+              keys.result[index],
+            );
+        };
+        keys.onsuccess = apply;
+        values.onsuccess = apply;
+        transaction.oncomplete = () => {
+          database.close();
+          done();
+        };
+        transaction.onerror = () => fail(transaction.error);
+      });
+    });
+    await addOffering(page);
+    await waitForSync(page, "同期済み");
+    assert.ok(api.renewOptionsCalls >= 1);
+    assert.ok(api.renewConfirmCalls >= 1);
   },
 );

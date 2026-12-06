@@ -278,7 +278,10 @@ test("session sync uses the exact account metadata, outbox, and lock layout", as
   assert.equal(result.kind, "synced");
   assert.deepEqual(
     context.lockNames.filter((name) => name !== "tanikun-auth-v1"),
-    [`tanikun-sync:${aliceHandle}:${apiOrigin}:${aliceDocument}`],
+    [
+      `tanikun-sync:${aliceHandle}:${apiOrigin}:${aliceDocument}`,
+      `tanikun-sync:${aliceHandle}:${apiOrigin}:${aliceDocument}:outbox`,
+    ],
   );
   assert.equal(
     context.lockNames.filter((name) => name === "tanikun-auth-v1").length >= 1,
@@ -702,6 +705,10 @@ test("a server account change after pull cannot upload the local outbox", async 
   const pending = await context.syncStore.listOutbox(
     `${aliceHandle}|${apiOrigin}|${aliceDocument}`,
   );
-  assert.ok(pending.length > 0);
+  // E2EE defers encryption until key state is prepared, so a pre-sync save
+  // leaves no ciphertext envelope. Nothing was uploaded, the merged cursor did
+  // not advance, and the local plan is still present.
+  assert.deepEqual(pending, []);
+  assert.ok((await context.storage.load()).length > 0);
   assert.equal((await context.readMetadata()).mergedCursor, 0);
 });

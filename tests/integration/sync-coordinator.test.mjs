@@ -561,7 +561,10 @@ test("runs under the per-document Web Lock and reports lifecycle status", async 
   });
   const result = await coordinator.sync();
   assert.equal(result.kind, "synced");
-  assert.deepEqual(lockCalls, [`tanikun-sync:${apiOrigin}:${documentId}`]);
+  assert.deepEqual(lockCalls, [
+    `tanikun-sync:${apiOrigin}:${documentId}`,
+    `tanikun-sync:${apiOrigin}:${documentId}:outbox`,
+  ]);
   assert.ok(statuses.includes("syncing"));
   assert.ok(statuses.includes("synced"));
 });
@@ -1310,4 +1313,316 @@ test("rate-limit retry exhaustion preserves the outbox and cooldown metadata", a
   assert.deepEqual(delays, [2000, 2000]);
   assert.equal(statuses.at(-1).retry_after, 2);
   assert.equal((await context.syncStore.listOutbox(syncScope)).length, 2);
+});
+
+function fakeE2ee(overrides = {}) {
+  const encrypted = [];
+  let calls = 0;
+  return {
+    encrypted,
+    get calls() {
+      return calls;
+    },
+    async prepare() {},
+    async envelopeFor(change, { changeId }) {
+      calls += 1;
+      await new Promise((resolveSet) => setTimeout(resolveSet, 2));
+      const envelope = {
+        document_id: documentId,
+        change_id: changeId,
+        envelope_version: 1,
+        payload_encoding: "base64",
+        crypto_algorithm: "AES-256-GCM",
+        key_version: 1,
+        nonce: btoa(String.fromCharCode(...new Uint8Array(12).fill(calls))),
+        aad: {
+          api_version: 1,
+          document_id: documentId,
+          change_id: changeId,
+          envelope_version: 1,
+          key_version: 1,
+        },
+        payload: btoa(String.fromCharCode(...new Uint8Array(32).fill(calls))),
+      };
+      encrypted.push(envelope);
+      return envelope;
+    },
+    async decodePage({ changes }) {
+      return changes.map((envelope) => ({
+        change_id: envelope.change_id,
+        bytes: Uint8Array.from(atob(envelope.payload), (character) =>
+          character.charCodeAt(0),
+        ),
+      }));
+    },
+    async reconcileOutbox() {
+      return {
+        dropped: [],
+        reencoded: 0,
+        missing: 0,
+        retained: 0,
+        oversized: [],
+      };
+    },
+    assertUploadable() {},
+    async noteAppendResult() {},
+    observedHighWater() {
+      return 0;
+    },
+    status() {
+      return { state: "ready" };
+    },
+    clear() {},
+    ...overrides,
+  };
+}
+
+function coordinatorWith(context, e2ee, options = {}) {
+  return createSyncCoordinator({
+    storage: context.storage,
+    transport: context.transport,
+    documentId,
+    apiOrigin,
+    syncStore: context.syncStore,
+    metadataStore: context.metadataStore,
+    sleep: async () => {},
+    random: () => 0,
+    locks: null,
+    e2eeFactory: () => e2ee,
+    ...options,
+  });
+}
+
+test("serializes the save hook and scan so one change has one ciphertext envelope", async () => {
+  const context = await setup();
+  const e2ee = fakeE2ee();
+  const coordinator = coordinatorWith(context, e2ee);
+  await context.storage.save(
+    JSON.stringify({ ...source, program_id: "concurrent-producer" }),
+  );
+  const result = await coordinator.sync();
+  assert.equal(result.kind, "synced");
+  const changeIds = e2ee.encrypted.map((envelope) => envelope.change_id);
+  assert.equal(
+    new Set(changeIds).size,
+    changeIds.length,
+    "no change was encrypted twice",
+  );
+  const pushed = context.transport.pushes.flat();
+  assert.equal(pushed.length, new Set(pushed.map((row) => row.change_id)).size);
+  for (const envelope of pushed)
+    assert.equal(envelope.crypto_algorithm, "AES-256-GCM");
+});
+
+test("retries the exact stored ciphertext envelope after a lost push response", async () => {
+  const context = await setup();
+  const e2ee = fakeE2ee();
+  const coordinator = coordinatorWith(context, e2ee, { maxRetry: 0 });
+  let lose = true;
+  const push = context.transport.push.bind(context.transport);
+  context.transport.push = async (document, envelopes) => {
+    if (lose) {
+      lose = false;
+      return { kind: "offline", retryable: true };
+    }
+    return push(document, envelopes);
+  };
+  await context.storage.save(
+    JSON.stringify({ ...source, program_id: "lost-response" }),
+  );
+  const first = await coordinator.sync();
+  assert.equal(first.kind, "offline");
+  const queued = await context.syncStore.listOutbox(syncScope);
+  assert.ok(queued.length > 0);
+  const second = await coordinator.sync();
+  assert.equal(second.kind, "synced");
+  assert.equal(context.transport.pushes.length, 1);
+  assert.deepEqual(
+    context.transport.pushes[0],
+    queued.map((entry) => entry.envelope),
+  );
+  assert.deepEqual(await context.syncStore.listOutbox(syncScope), []);
+});
+
+test("ordinary outbox insertion never overwrites an existing ciphertext envelope", async () => {
+  const context = await setup();
+  const first = {
+    change_id: "a".repeat(64),
+    envelope: { nonce: "first" },
+    order: 0,
+  };
+  const second = {
+    change_id: "a".repeat(64),
+    envelope: { nonce: "second" },
+    order: 0,
+  };
+  await context.syncStore.enqueue(syncScope, [first]);
+  await context.syncStore.enqueue(syncScope, [second]);
+  const entries = await context.syncStore.listOutbox(syncScope);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].envelope.nonce, "first");
+  await context.syncStore.replace(syncScope, [second]);
+  const replaced = await context.syncStore.listOutbox(syncScope);
+  assert.equal(replaced[0].envelope.nonce, "second");
+});
+
+test("reports the legacy reconciliation counts and replaces only through the migration path", async () => {
+  const context = await setup();
+  const legacy = {
+    change_id: "b".repeat(64),
+    envelope: { crypto_algorithm: "none" },
+    order: 0,
+  };
+  await context.syncStore.enqueue(syncScope, [legacy]);
+  const replacement = {
+    document_id: documentId,
+    change_id: legacy.change_id,
+    crypto_algorithm: "AES-256-GCM",
+    key_version: 1,
+    nonce: "replacement-nonce",
+    payload: "replacement",
+  };
+  const e2ee = fakeE2ee({
+    async reconcileOutbox({ entries }) {
+      await entries[0].replace(replacement);
+      return {
+        dropped: [],
+        reencoded: 1,
+        missing: 2,
+        retained: 0,
+        oversized: ["c".repeat(64)],
+      };
+    },
+  });
+  const statuses = [];
+  const coordinator = coordinatorWith(context, e2ee, {
+    onStatus: (status) => statuses.push(status),
+  });
+  const result = await coordinator.sync();
+  assert.equal(result.kind, "synced");
+  assert.equal(result.missing_local, 2);
+  assert.equal(result.reencoded, 1);
+  assert.equal(result.retained_too_large, 1);
+  assert.equal(statuses.at(-1).missing, 2);
+  assert.ok(
+    context.transport.pushes
+      .flat()
+      .some((envelope) => envelope.payload === "replacement"),
+  );
+});
+
+test("a failed page commit leaves a legacy outbox entry and its count intact", async () => {
+  const context = await setup();
+  const legacy = {
+    change_id: "d".repeat(64),
+    envelope: { crypto_algorithm: "none" },
+    order: 0,
+  };
+  await context.syncStore.enqueue(syncScope, [legacy]);
+  const e2ee = fakeE2ee({
+    async decodePage() {
+      throw Object.assign(new Error("plaintext_prefix_mismatch"), {
+        code: "plaintext_prefix_mismatch",
+      });
+    },
+  });
+  context.transport.setPull(() => ({
+    kind: "pulled",
+    document_id: documentId,
+    changes: [storedEnvelope(context.baseChanges[0], 1)],
+    next_cursor: 1,
+    has_more: false,
+    cursor: 1,
+  }));
+  const coordinator = coordinatorWith(context, e2ee);
+  const result = await coordinator.sync();
+  assert.equal(result.kind, "error");
+  assert.equal(result.code, "plaintext_prefix_mismatch");
+  const entries = await context.syncStore.listOutbox(syncScope);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].change_id, legacy.change_id);
+  assert.equal(
+    (await context.metadataStore.read(metadataKey())).mergedCursor,
+    0,
+  );
+});
+
+test("rechecks the bound session after a push response before acknowledging", async () => {
+  const context = await setup();
+  let pushResponded = false;
+  const push = context.transport.push.bind(context.transport);
+  context.transport.push = async (document, envelopes) => {
+    const result = await push(document, envelopes);
+    pushResponded = true;
+    return result;
+  };
+  const coordinator = createSyncCoordinator({
+    storage: context.storage,
+    transport: context.transport,
+    documentId,
+    apiOrigin,
+    syncStore: context.syncStore,
+    metadataStore: context.metadataStore,
+    sleep: async () => {},
+    random: () => 0,
+    locks: null,
+    verifySession: async () => {
+      if (pushResponded)
+        throw Object.assign(new Error("reauth_required"), {
+          code: "reauth_required",
+        });
+    },
+  });
+  await context.storage.save(
+    JSON.stringify({ ...source, program_id: "post-response-session" }),
+  );
+  const result = await coordinator.sync();
+  assert.equal(result.kind, "error");
+  assert.equal(result.code, "reauth_required");
+  assert.ok((await context.syncStore.listOutbox(syncScope)).length > 0);
+});
+
+test("persists the shared staging high-water before regular pull rejects a regression", async () => {
+  const context = await setup();
+  const e2ee = fakeE2ee({
+    observedHighWater() {
+      return 6;
+    },
+  });
+  context.transport.setPull(() => ({
+    kind: "pulled",
+    document_id: documentId,
+    changes: [storedEnvelope(context.baseChanges[0], 1)],
+    next_cursor: 1,
+    has_more: true,
+    cursor: 5,
+  }));
+  const coordinator = coordinatorWith(context, e2ee);
+  const result = await coordinator.sync();
+  assert.equal(result.kind, "error");
+  assert.equal(result.code, "rollback");
+  assert.equal(
+    (await context.metadataStore.read(metadataKey())).observedHighWater,
+    6,
+  );
+});
+
+test("surfaces a retained oversized local change instead of a plain synced state", async () => {
+  const context = await setup();
+  const e2ee = fakeE2ee({
+    async envelopeFor() {
+      throw Object.assign(new Error("payload_too_large"), {
+        code: "payload_too_large",
+      });
+    },
+  });
+  const statuses = [];
+  const coordinator = coordinatorWith(context, e2ee, {
+    onStatus: (status) => statuses.push(status),
+  });
+  const result = await coordinator.sync();
+  assert.equal(result.kind, "synced");
+  assert.equal(result.retained_too_large, context.baseChanges.length);
+  assert.equal(statuses.at(-1).code, "payload_too_large");
+  assert.equal(statuses.at(-1).retained, context.baseChanges.length);
 });

@@ -143,6 +143,23 @@ async function installRoutes(
       );
       return;
     }
+    if (url.pathname.endsWith("/devices") && request.method() === "GET") {
+      await route.fulfill(
+        json(200, {
+          devices: [
+            {
+              device_id: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+              created_at: 1,
+              state: "active",
+              activated_at: 2,
+              revoked_at: null,
+              credential_expires_at: Date.now() + 86_400_000,
+            },
+          ],
+        }),
+      );
+      return;
+    }
     if (url.pathname.endsWith("/devices") && request.method() === "POST") {
       const body = JSON.parse(request.postData() ?? "{}");
       await route.fulfill(
