@@ -42,7 +42,7 @@ test: build
         -p beso1225/tanikun-web/app \
         -p beso1225/tanikun-web/cmd/browser
     node --test tests/integration/moonbit-export.test.mjs tests/integration/parse-jsonc.test.mjs tests/integration/deployment-config.test.mjs tests/integration/e2ee-contract.test.mjs
-    node --test tests/integration/planner-record-reader.test.mjs tests/integration/planner-document.test.mjs tests/integration/persistence.test.mjs tests/integration/auth-client.test.mjs tests/integration/auth-state.test.mjs tests/integration/auth-persistence.test.mjs tests/integration/sync-transport.test.mjs tests/integration/sync-coordinator.test.mjs tests/integration/sync-account-fence.test.mjs
+    node --test tests/integration/planner-record-reader.test.mjs tests/integration/planner-document.test.mjs tests/integration/persistence.test.mjs tests/integration/auth-client.test.mjs tests/integration/auth-state.test.mjs tests/integration/auth-persistence.test.mjs tests/integration/sync-transport.test.mjs tests/integration/sync-coordinator.test.mjs tests/integration/sync-account-fence.test.mjs tests/integration/sync-contract.test.mjs
 
 # Apply versioned sync migrations to the local D1 database only.
 migrate-local:
@@ -99,7 +99,7 @@ test-browser: build-web
 
 # Test existing browser assets without requiring the source build tools.
 test-browser-built:
-    node --test --test-timeout=60000 tests/integration/browser-display.test.mjs tests/integration/browser.test.mjs tests/integration/browser-phase2.test.mjs tests/integration/browser-persistence.test.mjs tests/integration/browser-persistence-convergence.test.mjs tests/integration/browser-sync-status.test.mjs tests/integration/auth-stale-status.test.mjs tests/integration/auth-rate-status.test.mjs tests/integration/auth-stale-logout.test.mjs tests/integration/auth-credentials.test.mjs tests/integration/auth-credential-faults.test.mjs tests/integration/device-keys-browser.test.mjs
+    node --test --test-timeout=60000 tests/integration/browser-display.test.mjs tests/integration/browser.test.mjs tests/integration/browser-phase2.test.mjs tests/integration/browser-persistence.test.mjs tests/integration/browser-persistence-convergence.test.mjs tests/integration/browser-sync-status.test.mjs tests/integration/auth-stale-status.test.mjs tests/integration/auth-rate-status.test.mjs tests/integration/auth-stale-logout.test.mjs tests/integration/auth-credentials.test.mjs tests/integration/auth-credential-faults.test.mjs tests/integration/device-keys-browser.test.mjs tests/integration/e2ee-session-browser.test.mjs
 
 # Verify the Phase 6 device key and E2EE IndexedDB store in Chromium. This
 # reads the source modules and needs no built page, Worker, or D1.

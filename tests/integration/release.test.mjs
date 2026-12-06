@@ -21,6 +21,7 @@ test("release contains linked HTML, JavaScript, and MoonBit-derived CSS", async 
     "sync-transport.js",
     "sync-shell.js",
     "device-keys.js",
+    "e2ee-sync.js",
     "sync-contract-e2ee.mjs",
   ])
     await access(join(release, "web", asset));

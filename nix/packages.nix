@@ -18,6 +18,7 @@ let
       ../apps/web/public/auth-shell.js
       ../apps/web/public/auth-state.js
       ../apps/web/public/device-keys.js
+      ../apps/web/public/e2ee-sync.js
       ../apps/web/public/persistence-transactions.js
       ../apps/web/public/persistence.js
       ../apps/web/public/planner-document.js
@@ -112,7 +113,7 @@ let
       moon check --frozen --target js --deny-warn
       moon test --frozen --target js --deny-warn -p beso1225/tanikun-web/app -p beso1225/tanikun-web/cmd/browser
       moon build --frozen --target js --release --deny-warn
-      node --test tests/integration/planner-record-reader.test.mjs tests/integration/moonbit-export.test.mjs tests/integration/tailwind.test.mjs tests/integration/planner-document.test.mjs tests/integration/persistence.test.mjs tests/integration/auth-client.test.mjs tests/integration/auth-state.test.mjs tests/integration/auth-persistence.test.mjs tests/integration/sync-transport.test.mjs tests/integration/sync-coordinator.test.mjs tests/integration/sync-account-fence.test.mjs tests/integration/e2ee-contract.test.mjs
+      node --test tests/integration/planner-record-reader.test.mjs tests/integration/moonbit-export.test.mjs tests/integration/tailwind.test.mjs tests/integration/planner-document.test.mjs tests/integration/persistence.test.mjs tests/integration/auth-client.test.mjs tests/integration/auth-state.test.mjs tests/integration/auth-persistence.test.mjs tests/integration/sync-transport.test.mjs tests/integration/sync-coordinator.test.mjs tests/integration/sync-account-fence.test.mjs tests/integration/e2ee-contract.test.mjs tests/integration/sync-contract.test.mjs
     '';
     installPhase = ''
       mkdir -p "$out"
@@ -138,7 +139,7 @@ let
       moon fmt --check
       moon check --frozen --target js --deny-warn
       moon test --frozen --target js --deny-warn -p beso1225/tanikun-api
-      node --test tests/integration/moonbit-export.test.mjs tests/integration/parse-jsonc.test.mjs tests/integration/deployment-config.test.mjs tests/integration/e2ee-contract.test.mjs
+      node --test tests/integration/moonbit-export.test.mjs tests/integration/parse-jsonc.test.mjs tests/integration/deployment-config.test.mjs tests/integration/e2ee-contract.test.mjs tests/integration/sync-contract.test.mjs
     '';
     # Keep the bridge's relative imports intact. The WebAuthn verifier and the
     # Phase 5 API entry are bundled into self-contained ESM files so the release
@@ -154,7 +155,7 @@ let
     installPhase = ''
       mkdir -p "$out/apps/api/bridges" "$out/apps/api/http" "$out/apps/api/repositories" "$out/apps/api/rate-limits" "$out/apps/api/migrations" "$out/apps/api/session" "$out/apps/api/webauthn" "$out/packages/sync-contract" "$out/_build/js/release/build/beso1225/tanikun-api"
       cp apps/api/bridges/*.mjs "$out/apps/api/bridges/"
-      cp apps/api/http/auth.mjs apps/api/http/auth-routes.mjs apps/api/http/devices.mjs apps/api/http/errors.mjs apps/api/http/json.mjs apps/api/http/respond.mjs apps/api/http/session-auth.mjs apps/api/http/sync.mjs apps/api/http/webauthn.mjs "$out/apps/api/http/"
+      cp apps/api/http/auth.mjs apps/api/http/auth-routes.mjs apps/api/http/devices.mjs apps/api/http/key-state.mjs apps/api/http/errors.mjs apps/api/http/json.mjs apps/api/http/respond.mjs apps/api/http/session-auth.mjs apps/api/http/sync.mjs apps/api/http/webauthn.mjs "$out/apps/api/http/"
       cp apps/api/repositories/*.mjs "$out/apps/api/repositories/"
       cp apps/api/rate-limits/*.mjs "$out/apps/api/rate-limits/"
       cp apps/api/session/*.mjs "$out/apps/api/session/"
