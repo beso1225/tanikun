@@ -384,9 +384,16 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
           wrap,
           membership,
         );
-        if (overlap?.status === "read_back") return overlap;
-        if (overlap?.keyState)
+        if (overlap?.status === "read_back") {
+          if (overlap.deviceState === "revoked")
+            throw new SyncError("device_revoked");
+          return overlap;
+        }
+        if (overlap?.keyState) {
+          if (overlap.deviceState === "revoked")
+            throw new SyncError("device_revoked");
           throw conflict("key_state_conflict", overlap.keyState);
+        }
         throw new SyncError("key_state_conflict");
       }
       if (document.last_seq !== cutoff) {
