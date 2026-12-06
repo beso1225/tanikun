@@ -1930,15 +1930,15 @@ may renew or recover its own credential with the proof described above.
 
 ## Deployment gates
 
-| Gate                         | Rule                                                                                                                                                 |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Session mode encryption      | Enabled only when AES envelopes and initialized key state are required. Session mode never accepts `none`.                                           |
-| Dev bearer                   | The only mode that accepts `crypto_algorithm: none`, and only locally.                                                                               |
-| New routes                   | Every device, key-state, pairing, rotation, and revocation route is closed unless its gate is on.                                                    |
-| Closed gate response         | Indistinguishable `404 not_found` before routing, auth, or D1.                                                                                       |
-| Default, preview, production | Reject session mode, plaintext sync, dev auth, dev mappings, test document ids, and every unapproved key endpoint.                                   |
-| PRF                          | Deferred with the [Phase 5 physical evidence](PHASE_5_PRF_RESULTS.md). No Phase 6 flow requests, requires, stores, forwards, or displays PRF output. |
-| Claims                       | No production cryptographic-blindness claim until #213's packaged proof and Phase 8 review.                                                          |
+| Gate                         | Rule                                                                                                                                                                                                             |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Session mode encryption      | Enabled only when AES envelopes and initialized key state are required. Session mode never accepts `none`.                                                                                                       |
+| Dev bearer                   | The only mode that accepts `crypto_algorithm: none`, and only locally.                                                                                                                                           |
+| New routes                   | Every device, key-state, pairing, rotation, and revocation route is closed unless its gate is on.                                                                                                                |
+| Closed gate response         | Indistinguishable from the active mode's ordinary unknown route: same Origin handling, status, body, and headers; no auth or D1 access. A wrong Origin therefore keeps the mode's normal `403 origin_forbidden`. |
+| Default, preview, production | Reject session mode, plaintext sync, dev auth, dev mappings, test document ids, and every unapproved key endpoint.                                                                                               |
+| PRF                          | Deferred with the [Phase 5 physical evidence](PHASE_5_PRF_RESULTS.md). No Phase 6 flow requests, requires, stores, forwards, or displays PRF output.                                                             |
+| Claims                       | No production cryptographic-blindness claim until #213's packaged proof and Phase 8 review.                                                                                                                      |
 
 The deployment check runs before deployment in addition to the request-time
 `404`. A missing, incomplete, or ambiguous mode fails closed. A storage or

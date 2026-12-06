@@ -80,6 +80,12 @@ document's `last_seq`. No route returns another device's wraps. The caller's
 memberships, confirmations, and transitions carry no secret and are returned so
 the client can recompute the roster hash and verify every MAC.
 
+Issue #208 has exactly one epoch, so this response returns that epoch's records. #210
+owns retained-epoch paging and any wider key-state response page. Until then the
+route applies the unchanged ADR-0013 8 MiB response cap as a defensive bound and
+fails closed with `503 temporarily_unavailable` if a future row set would exceed
+it.
+
 ### `POST` epoch-1 body
 
 ```json
@@ -187,9 +193,9 @@ Every command ran inside `nix develop` on branch
 
 | Command                                                                            | Result                                                    |
 | ---------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `just test`                                                                        | 168 passed, 0 failed                                      |
-| `just test-d1`                                                                     | 436 passed, 0 failed                                      |
-| `just test-browser`                                                                | 110 passed, 0 failed                                      |
+| `just test`                                                                        | 176 passed, 0 failed                                      |
+| `just test-d1`                                                                     | 536 passed, 0 failed                                      |
+| `just test-browser`                                                                | 124 passed, 0 failed                                      |
 | `just test-sync`                                                                   | 49 passed, 1 skipped (packaged-only case), 0 failed       |
 | `just test-session-proof`                                                          | 17 passed, 3 skipped (packaged-only cases), 0 failed      |
 | `just lint`                                                                        | passed                                                    |
@@ -201,3 +207,6 @@ Every command ran inside `nix develop` on branch
 
 The packaged-only session cases are skipped when `TANIKUN_WEB_DIST` and
 `TANIKUN_API_DIST` are unset; the same suite passes with both Nix outputs set.
+These counts were recorded after the round 1 review revisions; the earlier row
+for `just test-d1` was stale because the review branch had added cases after that
+table was written.
