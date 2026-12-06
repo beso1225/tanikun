@@ -148,6 +148,10 @@ it("migrates a populated Phase 5 database forward without rewriting rows", async
   ]);
 
   await applyD1Migrations(env.DB, migrationsNamed("0004_e2ee_storage.sql"));
+  await applyD1Migrations(
+    env.DB,
+    migrationsNamed("0005_e2ee_transaction_ledgers.sql"),
+  );
 
   expect(
     (await queryAll("SELECT name FROM d1_migrations ORDER BY name")).map(
@@ -158,6 +162,7 @@ it("migrates a populated Phase 5 database forward without rewriting rows", async
     "0002_auth_storage.sql",
     "0003_auth_rate_limits.sql",
     "0004_e2ee_storage.sql",
+    "0005_e2ee_transaction_ledgers.sql",
   ]);
   expect(
     await queryAll(
@@ -178,6 +183,7 @@ it("migrates a populated Phase 5 database forward without rewriting rows", async
     { name: "document_epochs" },
     { name: "document_key_state" },
     { name: "documents" },
+    { name: "e2ee_operation_ledger" },
     { name: "epoch_transitions" },
     { name: "key_confirmations" },
     { name: "pairing_grant_snapshots" },
@@ -1622,4 +1628,54 @@ it("permits repeated AES nonces in the change log and enforces the session ledge
       }),
     ),
   ).rejects.toThrow(/session_nonce_change_id_shape/u);
+
+  await env.DB.prepare(
+    "INSERT INTO e2ee_operation_ledger (document_id, operation_kind, operation_id, request_digest, result_json, committed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+  )
+    .bind(
+      documentId,
+      "rotation",
+      "z".repeat(22),
+      bytes(0x51, 32),
+      new TextEncoder().encode('{"status":"committed"}'),
+      NOW,
+    )
+    .run();
+  await expect(
+    env.DB.prepare(
+      "UPDATE e2ee_operation_ledger SET result_json = ?2 WHERE operation_id = ?1",
+    )
+      .bind("z".repeat(22), new TextEncoder().encode('{"status":"other"}'))
+      .run(),
+  ).rejects.toThrow(/ledger_immutable/u);
+  await expect(
+    insertRow("e2ee_operation_ledger", {
+      document_id: documentId,
+      operation_kind: "activation",
+      operation_id: "y".repeat(22),
+      request_digest: bytes(0x52, 32),
+      result_json: new TextEncoder().encode('{"status":"committed"}'),
+      committed_at: NOW,
+    }),
+  ).rejects.toThrow(/ledger_operation_kind/u);
+  await expect(
+    insertRow("e2ee_operation_ledger", {
+      document_id: documentId,
+      operation_kind: "rotation",
+      operation_id: "short",
+      request_digest: bytes(0x53, 32),
+      result_json: new TextEncoder().encode('{"status":"committed"}'),
+      committed_at: NOW,
+    }),
+  ).rejects.toThrow(/ledger_operation_identifier_shape/u);
+  await expect(
+    insertRow("e2ee_operation_ledger", {
+      document_id: documentId,
+      operation_kind: "revocation",
+      operation_id: "x".repeat(22),
+      request_digest: bytes(0x54, 31),
+      result_json: new TextEncoder().encode('{"status":"committed"}'),
+      committed_at: NOW,
+    }),
+  ).rejects.toThrow(/ledger_request_digest_shape/u);
 });

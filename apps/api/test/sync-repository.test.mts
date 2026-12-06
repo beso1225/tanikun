@@ -51,6 +51,7 @@ it("migrates an empty D1 database and records a repeatable schema version", asyn
     "0002_auth_storage.sql",
     "0003_auth_rate_limits.sql",
     "0004_e2ee_storage.sql",
+    "0005_e2ee_transaction_ledgers.sql",
   ]);
 });
 
