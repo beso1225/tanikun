@@ -4471,6 +4471,83 @@ describe("round 3 regressions", () => {
     expect((await deviceBy(deviceB.device_id)).state).toBe("revoked");
   });
 
+  it("normalizes a failed cutover limit snapshot to temporarily_unavailable", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const at = NOW + 61_000;
+    const later = await context(at);
+    const keyState = await liveKeyState();
+    const rosterHash = blobText(keyState.roster_hash);
+    const request = await rotationRequest({
+      rotationId: rotationIdOne,
+      survivors: [deviceA],
+      expectedRosterHash: rosterHash,
+    });
+    for (let index = 0; index < 5; index += 1) {
+      await later.rateLimit.enforce(
+        [E2EE_RATE_LIMIT_POLICIES.epochRotationDocument],
+        { account: documentId },
+      );
+    }
+    const racing = createE2eeTransactionRepository(faultyDb({ failAt: 0 }), {
+      now: () => at,
+      rateLimit: later.rateLimit.enforce,
+    });
+    const error = await captureError(() =>
+      racing.revokeDevice({
+        ownerId,
+        documentId,
+        deviceId: deviceB.device_id,
+        revocationId: b64url(bytes(0xee, 16)),
+        expectedActiveKeyVersion: 1,
+        expectedRotationId: "",
+        expectedRosterHash: rosterHash,
+        cutover: {
+          callerDeviceId: deviceA.device_id,
+          rotationId: rotationIdOne,
+          rosterHash: request.rosterHash,
+          survivors: request.survivors,
+          wraps: request.wraps,
+          memberships: request.memberships,
+          confirmations: request.confirmations,
+          transition: request.transition,
+        },
+      }),
+    );
+    expect(error).toMatchObject({ code: "temporarily_unavailable" });
+    expect((await deviceBy(deviceB.device_id)).state).toBe("active");
+    expect(await countRows("e2ee_operation_ledger")).toBe(0);
+  });
+
+  it("normalizes a failed rotation limit snapshot to temporarily_unavailable", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const at = NOW + 61_000;
+    const later = await context(at);
+    const keyState = await liveKeyState();
+    const request = await rotationRequest({
+      rotationId: rotationIdOne,
+      survivors: [deviceA, deviceB],
+      expectedRosterHash: blobText(keyState.roster_hash),
+    });
+    for (let index = 0; index < 5; index += 1) {
+      await later.rateLimit.enforce(
+        [E2EE_RATE_LIMIT_POLICIES.epochRotationDocument],
+        { account: documentId },
+      );
+    }
+    const racing = createE2eeTransactionRepository(faultyDb({ failAt: 0 }), {
+      now: () => at,
+      rateLimit: later.rateLimit.enforce,
+    });
+    const error = await captureError(() => rotate(racing, request));
+    expect(error).toMatchObject({ code: "temporarily_unavailable" });
+    expect(await countRows("document_epochs")).toBe(1);
+    expect(await countRows("e2ee_operation_ledger")).toBe(0);
+  });
+
   it("preserves the cutover limit when nothing committed or moved", async () => {
     await seedEpochOne();
     const { repository } = await context();

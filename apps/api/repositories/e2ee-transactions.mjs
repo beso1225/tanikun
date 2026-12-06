@@ -1063,7 +1063,14 @@ export function createE2eeTransactionRepository(db, options = {}) {
           )
           .bind(deviceId, ownerId),
       );
-    const results = await db.batch(statements);
+    let results;
+    try {
+      results = await db.batch(statements);
+    } catch (error) {
+      // Keep the repository's storage contract: a D1 fault inside the snapshot
+      // is a stable `temporarily_unavailable`, never a raw D1 exception.
+      throw storageError(error);
+    }
     return {
       ledger: results[0].results[0] ?? null,
       keyState: results[1].results[0] ?? null,
