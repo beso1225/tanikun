@@ -67,6 +67,28 @@ function malformed() {
   return { kind: K.MALFORMED_RESPONSE, retryable: false };
 }
 
+// A failure after the response header has been validated still carries the
+// trustworthy observed cursor, so the caller can persist high-water evidence
+// before rejecting the page.
+function malformedWith(code, cursor) {
+  const result = malformed();
+  if (typeof code === "string") result.code = code;
+  if (isCursor(cursor)) {
+    result.cursor = cursor;
+    result.observedCursor = cursor;
+  }
+  return result;
+}
+
+function payloadIsTruncated(change) {
+  if (change?.crypto_algorithm !== "AES-256-GCM") return false;
+  try {
+    return atob(change.payload ?? "").length < 17;
+  } catch {
+    return false;
+  }
+}
+
 function invalid(code = "malformed_request") {
   return { kind: K.INVALID_REQUEST, code, retryable: false };
 }
@@ -258,17 +280,21 @@ function parsePull(documentId, after, limit, response, text) {
   let expected = after;
   try {
     for (const change of body.changes) {
+      if (payloadIsTruncated(change))
+        return malformedWith("payload_truncated", body.cursor);
       const { server_sequence } = validateStoredEnvelope(change, documentId);
-      if (server_sequence !== expected + 1) return malformed();
+      if (server_sequence !== expected + 1)
+        return malformedWith("malformed_response", body.cursor);
       expected = server_sequence;
     }
   } catch {
-    return malformed();
+    return malformedWith("malformed_response", body.cursor);
   }
   if (body.changes.length === 0) {
-    if (body.next_cursor !== after || body.cursor !== after) return malformed();
+    if (body.next_cursor !== after || body.cursor !== after)
+      return malformedWith("malformed_response", body.cursor);
   } else if (body.next_cursor !== expected) {
-    return malformed();
+    return malformedWith("malformed_response", body.cursor);
   }
   return {
     kind: K.PULLED,

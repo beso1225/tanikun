@@ -894,9 +894,7 @@ export function createDeviceKeyStore({
     return {
       deviceId: record.deviceId,
       publicKey: { ...record.publicKey },
-      recoveryPublicKey: { ...record.recoveryPublicKey },
       devicePrivateKey: record.devicePrivateKey,
-      recoveryPrivateKey: record.recoveryPrivateKey,
     };
   }
 

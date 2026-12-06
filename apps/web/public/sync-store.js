@@ -93,7 +93,43 @@ const scopePrefix = (scope) => `${scope}|`;
     };
 
     return {
+      // Ordinary insertion is insert-if-absent. The save hook, a sync scan, and
+      // another tab can select the same local change concurrently; only the
+      // first producer may persist the ciphertext envelope. Overwriting a
+      // committed envelope under a fresh nonce would break exact-byte retry.
+      // The transaction re-checks the outbox and seen stores, so the decision
+      // cannot be invalidated between the caller's snapshot and this write.
       async enqueue(scope, entries) {
+        if (entries.length === 0) return;
+        await run([outboxStore, seenStore], "readwrite", (transaction) => {
+          const outbox = transaction.objectStore(outboxStore);
+          const seen = transaction.objectStore(seenStore);
+          for (const entry of entries) {
+            const key = scopeKey(scope, entry.change_id);
+            const existing = outbox.get(key);
+            existing.addEventListener(
+              "success",
+              () => {
+                if (existing.result !== undefined) return;
+                const remote = seen.get(key);
+                remote.addEventListener(
+                  "success",
+                  () => {
+                    if (remote.result !== undefined) return;
+                    outbox.add({ ...entry, scope }, key);
+                  },
+                  { once: true },
+                );
+              },
+              { once: true },
+            );
+          }
+        });
+      },
+
+      // Conditional replacement for legacy plaintext migration only. The
+      // coordinator never uses this path for a ciphertext envelope.
+      async replace(scope, entries) {
         if (entries.length === 0) return;
         await run([outboxStore], "readwrite", (transaction) => {
           const store = transaction.objectStore(outboxStore);
