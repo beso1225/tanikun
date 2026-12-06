@@ -4284,6 +4284,424 @@
     },
     "payload": "AAAAAAAAAAAAAAAAAAAAAAA="
   },
+  "session": {
+    "environment": {
+      "AUTH_MODE": "session",
+      "APP_ENV": "test",
+      "AUTH_ORIGIN": "https://localhost:4300",
+      "RP_ID": "localhost",
+      "PHASE6_DEVICE_GATE": "enabled",
+      "DEV_AUTH": null
+    },
+    "environment_note": "Session-mode cases run through a real Phase 5 session and a registered device credential. DEV_AUTH is absent.",
+    "document_id": "11111111-1111-4111-8111-111111111111",
+    "key_version": 1,
+    "plaintext_cutoff_seq": 3,
+    "key_state_epoch_one": {
+      "document_id": "11111111-1111-4111-8111-111111111111",
+      "active_key_version": 1,
+      "roster_hash": "lvBQb5QFKBi4sdUAUBOO5r5fNqBWIw45PtcxhBnMDvI",
+      "plaintext_cutoff_seq": 3,
+      "plaintext_prefix_digest": "ftN9Tvzso2py-0RV_JDKEiU4dKQUnY311oD1w2usu2E",
+      "write_paused": false,
+      "pending_cutover": false,
+      "rotation_id": "",
+      "updated_at": 1767225600000
+    },
+    "key_state_paused": {
+      "document_id": "11111111-1111-4111-8111-111111111111",
+      "active_key_version": 1,
+      "roster_hash": "l6YQm5MoSZbEUZ_KZZNxGDSt3gbQxjFMiUQmNAbZ5fs",
+      "plaintext_cutoff_seq": 3,
+      "plaintext_prefix_digest": "ftN9Tvzso2py-0RV_JDKEiU4dKQUnY311oD1w2usu2E",
+      "write_paused": true,
+      "pending_cutover": true,
+      "rotation_id": "",
+      "updated_at": 1767225600000
+    },
+    "max_plaintext_bytes": 262128,
+    "cases": [
+      {
+        "name": "key_state.epoch_one",
+        "kind": "wire",
+        "request": {
+          "method": "GET",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/key-state"
+        },
+        "response": {
+          "status": 200
+        },
+        "assertion": "A committed epoch-1 key state with cutoff, digest, and one active share."
+      },
+      {
+        "name": "key_state.paused",
+        "kind": "wire",
+        "request": {
+          "method": "GET",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/key-state"
+        },
+        "response": {
+          "status": 200
+        },
+        "assertion": "A paused cutover row with both pause flags and the unchanged roster."
+      },
+      {
+        "name": "key_state_conflict",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/key-state"
+        },
+        "response": {
+          "status": 409,
+          "body": {
+            "error": {
+              "code": "key_state_conflict"
+            }
+          }
+        },
+        "assertion": "Another device's epoch-1 win returns 409 plus the current key state."
+      },
+      {
+        "name": "init_retry_same_device",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/key-state"
+        },
+        "response": {
+          "status": 200
+        },
+        "assertion": "The winning initialization retried byte-equal returns 200 and the current state."
+      },
+      {
+        "name": "init_retry_after_reissuance",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/key-state"
+        },
+        "response": {
+          "status": 200
+        },
+        "assertion": "The init retry still succeeds after a later enrollment reissues the confirmation set."
+      },
+      {
+        "name": "cutoff_conflict",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/key-state"
+        },
+        "response": {
+          "status": 409,
+          "body": {
+            "error": {
+              "code": "cutoff_conflict"
+            }
+          }
+        },
+        "assertion": "A stale expected_cutoff with no key state returns 409 and the cutoff."
+      },
+      {
+        "name": "session_aes_append",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes"
+        },
+        "response": {
+          "status": 200
+        },
+        "assertion": "A valid AES envelope is accepted with the active key_version."
+      },
+      {
+        "name": "session_none_append",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes"
+        },
+        "response": {
+          "status": 409,
+          "body": {
+            "error": {
+              "code": "plaintext_not_allowed"
+            }
+          }
+        },
+        "assertion": "A new session none append returns 409 with no write."
+      },
+      {
+        "name": "session_none_duplicate",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes"
+        },
+        "response": {
+          "status": 200
+        },
+        "assertion": "A byte-equal duplicate of a committed none row is a no-write 200 after key state."
+      },
+      {
+        "name": "session_append_before_key_state",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes"
+        },
+        "response": {
+          "status": 409,
+          "body": {
+            "error": {
+              "code": "key_not_initialized"
+            }
+          }
+        },
+        "assertion": "Any append before initialization returns 409, including a legacy replay."
+      },
+      {
+        "name": "all_duplicate_gapped_log",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes"
+        },
+        "response": {
+          "status": 409,
+          "body": {
+            "error": {
+              "code": "log_gap"
+            }
+          }
+        },
+        "assertion": "An all-duplicate batch against a gapped log still returns 409 and writes nothing."
+      },
+      {
+        "name": "retired_same_id_mismatch",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes"
+        },
+        "response": {
+          "status": 409,
+          "body": {
+            "error": {
+              "code": "change_conflict"
+            }
+          }
+        },
+        "assertion": "A different envelope for a retired-epoch committed ID returns 409."
+      },
+      {
+        "name": "post_cutoff_none_pull",
+        "kind": "wire",
+        "request": {
+          "method": "GET",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes?after=0&limit=100"
+        },
+        "response": {
+          "status": 409,
+          "body": {
+            "error": {
+              "code": "plaintext_not_allowed"
+            }
+          }
+        },
+        "assertion": "A pull page containing a post-cutoff none row returns 409."
+      },
+      {
+        "name": "sealed_prefix_boundary",
+        "kind": "wire",
+        "request": {
+          "method": "GET",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes?after=0&limit=100"
+        },
+        "response": {
+          "status": 200
+        },
+        "assertion": "none rows at or below the cutoff are returned; the client stages and checks the digest."
+      },
+      {
+        "name": "oversized_plaintext_local",
+        "kind": "client",
+        "code": "payload_too_large",
+        "assertion": "262129 plaintext bytes stop locally and are never uploaded."
+      },
+      {
+        "name": "oversized_ciphertext_backstop",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes"
+        },
+        "response": {
+          "status": 413,
+          "body": {
+            "error": {
+              "code": "request_too_large"
+            }
+          }
+        },
+        "assertion": "A submitted payload above 262144 bytes returns 413."
+      },
+      {
+        "name": "paused_duplicate_precedence",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes"
+        },
+        "response": {
+          "status": 409,
+          "body": {
+            "error": {
+              "code": "write_paused"
+            }
+          }
+        },
+        "assertion": "A byte-equal duplicate succeeds while paused; a new envelope returns write_paused.",
+        "duplicate_status": 200
+      },
+      {
+        "name": "stale_same_id_conflict",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes"
+        },
+        "response": {
+          "status": 409,
+          "body": {
+            "error": {
+              "code": "change_conflict"
+            }
+          }
+        },
+        "assertion": "A different envelope for a committed change_id returns 409."
+      },
+      {
+        "name": "byte_capped_batch",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes"
+        },
+        "response": {
+          "status": 413,
+          "body": {
+            "error": {
+              "code": "request_too_large"
+            }
+          }
+        },
+        "assertion": "A 20-envelope batch above 4 MiB is rejected without a partial write."
+      },
+      {
+        "name": "malformed_key_state_id",
+        "kind": "wire",
+        "request": {
+          "method": "GET",
+          "path": "/api/v1/sync/documents/not-a-uuid/key-state"
+        },
+        "response": {
+          "status": 400,
+          "body": {
+            "error": {
+              "code": "malformed_request"
+            }
+          }
+        },
+        "assertion": "A malformed document identifier is 400."
+      },
+      {
+        "name": "foreign_key_state_id",
+        "kind": "wire",
+        "request": {
+          "method": "GET",
+          "path": "/api/v1/sync/documents/22222222-2222-4222-8222-222222222222/key-state"
+        },
+        "response": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": "not_found"
+            }
+          }
+        },
+        "assertion": "A missing or foreign document identifier is indistinguishable 404."
+      },
+      {
+        "name": "malformed_device_id",
+        "kind": "wire",
+        "request": {
+          "method": "GET",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/key-state"
+        },
+        "response": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": "device_session_invalid"
+            }
+          }
+        },
+        "assertion": "A missing or non-canonical device credential is 403 before any D1 key-state read."
+      },
+      {
+        "name": "session_none_append_dev_bearer_control",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes"
+        },
+        "response": {
+          "status": 200
+        },
+        "mode": "dev_bearer",
+        "assertion": "The dev-bearer none path still succeeds, proving the downgrade gate is mode-scoped."
+      },
+      {
+        "name": "dev_bearer_new_write_no_phase6_state",
+        "kind": "wire",
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/sync/documents/11111111-1111-4111-8111-111111111111/changes"
+        },
+        "response": {
+          "status": 200
+        },
+        "mode": "dev_bearer",
+        "assertion": "A new dev-bearer none write succeeds with no key state, epoch, share, or pause row."
+      },
+      {
+        "name": "staging_bad_page_high_water",
+        "kind": "client",
+        "code": "plaintext_prefix_mismatch",
+        "assertion": "A bad later prefix page advances observed high-water; the next regressed page is rejected."
+      },
+      {
+        "name": "counter_claim_new_epoch",
+        "kind": "client",
+        "code": null,
+        "assertion": "A device that first stores a new epoch key creates its counter and claim at 0."
+      },
+      {
+        "name": "counter_restore_stop",
+        "kind": "client",
+        "code": "nonce_counter_lost",
+        "assertion": "A restored older counter with an existing claim stops with nonce_counter_lost."
+      },
+      {
+        "name": "counter_partial_loss",
+        "kind": "client",
+        "code": "nonce_counter_lost",
+        "assertion": "A missing counter with a claim stops; a missing wrap alone re-fetches the own wrap."
+      }
+    ]
+  },
   "response_assertions": {
     "body_comparison": "exact JSON value; null means no response bytes",
     "required_headers": "case-insensitive names; required values must match",
