@@ -772,6 +772,9 @@ test("malformed JSON, content type, and envelopes are explicit results", async (
   assert.deepEqual(cursorResult, {
     kind: K.MALFORMED_RESPONSE,
     retryable: false,
+    code: "malformed_response",
+    cursor: valid.cursor,
+    observedCursor: valid.cursor,
   });
   const missingAcceptance = structuredClone(caseByName("append").response.body);
   missingAcceptance.accepted = [];

@@ -21,6 +21,7 @@
  */
 
 import {
+  CREDENTIAL_RENEWAL_WINDOW_MS,
   E2EE_DEVICE_DATABASE,
   E2EE_DEVICE_STORES,
   E2EE_DEVICE_VERSION,
@@ -379,7 +380,7 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
   // The epoch handle and its share claim are created exactly once, in one
   // transaction. A missing counter beside an existing claim is a lost counter,
   // never a fresh epoch.
-  async function persistEpoch(scope, record) {
+  async function persistEpoch(scope, record, { createClaim = false } = {}) {
     const keysKey = keyName(EPOCH_RECORD, scope);
     const counterKey = keyName(
       COUNTER_RECORD,
@@ -405,7 +406,11 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
       },
       keysKey,
     );
-    if (existingCounter === undefined)
+    if (existingCounter === undefined) {
+      // Only an authenticated first installation may create the claim. A
+      // surviving wrap, or any other installation evidence, means the epoch was
+      // already in use; recreating the counter at zero would reuse nonces.
+      if (!createClaim) fail("nonce_counter_lost");
       counters.put(
         {
           version: SESSION_RECORD_VERSION,
@@ -418,6 +423,7 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
         },
         counterKey,
       );
+    }
     await transactionDone(transaction);
   }
 
@@ -962,9 +968,8 @@ export function createKeyStateTransport({
       headers["Content-Type"] = "application/json";
       headers["X-CSRF-Token"] = getCsrfToken();
     }
-    let response;
     try {
-      response = await fetch(path(documentId), {
+      const response = await fetch(path(documentId), {
         method,
         cache: "no-store",
         credentials: "same-origin",
@@ -972,30 +977,32 @@ export function createKeyStateTransport({
         ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
         signal: controller.signal,
       });
+      if (!response.ok) {
+        const failure = await readErrorBody(response);
+        const error = new E2eeSessionError(failure.code, {
+          status: response.status,
+          retryAfter: Number(response.headers.get("Retry-After")) || undefined,
+        });
+        if (isRecord(failure.body?.key_state))
+          error.keyState = failure.body.key_state;
+        if (Number.isSafeInteger(failure.body?.cutoff))
+          error.cutoff = failure.body.cutoff;
+        throw error;
+      }
+      try {
+        return await response.json();
+      } catch (error) {
+        if (error?.name === "AbortError") throw error;
+        throw new E2eeSessionError("malformed_response", {
+          status: response.status,
+        });
+      }
     } catch (error) {
+      if (error instanceof E2eeSessionError) throw error;
       throw transportFailure(error);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
-    }
-    if (!response.ok) {
-      const failure = await readErrorBody(response);
-      const error = new E2eeSessionError(failure.code, {
-        status: response.status,
-        retryAfter: Number(response.headers.get("Retry-After")) || undefined,
-      });
-      if (isRecord(failure.body?.key_state))
-        error.keyState = failure.body.key_state;
-      if (Number.isSafeInteger(failure.body?.cutoff))
-        error.cutoff = failure.body.cutoff;
-      throw error;
-    }
-    try {
-      return await response.json();
-    } catch {
-      throw new E2eeSessionError("malformed_response", {
-        status: response.status,
-      });
     }
   }
 
@@ -1034,9 +1041,8 @@ export function createDeviceHttpTransport({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const headerCredential = body.credential ?? credential();
-    let response;
     try {
-      response = await fetch(path(target), {
+      const response = await fetch(path(target), {
         method: "POST",
         cache: "no-store",
         credentials: "same-origin",
@@ -1056,63 +1062,61 @@ export function createDeviceHttpTransport({
             ? {}
             : { registration_recovery: body.registrationRecovery }),
         }),
+        signal: controller.signal,
       });
+      if (!response.ok) {
+        const failure = await readErrorBody(response);
+        throw new E2eeSessionError(failure.code, {
+          status: response.status,
+        });
+      }
+      return await response.json();
     } catch (error) {
+      if (error instanceof E2eeSessionError) throw error;
       throw transportFailure(error);
     } finally {
       clearTimeout(timer);
     }
-    if (!response.ok) {
-      const failure = await readErrorBody(response);
-      const error = new E2eeSessionError(failure.code, {
-        status: response.status,
-      });
-      throw error;
-    }
-    return response.json();
   }
 
   async function state(id, deviceId) {
     const target = id ?? documentId;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let response;
     try {
-      response = await fetch(path(target), {
+      const response = await fetch(path(target), {
         method: "GET",
         cache: "no-store",
         credentials: "same-origin",
         headers: { Accept: "application/json" },
         signal: controller.signal,
       });
+      if (!response.ok) {
+        const failure = await readErrorBody(response);
+        throw new E2eeSessionError(failure.code, {
+          status: response.status,
+        });
+      }
+      const body = await response.json();
+      const row = (body.devices ?? []).find(
+        (candidate) => candidate.device_id === deviceId,
+      );
+      return row?.state ?? null;
     } catch (error) {
+      if (error instanceof E2eeSessionError) throw error;
       throw transportFailure(error);
     } finally {
       clearTimeout(timer);
     }
-    if (!response.ok) {
-      const failure = await readErrorBody(response);
-      throw new E2eeSessionError(failure.code, { status: response.status });
-    }
-    let body;
-    try {
-      body = await response.json();
-    } catch {
-      throw new E2eeSessionError("malformed_response");
-    }
-    const row = (body.devices ?? []).find(
-      (candidate) => candidate.device_id === deviceId,
-    );
-    return row?.state ?? null;
   }
 
-  async function action(deviceId, suffix, body = null) {
+  async function action(deviceId, suffix, body = null, headerOverride) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const headerCredential = credential();
-    let response;
+    const headerCredential =
+      typeof headerOverride === "string" ? headerOverride : credential();
     try {
-      response = await fetch(
+      const response = await fetch(
         new URL(
           `/api/v1/sync/documents/${documentId}/devices/${deviceId}/${suffix}`,
           base.origin,
@@ -1133,26 +1137,37 @@ export function createDeviceHttpTransport({
           signal: controller.signal,
         },
       );
+      if (!response.ok) {
+        const failure = await readErrorBody(response);
+        throw new E2eeSessionError(failure.code, {
+          status: response.status,
+        });
+      }
+      return await response.json();
     } catch (error) {
+      if (error instanceof E2eeSessionError) throw error;
       throw transportFailure(error);
     } finally {
       clearTimeout(timer);
     }
-    if (!response.ok) {
-      const failure = await readErrorBody(response);
-      throw new E2eeSessionError(failure.code, { status: response.status });
-    }
-    return response.json();
   }
 
   return Object.freeze({
     register: ({ documentId: id, ...body }) => send(id, body),
-    renewOptions: ({ deviceId }) => action(deviceId, "renew/options"),
-    renewConfirm: ({ deviceId, rotationId, credential: candidate }) =>
-      action(deviceId, "renew/confirm", {
-        rotation_id: rotationId,
-        credential: candidate,
-      }),
+    renewOptions: ({ deviceId, credential: presented }) =>
+      action(deviceId, "renew/options", null, presented),
+    renewConfirm: ({
+      deviceId,
+      credential: presented,
+      rotationId,
+      candidate,
+    }) =>
+      action(
+        deviceId,
+        "renew/confirm",
+        { rotation_id: rotationId, credential: candidate },
+        presented,
+      ),
     recoveryOptions: ({ deviceId }) => action(deviceId, "recovery/options"),
     recoveryVerify: ({ deviceId, challengeId, signature }) =>
       action(deviceId, "recovery/verify", {
@@ -1217,6 +1232,9 @@ export function createE2eeSession({
   deviceState = null,
   ensureDevice = null,
   refreshDevice = null,
+  fence = null,
+  locks = globalThis.navigator?.locks,
+  authLock = "tanikun-auth-v1",
   now = Date.now,
 } = {}) {
   if (!crypto?.subtle) throw new E2eeSessionError("crypto_unavailable");
@@ -1241,6 +1259,20 @@ export function createE2eeSession({
 
   const recheck = async () => {
     if (verifySession) await verifySession();
+  };
+
+  // Durable E2EE writes that must be ordered against an account-generation
+  // change take the same Phase 5 auth mutation lock the device store uses.
+  const withIdentityMutation = async (generation, signal, operation) => {
+    const run = async () => {
+      guard(generation, signal);
+      if (fence) await fence();
+      guard(generation, signal);
+      return operation();
+    };
+    if (locks?.request)
+      return locks.request(authLock, { mode: "exclusive" }, run);
+    return run();
   };
 
   async function readState(signal, generation = operationGeneration) {
@@ -1273,14 +1305,16 @@ export function createE2eeSession({
     if (material === null) fail("device_missing");
     let credential = await deviceStore.readCredential(scope);
     if (credential === null) fail("device_missing");
+    const remaining = credential.expiresAt - now();
     if (
       device?.credential !== credential.credential &&
       typeof refreshDevice === "function" &&
-      credential.expiresAt <= now()
+      remaining <= CREDENTIAL_RENEWAL_WINDOW_MS + 60 * 60 * 1000
     ) {
       await refreshDevice({
         documentId: scope.documentId,
         deviceId: material.deviceId,
+        expired: remaining <= 0,
       });
       guard(generation, signal);
       await recheck();
@@ -1288,8 +1322,13 @@ export function createE2eeSession({
       credential = await deviceStore.readCredential(scope);
       if (credential === null) fail("device_missing");
     }
-    device = { ...material, credential: credential.credential };
-    keyState.setCredential?.(credential.credential);
+    guard(generation, signal);
+    await withIdentityMutation(generation, signal, async () => {
+      guard(generation, signal);
+      device = { ...material, credential: credential.credential };
+      keyState.setCredential?.(credential.credential);
+    });
+    guard(generation, signal);
     return device;
   }
 
@@ -1298,31 +1337,37 @@ export function createE2eeSession({
     await refreshDevice({
       documentId: scope.documentId,
       deviceId: device.deviceId,
+      expired: false,
     });
     guard(generation, signal);
     await recheck();
     guard(generation, signal);
     const credential = await deviceStore.readCredential(scope);
+    guard(generation, signal);
     if (credential === null) return false;
-    device = { ...device, credential: credential.credential };
-    keyState.setCredential?.(credential.credential);
+    await withIdentityMutation(generation, signal, async () => {
+      guard(generation, signal);
+      device = { ...device, credential: credential.credential };
+      keyState.setCredential?.(credential.credential);
+    });
+    guard(generation, signal);
     return true;
   }
 
-  const DEFINITIVE_PREPARATION_FAILURES = new Set([
-    "device_revoked",
-    "device_pending",
-    "write_paused",
-    "key_not_confirmed",
-    "membership_unverified",
-    "roster_mismatch",
-    "key_state_conflict",
-    "epoch_unknown",
-    "epoch_superseded",
-    "nonce_reuse",
-    "nonce_counter_lost",
-    "plaintext_not_allowed",
+  const RETRYABLE_PREPARATION_CODES = new Set([
+    "offline",
+    "timeout",
+    "aborted",
+    "network",
+    "rate_limited",
+    "temporarily_unavailable",
   ]);
+
+  function isRetryablePreparationFailure(error) {
+    if (!(error instanceof E2eeSessionError)) return false;
+    if (error.status >= 500) return true;
+    return RETRYABLE_PREPARATION_CODES.has(error.code);
+  }
 
   function requirePrepared() {
     if (!prepared) fail("key_not_initialized");
@@ -1330,15 +1375,11 @@ export function createE2eeSession({
     return prepared;
   }
 
-  // Stage the sealed prefix 1..cutoff from a separate staging cursor. The
-  // observed high-water is persisted before a page is validated, so a later bad
-  // page leaves the evidence behind while the merged cursor and planner stay
-  // unchanged. The verified sequence -> change_id map is the membership test.
-  // Stage the sealed prefix 1..cutoff from a separate staging cursor. The
-  // observed high-water is persisted before a page is validated, so a later bad
-  // page leaves the evidence behind while the merged cursor and planner stay
-  // unchanged. The staging cursor stays local, but the observed bound is the
-  // same monotonic value regular sync enforces.
+  // Stage the sealed prefix 1..cutoff from a separate staging cursor. An
+  // interrupted staging record resumes from its saved cursor and candidate IDs;
+  // only a completed map is sealed. The observed high-water is persisted before
+  // a page is validated, so a later bad page leaves the evidence behind while
+  // the merged cursor and planner stay unchanged.
   async function stagePrefix({
     cutoff,
     digest,
@@ -1373,7 +1414,9 @@ export function createE2eeSession({
         digest: emptyDigest,
       };
       observedBound = record.observedHighWater;
-      await store.writePrefix(scope, record);
+      await withIdentityMutation(generation, signal, () =>
+        store.writePrefix(scope, record),
+      );
       return record;
     }
     const existing = await store.readPrefix(scope);
@@ -1389,11 +1432,21 @@ export function createE2eeSession({
       observedBound = Math.max(observedBound, recordFloor(existing));
       return existing;
     }
+    const resumable =
+      existing !== undefined &&
+      existing !== null &&
+      existing.complete !== true &&
+      (cutoff === undefined ||
+        existing.cutoff === null ||
+        existing.cutoff === cutoff);
     const record = {
       version: SESSION_RECORD_VERSION,
-      cutoff: cutoff ?? null,
-      changeIds: [],
-      cursor: 0,
+      cutoff: cutoff ?? existing?.cutoff ?? null,
+      changeIds:
+        resumable && Array.isArray(existing.changeIds)
+          ? [...existing.changeIds]
+          : [],
+      cursor: resumable ? (existing.cursor ?? 0) : 0,
       observedHighWater: recordFloor(existing),
       complete: false,
       digest: null,
@@ -1415,8 +1468,6 @@ export function createE2eeSession({
         throw transportFailure(error);
       }
       guard(generation, signal);
-      await recheck();
-      guard(generation, signal);
       if (!isRecord(result) || result.kind !== "pulled") {
         const observed = Number.isSafeInteger(result?.observedCursor)
           ? result.observedCursor
@@ -1429,9 +1480,21 @@ export function createE2eeSession({
             observed,
           );
           observedBound = Math.max(observedBound, record.observedHighWater);
-          await store.writePrefix(scope, { ...record });
+          await withIdentityMutation(generation, signal, () =>
+            store.writePrefix(scope, { ...record }),
+          );
         }
-        fail(result?.code ?? result?.kind ?? "plaintext_prefix_mismatch");
+        await recheck();
+        guard(generation, signal);
+        const failureCode = result?.code ?? result?.kind;
+        fail(
+          failureCode === "payload_truncated" ||
+            failureCode === "plaintext_not_allowed"
+            ? failureCode
+            : failureCode === "rollback"
+              ? "rollback"
+              : "plaintext_prefix_mismatch",
+        );
       }
       if (
         !Number.isSafeInteger(result.cursor) ||
@@ -1445,14 +1508,22 @@ export function createE2eeSession({
         result.cursor,
       );
       observedBound = Math.max(observedBound, record.observedHighWater);
-      if (record.cutoff === null) record.cutoff = result.cursor;
+      if (record.cutoff === null) {
+        // An actual network response below the floor is a rollback, even when
+        // it reports cursor 0 and would otherwise become the cutoff.
+        if (result.cursor < record.observedHighWater) fail("rollback");
+        record.cutoff = result.cursor;
+      }
       cutoff = record.cutoff;
-      // A zero-cutoff document preserves a higher planner high-water without
-      // rejecting the empty server view; a non-empty view must reach the bound.
       if (cutoff > 0 && result.cursor < record.observedHighWater)
         fail("plaintext_prefix_mismatch");
-      // Persist the high-water evidence before validating this page.
-      await store.writePrefix(scope, { ...record });
+      // Persist the high-water evidence before validating this page or
+      // rechecking the session.
+      await withIdentityMutation(generation, signal, () =>
+        store.writePrefix(scope, { ...record }),
+      );
+      await recheck();
+      guard(generation, signal);
       if (result.changes.length === 0) {
         if (record.changeIds.length !== cutoff)
           fail("plaintext_prefix_mismatch");
@@ -1474,7 +1545,9 @@ export function createE2eeSession({
         record.changeIds.push(stored.wire.change_id);
       }
       record.cursor = result.next_cursor;
-      await store.writePrefix(scope, { ...record });
+      await withIdentityMutation(generation, signal, () =>
+        store.writePrefix(scope, { ...record }),
+      );
       if (record.changeIds.length === cutoff) break;
       if (result.has_more !== true) fail("plaintext_prefix_mismatch");
     }
@@ -1486,9 +1559,13 @@ export function createE2eeSession({
     });
     if (digest !== undefined && digest !== computed)
       fail("plaintext_prefix_mismatch");
+    guard(generation, signal);
     record.complete = true;
     record.digest = computed;
-    await store.writePrefix(scope, record);
+    await withIdentityMutation(generation, signal, () =>
+      store.writePrefix(scope, record),
+    );
+    guard(generation, signal);
     return record;
   }
 
@@ -1537,7 +1614,6 @@ export function createE2eeSession({
           cutoff,
           digest,
         };
-        await store.persistEpoch(scope, keys);
       } catch (error) {
         throw error instanceof E2eeSessionError
           ? error
@@ -1648,8 +1724,13 @@ export function createE2eeSession({
     }
     if (own === null) fail("key_not_confirmed");
 
+    await withIdentityMutation(generation, undefined, async () => {
+      if (generation !== operationGeneration) fail("aborted");
+      await store.persistEpoch(scope, keys, { createClaim: false });
+      if (generation !== operationGeneration) fail("aborted");
+      await store.writeWrap(scope, keyVersion, wrap);
+    });
     if (generation !== operationGeneration) fail("aborted");
-    await store.writeWrap(scope, keyVersion, wrap);
     return { keys, wrap, membership: memberships, confirmations, own };
   }
 
@@ -1693,19 +1774,23 @@ export function createE2eeSession({
       generation,
     });
     guard(generation, signal);
-    prepared = {
-      keyVersion,
-      documentHandle: epoch.keys.documentHandle,
-      membershipKey: epoch.keys.membershipKey,
-      confirmationKey: epoch.keys.confirmationKey,
-      rosterHash: state.key_state.roster_hash,
-      cutoff,
-      digest,
-      prefix,
-      prefixMap: prefixMap(prefix),
-      keyState: state.key_state,
-      stopped: false,
-    };
+    await withIdentityMutation(generation, signal, async () => {
+      guard(generation, signal);
+      prepared = {
+        keyVersion,
+        documentHandle: epoch.keys.documentHandle,
+        membershipKey: epoch.keys.membershipKey,
+        confirmationKey: epoch.keys.confirmationKey,
+        rosterHash: state.key_state.roster_hash,
+        cutoff,
+        digest,
+        prefix,
+        prefixMap: prefixMap(prefix),
+        keyState: state.key_state,
+        stopped: false,
+      };
+    });
+    guard(generation, signal);
     return {
       kind: "ready",
       device_id: device.deviceId,
@@ -1749,12 +1834,18 @@ export function createE2eeSession({
           fail("key_not_initialized", { status: failure.status });
         }
         if (failure.code === "cutoff_conflict") {
-          await store.clearPendingInit(scope);
+          await withIdentityMutation(generation, signal, () =>
+            store.clearPendingInit(scope),
+          );
         } else if (failure.code === "key_state_conflict") {
-          await store.clearPendingInit(scope);
+          await withIdentityMutation(generation, signal, () =>
+            store.clearPendingInit(scope),
+          );
           fail("key_state_conflict", { status: failure.status });
         } else {
-          await store.clearPendingInit(scope);
+          await withIdentityMutation(generation, signal, () =>
+            store.clearPendingInit(scope),
+          );
           throw failure;
         }
       }
@@ -1770,7 +1861,9 @@ export function createE2eeSession({
           { expectedWrap: pendingRecord.body.wrap, generation },
         );
         guard(generation, signal);
-        await store.clearPendingInit(scope);
+        await withIdentityMutation(generation, signal, () =>
+          store.clearPendingInit(scope),
+        );
         return installed;
       }
     }
@@ -1813,11 +1906,13 @@ export function createE2eeSession({
         membership: epoch.membership,
         confirmation,
       };
-      await store.writePendingInit(scope, {
-        version: SESSION_RECORD_VERSION,
-        body,
-        createdAt: now(),
-      });
+      await withIdentityMutation(generation, signal, () =>
+        store.writePendingInit(scope, {
+          version: SESSION_RECORD_VERSION,
+          body,
+          createdAt: now(),
+        }),
+      );
       let response;
       try {
         response = await keyState.initialize(scope.documentId, body, {
@@ -1827,7 +1922,9 @@ export function createE2eeSession({
         guard(generation, signal);
         const failure = transportFailure(error);
         if (failure.code === "cutoff_conflict") {
-          await store.clearPendingInit(scope);
+          await withIdentityMutation(generation, signal, () =>
+            store.clearPendingInit(scope),
+          );
           cutoff = Number.isSafeInteger(failure.cutoff)
             ? failure.cutoff
             : (
@@ -1842,7 +1939,9 @@ export function createE2eeSession({
           continue;
         }
         if (failure.code === "key_state_conflict") {
-          await store.clearPendingInit(scope);
+          await withIdentityMutation(generation, signal, () =>
+            store.clearPendingInit(scope),
+          );
           fail("key_state_conflict", { status: failure.status });
         }
         if (isAmbiguousFailure(failure)) {
@@ -1850,7 +1949,9 @@ export function createE2eeSession({
           pending = true;
           fail("key_not_initialized", { status: failure.status });
         }
-        await store.clearPendingInit(scope);
+        await withIdentityMutation(generation, signal, () =>
+          store.clearPendingInit(scope),
+        );
         throw failure;
       }
       guard(generation, signal);
@@ -1864,7 +1965,9 @@ export function createE2eeSession({
         { expectedWrap: epoch.wrap, generation },
       );
       guard(generation, signal);
-      await store.clearPendingInit(scope);
+      await withIdentityMutation(generation, signal, () =>
+        store.clearPendingInit(scope),
+      );
       return installed;
     }
     fail("cutoff_conflict");
@@ -1903,7 +2006,7 @@ export function createE2eeSession({
       response.epoch.key_version !== keyVersion ||
       confirmation.key_version !== keyVersion ||
       confirmation.device_id !== device.deviceId ||
-      confirmation.context !== "self"
+      !["self", "enrollment", "rotation"].includes(confirmation.context)
     )
       fail("key_not_confirmed");
     let keys = generated?.epoch ?? null;
@@ -1913,7 +2016,7 @@ export function createE2eeSession({
     let prefix = generated?.prefix ?? null;
     if (keys === null) {
       if (!isRecord(response.wrap)) fail("malformed_response");
-      if (!device) await ensureDeviceIdentity();
+      if (!device) await ensureDeviceIdentity(generation, signal);
       try {
         keys = {
           keyVersion,
@@ -1961,17 +2064,30 @@ export function createE2eeSession({
     )
       fail("key_not_confirmed");
     guard(generation, signal);
-    await store.persistEpoch(scope, {
-      keyVersion,
-      documentHandle: keys.documentHandle,
-      membershipKey: keys.membershipKey,
-      confirmationKey: keys.confirmationKey,
-      rosterHash: response.key_state.roster_hash,
-      cutoff,
-      digest,
+    const survivingWrap = await store.readWrap(scope, keyVersion);
+    const survivingCounter = await store.readCounter(scope, keyVersion);
+    guard(generation, signal);
+    if (survivingCounter === null && survivingWrap !== null)
+      fail("nonce_counter_lost");
+    await withIdentityMutation(generation, signal, async () => {
+      guard(generation, signal);
+      await store.persistEpoch(
+        scope,
+        {
+          keyVersion,
+          documentHandle: keys.documentHandle,
+          membershipKey: keys.membershipKey,
+          confirmationKey: keys.confirmationKey,
+          rosterHash: response.key_state.roster_hash,
+          cutoff,
+          digest,
+        },
+        { createClaim: survivingWrap === null && survivingCounter === null },
+      );
+      guard(generation, signal);
+      await store.writeWrap(scope, keyVersion, response.wrap);
     });
     guard(generation, signal);
-    await store.writeWrap(scope, keyVersion, response.wrap);
     preparedTransport = syncTransport ?? preparedTransport;
     if (prefix === null) {
       prefix = await stagePrefix({
@@ -1983,6 +2099,7 @@ export function createE2eeSession({
       });
       guard(generation, signal);
     }
+    guard(generation, signal);
     prepared = {
       keyVersion,
       documentHandle: keys.documentHandle,
@@ -2018,6 +2135,13 @@ export function createE2eeSession({
         guard(generation, signal);
         await ensureDeviceIdentity(generation, signal);
         guard(generation, signal);
+        // A durable pending request is the only proof of the exact epoch-1
+        // operation. Retry it before any GET/device-list shortcut can adopt a
+        // state that is equivalent but not the committed operation.
+        if ((await store.readPendingInit(scope)) !== null) {
+          guard(generation, signal);
+          return await initialize({ syncTransport, signal });
+        }
         const hasEpoch = (await store.readEpoch(scope)) !== null;
         guard(generation, signal);
 
@@ -2050,6 +2174,15 @@ export function createE2eeSession({
               (await refreshOnce(generation, signal))
             ) {
               state = await readState(signal, generation);
+            } else if (
+              error instanceof E2eeSessionError &&
+              error.code === "device_session_invalid" &&
+              typeof deviceState !== "function"
+            ) {
+              // Without the optional device-list probe, a pending first device
+              // is still the only caller that can reach this branch. Let the
+              // CAS decide between initialization, read-back, and conflict.
+              return await initializePending({ syncTransport, signal });
             } else if (
               error instanceof E2eeSessionError &&
               error.code === "device_session_invalid" &&
@@ -2103,9 +2236,13 @@ export function createE2eeSession({
         // handle; legitimate offline failures leave it usable.
         if (
           error instanceof E2eeSessionError &&
-          DEFINITIVE_PREPARATION_FAILURES.has(error.code)
-        )
+          !isRetryablePreparationFailure(error)
+        ) {
+          // A definitive rejection invalidates every in-flight encryption, not
+          // only future calls to the cleared slot.
+          operationGeneration += 1;
           prepared = null;
+        }
         throw error;
       }
     },
@@ -2258,6 +2395,7 @@ export function createE2eeSession({
       if (prepared) {
         prepared.stopped = true;
         prepared.stoppedCode = "nonce_reuse";
+        operationGeneration += 1;
         await store.markCompromised(scope, prepared.keyVersion);
       }
     },
@@ -2283,6 +2421,13 @@ export function createE2eeSession({
 
     observedHighWater() {
       return observedBound;
+    },
+
+    async durableObservedHighWater() {
+      const record = await store.readPrefix(scope);
+      return Number.isSafeInteger(record?.observedHighWater)
+        ? record.observedHighWater
+        : 0;
     },
 
     clear() {

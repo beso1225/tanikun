@@ -253,15 +253,27 @@ const retryable = (result) =>
         await checkFence();
         return operation();
       };
-      const work = locks?.request
-        ? locks.request(`${lockName()}:outbox`, { mode: "exclusive" }, run)
-        : run();
-      const chained = outboxQueue.then(
-        () => work,
-        () => work,
-      );
+      const invoke = () =>
+        locks?.request
+          ? locks.request(`${lockName()}:outbox`, { mode: "exclusive" }, run)
+          : run();
+      // Chain the invocation itself. Starting work before the chain would let a
+      // concurrent save hook run alongside an active scan when Web Locks are
+      // unavailable.
+      const chained = outboxQueue.then(invoke, invoke);
       outboxQueue = chained.catch(() => {});
       return chained;
+    };
+
+    // Observations are monotonic. A stale bootstrap or a failure response
+    // that repeats an older cursor must not overwrite a higher observed bound.
+    const observeHighWater = async (cursor) => {
+      if (!Number.isSafeInteger(cursor)) {
+        return metadataStore.read(metadataKey());
+      }
+      const current = await metadataStore.read(metadataKey());
+      if (cursor <= current.observedHighWater) return current;
+      return metadataStore.observe(metadataKey(), cursor, fenceOptions());
     };
 
     const requireE2ee = () => {
@@ -299,7 +311,15 @@ const retryable = (result) =>
       await verifyBoundSession();
       await checkFence();
       documentId = result.document_id;
-      await metadataStore.observe(metadataKey(), result.cursor, fenceOptions());
+      const session = requireE2ee();
+      const storedFloor = await session?.durableObservedHighWater?.();
+      const durableFloor = Number.isSafeInteger(storedFloor) ? storedFloor : 0;
+      if (durableFloor > result.cursor)
+        throw new SyncCoordinatorError("rollback");
+      if (durableFloor > 0) await observeHighWater(durableFloor);
+      // A bootstrap response can be stale relative to a concurrent append.
+      // Preserve the higher observed high-water and let the pull catch up.
+      await observeHighWater(result.cursor);
     };
 
     const enqueueChange = async (change, expectedEpoch = epoch) => {
@@ -413,11 +433,7 @@ const retryable = (result) =>
         await checkFence();
         await e2ee?.noteAppendResult(result);
         if (Number.isSafeInteger(result.cursor))
-          await metadataStore.observe(
-            metadataKey(),
-            result.cursor,
-            fenceOptions(),
-          );
+          await observeHighWater(result.cursor);
         throw new SyncCoordinatorError(result.code ?? result.kind, result);
       }
       // A switch while the append is in flight must leave the outbox intact.
@@ -425,7 +441,7 @@ const retryable = (result) =>
       // envelopes under the new account scope is not this tab's decision.
       await verifyBoundSession();
       await checkFence();
-      await metadataStore.observe(metadataKey(), result.cursor, fenceOptions());
+      await observeHighWater(result.cursor);
       await withAuthMutation(() =>
         syncStore.acknowledge(
           syncScope(),
@@ -464,6 +480,7 @@ const retryable = (result) =>
                   change_id: entry.change_id,
                   envelope,
                   order: entry.order,
+                  expectedEnvelope: entry.envelope,
                 },
               ]),
             ),
@@ -493,17 +510,21 @@ const retryable = (result) =>
         // that no longer exists. Clear them before a scan can re-upload a
         // discarded plan. If the metadata still points past the start of the
         // log, reset only the merged cursor and preserve the high-water.
-        if (documentId) {
-          // Count what the missing planner discards before clearing the
-          // outbox; the reconciliation report must not lose those entries.
+        if (documentId && !e2ee) {
+          // The dev-bearer path keeps the Phase 4 recovery behavior. The
+          // session E2EE path preserves every legacy entry until the recovery
+          // page has been validated and committed to the local planner.
           discardedMissing += (await syncStore.listOutbox(syncScope())).length;
           await withAuthMutation(() => syncStore.clear(syncScope()));
         }
-        if (metadata.mergedCursor > 0)
+        if (metadata.mergedCursor > 0) {
+          // Rebuild the missing planner from the start of the log. The outbox
+          // is untouched for E2EE and is reconciled only after the commit.
           metadata = await metadataStore.resetMerged(
             metadataKey(),
             fenceOptions(),
           );
+        }
       } else if (metadata.mergedCursor > 0) {
         const localRoots = new Set(
           storage
@@ -536,23 +557,21 @@ const retryable = (result) =>
           }),
         );
         if (result.kind !== "pulled") {
-          await verifyBoundSession();
-          await checkFence();
           const observed = Number.isSafeInteger(result.observedCursor)
             ? result.observedCursor
             : Number.isSafeInteger(result.cursor)
               ? result.cursor
               : null;
-          if (observed !== null)
-            await metadataStore.observe(
-              metadataKey(),
-              observed,
-              fenceOptions(),
-            );
+          if (observed !== null) {
+            const current = await metadataStore.read(metadataKey());
+            if (observed < current.observedHighWater)
+              throw new SyncCoordinatorError("rollback");
+            await observeHighWater(observed);
+          }
+          await verifyBoundSession();
+          await checkFence();
           throw new SyncCoordinatorError(result.code ?? result.kind, result);
         }
-        await verifyBoundSession();
-        await checkFence();
         const after = metadata.mergedCursor;
         if (
           !Number.isSafeInteger(result.cursor) ||
@@ -564,6 +583,14 @@ const retryable = (result) =>
           throw new SyncCoordinatorError("inconsistent_cursor");
         if (result.has_more !== result.next_cursor < result.cursor)
           throw new SyncCoordinatorError("inconsistent_cursor");
+        if (result.cursor < metadata.observedHighWater)
+          throw new SyncCoordinatorError("rollback");
+        // Persist the valid observed cursor before the session recheck, so a
+        // failed status request cannot discard rollback evidence.
+        await checkFence();
+        metadata = await observeHighWater(result.cursor);
+        await verifyBoundSession();
+        await checkFence();
         if (result.changes.length === 0) {
           if (
             result.has_more ||
@@ -571,26 +598,10 @@ const retryable = (result) =>
             result.cursor !== after
           )
             throw new SyncCoordinatorError("inconsistent_cursor");
-          await checkFence();
-          metadata = await metadataStore.observe(
-            metadataKey(),
-            result.cursor,
-            fenceOptions(),
-          );
           return metadata;
         }
         if (result.next_cursor <= after)
           throw new SyncCoordinatorError("inconsistent_cursor");
-        // ADR-0013 requires the observed high-water commit before page
-        // processing. Keep it even if dependency or root validation rejects
-        // this page, so a later rollback is still detectable.
-        await checkFence();
-        metadata = await metadataStore.observe(
-          metadataKey(),
-          result.cursor,
-          fenceOptions(),
-        );
-
         const local = storage.changes().map((change) => ({
           bytes: change,
           decoded: globalThis.Automerge.decodeChange(change),
@@ -691,6 +702,8 @@ const retryable = (result) =>
             observedHighWater: before.observedHighWater,
           });
         } catch (error) {
+          const observed = e2ee.observedHighWater?.();
+          if (Number.isSafeInteger(observed)) await observeHighWater(observed);
           throw new SyncCoordinatorError(
             error?.code ?? "e2ee_unavailable",
             error,
@@ -698,12 +711,8 @@ const retryable = (result) =>
         }
         await checkFence();
         const e2eeHighWater = e2ee.observedHighWater?.();
-        if (Number.isSafeInteger(e2eeHighWater))
-          await metadataStore.observe(
-            metadataKey(),
-            e2eeHighWater,
-            fenceOptions(),
-          );
+        if (Number.isSafeInteger(e2eeHighWater) && e2eeHighWater > 0)
+          await observeHighWater(e2eeHighWater);
       }
       // Pull first: a fresh client must obtain the server history before it
       // uploads local history. The first page root check rejects independent
@@ -774,6 +783,8 @@ const retryable = (result) =>
 
     const discard = async () => {
       discarding = true;
+      retainedTooLarge.clear();
+      discardedMissing = 0;
       e2ee?.clear();
       try {
         if (running) await running;

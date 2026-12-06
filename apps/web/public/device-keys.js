@@ -47,6 +47,10 @@ import {
   validateDeviceId,
 } from "./sync-contract-e2ee.mjs";
 
+// Matches the Worker's credential renewal window (30 days). The browser starts
+// proactive renewal inside this window, before the credential expires.
+export const CREDENTIAL_RENEWAL_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
 export const E2EE_DEVICE_DATABASE = "tanikun-e2ee";
 export const E2EE_DEVICE_VERSION = 1;
 
