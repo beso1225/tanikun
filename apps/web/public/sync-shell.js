@@ -119,18 +119,21 @@ function retryIsSafe(state, code) {
   );
 }
 
+export function statusTextWithCounts(base, detail = {}) {
+  const counts = [];
+  if (detail.retained > 0) counts.push(`保留 ${detail.retained} 件`);
+  if (detail.missing > 0) counts.push(`未検出 ${detail.missing} 件`);
+  if (detail.reencoded > 0) counts.push(`再暗号化 ${detail.reencoded} 件`);
+  return counts.length > 0 ? `${base}（${counts.join(" / ")}）` : base;
+}
+
 function setStatus(state, code = null, retryAfter, detail = {}) {
   clearTimeout(retryTimer);
   retryNotBefore =
     code === "rate_limited" ? Date.now() + (retryAfter ?? 1) * 1000 : 0;
   if (retryNotBefore > Date.now())
     retryTimer = setTimeout(render, retryNotBefore - Date.now());
-  let text = labelFor(state, code);
-  const counts = [];
-  if (detail.retained > 0) counts.push(`保留 ${detail.retained} 件`);
-  if (detail.missing > 0) counts.push(`未検出 ${detail.missing} 件`);
-  if (detail.reencoded > 0) counts.push(`再暗号化 ${detail.reencoded} 件`);
-  if (counts.length > 0) text = `${text}（${counts.join(" / ")}）`;
+  const text = statusTextWithCounts(labelFor(state, code), detail);
   current = {
     state,
     text,
@@ -577,10 +580,19 @@ function createCoordinator(config, storage, statusClient, auth) {
                   return;
                 triggerSync();
               })
-              .catch(() => {
+              .catch(async () => {
                 if (
                   coordinator !== initiatingCoordinator ||
                   initiatingCoordinator?.signal?.aborted
+                )
+                  return;
+                const scope = await authState.currentScope();
+                if (
+                  coordinator !== initiatingCoordinator ||
+                  initiatingCoordinator?.signal?.aborted ||
+                  scope.accountHandle !== accountHandle ||
+                  scope.generation !== generation ||
+                  scope.sessionState !== "active"
                 )
                   return;
                 setStatus("reauth_required");

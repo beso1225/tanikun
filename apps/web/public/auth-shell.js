@@ -1087,6 +1087,9 @@ async function ensureRecentAuth(expected, signal) {
     signal,
     beforeVerify: () => freshCsrf(expected),
   });
+  if (signal?.aborted)
+    throw Object.assign(new Error("aborted"), { code: "aborted" });
+  await checkCeremonyScope(expected);
   state.session = {
     ...(state.session ?? session),
     recent_auth: true,
