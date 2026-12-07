@@ -75,6 +75,7 @@ const history = [];
 let coordinator = null;
 let sessionClient = null;
 let enrollmentFactory = null;
+const enrollmentCoordinators = new Map();
 let currentDeviceCredential = "";
 let retryQueued = false;
 let saveTriggerInstalled = false;
@@ -379,6 +380,8 @@ function createCoordinator(config, storage, statusClient, auth) {
   let keyStateTransport = null;
   let e2eeFactory = null;
   enrollmentFactory = null;
+  for (const enrollment of enrollmentCoordinators.values()) enrollment.clear();
+  enrollmentCoordinators.clear();
   if (config.mode === M.SESSION) {
     deviceStore = createDeviceKeyStore({
       profileId: "default",
@@ -484,6 +487,9 @@ function createCoordinator(config, storage, statusClient, auth) {
     // every mutation rechecks the live session and the account-generation
     // fence inside the coordinator.
     enrollmentFactory = (documentId) => {
+      const coordinatorKey = `${accountHandle}\u0000${apiOrigin}\u0000${documentId}`;
+      const existing = enrollmentCoordinators.get(coordinatorKey);
+      if (existing) return existing;
       const scope = {
         accountHandle,
         apiOrigin,
@@ -496,7 +502,7 @@ function createCoordinator(config, storage, statusClient, auth) {
         getCsrfToken: () => statusClient?.csrfToken ?? "",
         getDeviceCredential: () => currentDeviceCredential,
       });
-      return createEnrollmentCoordinator({
+      const enrollmentCoordinator = createEnrollmentCoordinator({
         scope,
         deviceStore,
         transport: pairingTransport,
@@ -508,6 +514,8 @@ function createCoordinator(config, storage, statusClient, auth) {
           globalThis.tanikunAuthController?.ensureRecentAuth?.(),
         locks: globalThis.navigator?.locks,
       });
+      enrollmentCoordinators.set(coordinatorKey, enrollmentCoordinator);
+      return enrollmentCoordinator;
     };
   }
   return globalThis.tanikunSyncCoordinator.createSyncCoordinator({

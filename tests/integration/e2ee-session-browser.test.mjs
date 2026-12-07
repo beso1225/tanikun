@@ -146,6 +146,7 @@ const PAGE = `<!doctype html>
           conflictNext: false,
           conflictState: null,
           cutoff: prefix,
+          pageSize: 100,
         };
         const fail = (code, extra = {}) => {
           const error = new Error(code);
@@ -159,7 +160,7 @@ const PAGE = `<!doctype html>
             if (state.pullOverride)
               return state.pullOverride({ after, limit, state });
             const rows = state.rows.filter((row) => row.server_sequence > after);
-            const page = rows.slice(0, limit);
+            const page = rows.slice(0, Math.min(limit, state.pageSize));
             const next = page.length === 0 ? after : page.at(-1).server_sequence;
             return {
               kind: "pulled",
@@ -1141,6 +1142,64 @@ test("recognizes enrollment after a sealed plaintext prefix and an encrypted suf
         payload: btoa(String.fromCharCode(...new Uint8Array(17).fill(7))),
         server_sequence: worker.state.rows.length + 1,
       });
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+        deviceState: async () => "pending",
+      });
+      let code = null;
+      try {
+        await session.prepare({ syncTransport: worker.transport });
+        code = "no_error";
+      } catch (error) {
+        code = error.code;
+      }
+      return { code, initCalls: worker.state.initCalls.length };
+    });
+    assert.equal(result.code, "device_pending");
+    assert.equal(result.initCalls, 0);
+  });
+});
+
+test("pending-device detection scans byte-limited short pages", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker();
+      worker.state.pageSize = 7;
+      for (
+        let sequence = worker.state.rows.length + 1;
+        sequence <= 700;
+        sequence += 1
+      ) {
+        const changeId = sequence.toString(16).padStart(64, "0");
+        worker.state.rows.push({
+          document_id: scope.documentId,
+          change_id: changeId,
+          envelope_version: 1,
+          payload_encoding: "base64",
+          crypto_algorithm: sequence === 700 ? "AES-256-GCM" : "none",
+          key_version: sequence === 700 ? 1 : 0,
+          nonce:
+            sequence === 700
+              ? btoa(String.fromCharCode(...new Uint8Array(12).fill(9)))
+              : null,
+          aad: {
+            api_version: 1,
+            document_id: scope.documentId,
+            change_id: changeId,
+            envelope_version: 1,
+            key_version: sequence === 700 ? 1 : 0,
+          },
+          payload:
+            sequence === 700
+              ? btoa(String.fromCharCode(...new Uint8Array(17).fill(7)))
+              : btoa(String.fromCharCode(...new Uint8Array(1).fill(2))),
+          server_sequence: sequence,
+        });
+      }
       const session = harness.createE2eeSession({
         scope,
         deviceStore,

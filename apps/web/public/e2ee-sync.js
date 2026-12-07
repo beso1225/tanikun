@@ -61,6 +61,7 @@ const INIT_RECORD = "tanikun-e2ee-init-v1";
 const PAIRING_RECORD = "tanikun-e2ee-pairing-v1";
 const GRANT_RECORD = "tanikun-e2ee-grant-v1";
 const APPROVAL_RECORD = "tanikun-e2ee-approval-v1";
+const CANCEL_RECORD = "tanikun-e2ee-cancel-v1";
 const HANDLE = /^[A-Za-z0-9_-]{43}$/u;
 const DOCUMENT_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -556,6 +557,18 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     );
   }
 
+  async function readCancel(scope) {
+    return (await read("grants", keyName(CANCEL_RECORD, scope))) ?? null;
+  }
+
+  async function writeCancel(scope, record) {
+    await write("grants", keyName(CANCEL_RECORD, scope), record);
+  }
+
+  async function clearCancel(scope) {
+    await write("grants", keyName(CANCEL_RECORD, scope), undefined);
+  }
+
   async function clearAll(scope) {
     const database = await open();
     const transaction = database.transaction(
@@ -596,6 +609,9 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     readApproval,
     writeApproval,
     clearApproval,
+    readCancel,
+    writeCancel,
+    clearCancel,
     clearAll,
     close() {
       opening?.then((database) => database.close()).catch(() => {});
@@ -1964,6 +1980,7 @@ export function createE2eeSession({
   // falls through to the epoch-1 compare-and-set, which answers the same
   // question authoritatively.
   async function initializePending({ syncTransport, signal }) {
+    let incomplete = false;
     try {
       let cursor = 0;
       let highWater = null;
@@ -1995,13 +2012,17 @@ export function createE2eeSession({
         highWater = Math.max(highWater, peek.cursor);
         cursor = peek.next_cursor;
         pages += 1;
-        if (pages >= Math.ceil(highWater / 100) + 2) break;
+        if (pages >= 10_000) {
+          incomplete = true;
+          break;
+        }
       }
     } catch (error) {
       if (error?.code === "device_pending") throw error;
       // A transient or malformed peek is not the decision. Initialization's
       // own compare-and-set and read-back remain authoritative.
     }
+    if (incomplete) fail("temporarily_unavailable");
     try {
       return await initialize({ syncTransport, signal });
     } catch (error) {
