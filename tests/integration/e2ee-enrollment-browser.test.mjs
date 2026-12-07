@@ -149,6 +149,8 @@ const PAGE = `<!doctype html>
           this.malformedGrant = null;
           this.failCancelOnce = false;
           this.cancelGate = null;
+          this.cancelErrorCode = null;
+          this.revealErrorCode = null;
           this.failApproveOnce = false;
           this.wrapOverride = null;
           this.approvalCalls = 0;
@@ -407,6 +409,11 @@ const PAGE = `<!doctype html>
             return json({ status: "committed", pairing: this.pairingWire(pairing) });
           }
           if (method === "POST" && action === "reveal") {
+            if (this.revealErrorCode) {
+              const code = this.revealErrorCode;
+              this.revealErrorCode = null;
+              return error(code, 409);
+            }
             if (pairing.state !== "trusted_committed" && pairing.state !== "revealed")
               return error("malformed_request", 400);
             if (device.deviceId === pairing.new_device_id) {
@@ -548,6 +555,11 @@ const PAGE = `<!doctype html>
             });
           }
           if (method === "POST" && action === "cancel") {
+            if (this.cancelErrorCode) {
+              const code = this.cancelErrorCode;
+              this.cancelErrorCode = null;
+              return error(code, 403);
+            }
             if (this.failCancelOnce) {
               this.failCancelOnce = false;
               throw new TypeError("network");
@@ -2645,6 +2657,18 @@ test("an inconsistent reset record is a stale-round failure, not a SAS burn", as
       } catch (error) {
         code = error.code;
       }
+      const pinAfterMismatch = await harness.newStore.readPairingPin(
+        harness.newScope,
+      );
+      pairing.round = 1;
+      harness.worker.resets.delete(pairingId);
+      let resumed = null;
+      let resumeCode = null;
+      try {
+        resumed = await harness.newCoordinator.readSas(pairingId);
+      } catch (error) {
+        resumeCode = error.code;
+      }
       const cancels = harness.worker.requests.filter((request) =>
         request.path.endsWith("/cancel"),
       );
@@ -2652,14 +2676,18 @@ test("an inconsistent reset record is a stale-round failure, not a SAS burn", as
         code,
         cancels: cancels.length,
         state: harness.worker.pairings.get(pairingId).state,
-        pin: await harness.newStore.readPairingPin(harness.newScope),
+        pinAfterMismatch,
+        resumed,
+        resumeCode,
       };
     }),
   );
   assert.equal(result.code, "pairing_round_stale");
   assert.equal(result.cancels, 0);
   assert.equal(result.state, "trusted_committed");
-  assert.equal(result.pin, null);
+  assert.notEqual(result.pinAfterMismatch, null);
+  assert.equal(result.resumeCode, null);
+  assert.equal(result.resumed.kind, "waiting");
 });
 
 test("human rejection racing the peer confirm keeps the fresh round", async () => {
@@ -2960,4 +2988,245 @@ test("a paused expiry sweep cannot delete a fresh pin installed by another tab",
   );
   assert.equal(result.pairingId, "fresh-fresh-fresh-fresh");
   assert.equal(result.state, "canceled");
+});
+
+test("a cancel record is durable before the first cancel request settles", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const ceremony = await globalThis.enrollmentTest.approveCeremony(harness);
+      await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+      harness.worker.conflictActivationOnce = true;
+      let release;
+      harness.worker.cancelGate = new Promise((releaseGate) => {
+        release = releaseGate;
+      });
+      const activation = harness.newCoordinator
+        .activate(ceremony.pairingId)
+        .then(
+          () => null,
+          (error) => error.code,
+        );
+      await new Promise((done) => setTimeout(done, 50));
+      const durable = {
+        cancel: await harness.newStore.readCancel(harness.newScope),
+        pin: await harness.newStore.readPairingPin(harness.newScope),
+        grant: await harness.newStore.readGrant(
+          harness.newScope,
+          ceremony.pairingId,
+        ),
+      };
+      release();
+      const code = await activation;
+      const reserved = await harness.newCoordinator.reserveAsNewDevice();
+      return {
+        durable,
+        code,
+        oldState: harness.worker.pairings.get(ceremony.pairingId).state,
+        reserved,
+      };
+    }),
+  );
+  assert.notEqual(result.durable.cancel, null);
+  assert.equal(result.durable.pin, null);
+  assert.equal(result.durable.grant, null);
+  assert.equal(result.code, "key_state_conflict");
+  assert.equal(result.oldState, "canceled");
+  assert.match(result.reserved.pairingId, /^[A-Za-z0-9_-]{22}$/u);
+});
+
+test("a retryable device credential failure keeps the cancel record for the next flush", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const ceremony = await globalThis.enrollmentTest.approveCeremony(harness);
+      await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+      harness.worker.conflictActivationOnce = true;
+      harness.worker.cancelErrorCode = "device_session_invalid";
+      let code = null;
+      try {
+        await harness.newCoordinator.activate(ceremony.pairingId);
+      } catch (error) {
+        code = error.code;
+      }
+      const retained = await harness.newStore.readCancel(harness.newScope);
+      const reserved = await harness.newCoordinator.reserveAsNewDevice();
+      return {
+        code,
+        retained,
+        after: await harness.newStore.readCancel(harness.newScope),
+        reserved,
+      };
+    }),
+  );
+  assert.equal(result.code, "key_state_conflict");
+  assert.notEqual(result.retained, null);
+  assert.equal(result.after, null);
+  assert.match(result.reserved.pairingId, /^[A-Za-z0-9_-]{22}$/u);
+});
+
+test("idle expiry sweeps send no session-status requests", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      let sessionChecks = 0;
+      const coordinator = globalThis.enrollmentTest.createEnrollmentCoordinator(
+        {
+          scope: harness.newScope,
+          deviceStore: {
+            readDeviceKeyMaterial: async () => ({
+              deviceId: harness.newDevice.deviceId,
+              publicKey: harness.newDevice.publicKey,
+              devicePrivateKey: harness.newDevice.devicePrivateKey,
+            }),
+          },
+          transport: globalThis.enrollmentTest.createPairingHttpTransport({
+            fetch: (url, init) => harness.worker.fetch(url, init),
+            baseUrl: location.origin,
+            getCsrfToken: () => "csrf",
+            getDeviceCredential: () => harness.newCredential,
+          }),
+          store: harness.newStore,
+          verifySession: async () => {
+            sessionChecks += 1;
+          },
+          sweepIntervalMs: 20,
+        },
+      );
+      await coordinator.ready();
+      await new Promise((done) => setTimeout(done, 100));
+      coordinator.close();
+      return { sessionChecks, closed: coordinator.closed };
+    }),
+  );
+  assert.equal(result.sessionChecks, 0);
+  assert.equal(result.closed, true);
+});
+
+test("local expiry cleanup deletes the pin when the session is no longer active", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const reserved = await harness.newCoordinator.reserveAsNewDevice();
+      const pin = await harness.newStore.readPairingPin(harness.newScope);
+      pin.expiresAt = Date.now() - 1;
+      await harness.newStore.writePairingPin(harness.newScope, pin);
+      harness.worker.cancelErrorCode = "unauthorized";
+      let sessionChecks = 0;
+      const cold = globalThis.enrollmentTest.createEnrollmentCoordinator({
+        scope: harness.newScope,
+        deviceStore: {
+          readDeviceKeyMaterial: async () => ({
+            deviceId: harness.newDevice.deviceId,
+            publicKey: harness.newDevice.publicKey,
+            devicePrivateKey: harness.newDevice.devicePrivateKey,
+          }),
+        },
+        transport: globalThis.enrollmentTest.createPairingHttpTransport({
+          fetch: (url, init) => harness.worker.fetch(url, init),
+          baseUrl: location.origin,
+          getCsrfToken: () => "csrf",
+          getDeviceCredential: () => harness.newCredential,
+        }),
+        store: harness.newStore,
+        verifySession: async () => {
+          sessionChecks += 1;
+          const error = new Error("unauthorized");
+          error.code = "unauthorized";
+          throw error;
+        },
+      });
+      await cold.ready();
+      return {
+        sessionChecks,
+        pin: await harness.newStore.readPairingPin(harness.newScope),
+        cancel: await harness.newStore.readCancel(harness.newScope),
+        pairing: reserved.pairingId,
+      };
+    }),
+  );
+  assert.equal(result.sessionChecks, 0);
+  assert.equal(result.pin, null);
+  assert.notEqual(result.cancel, null);
+});
+
+test("a closed coordinator rejects work and a reopened instance sweeps again", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const first = await harness.newCoordinator.reserveAsNewDevice();
+      harness.newCoordinator.close();
+      let closedCode = null;
+      try {
+        await harness.newCoordinator.reserveAsNewDevice();
+      } catch (error) {
+        closedCode = error.code;
+      }
+      const pin = await harness.newStore.readPairingPin(harness.newScope);
+      pin.expiresAt = Date.now() - 1;
+      await harness.newStore.writePairingPin(harness.newScope, pin);
+      const reopened = globalThis.enrollmentTest.createEnrollmentCoordinator({
+        scope: harness.newScope,
+        deviceStore: {
+          readDeviceKeyMaterial: async () => ({
+            deviceId: harness.newDevice.deviceId,
+            publicKey: harness.newDevice.publicKey,
+            devicePrivateKey: harness.newDevice.devicePrivateKey,
+          }),
+        },
+        transport: globalThis.enrollmentTest.createPairingHttpTransport({
+          fetch: (url, init) => harness.worker.fetch(url, init),
+          baseUrl: location.origin,
+          getCsrfToken: () => "csrf",
+          getDeviceCredential: () => harness.newCredential,
+        }),
+        store: harness.newStore,
+        sweepIntervalMs: 20,
+      });
+      await reopened.ready();
+      return {
+        closedCode,
+        closed: harness.newCoordinator.closed,
+        reopened: reopened.closed,
+        pin: await harness.newStore.readPairingPin(harness.newScope),
+        first: first.pairingId,
+      };
+    }),
+  );
+  assert.equal(result.closedCode, "aborted");
+  assert.equal(result.closed, true);
+  assert.equal(result.reopened, false);
+  assert.equal(result.pin, null);
+});
+
+test("a server stale-round reveal preserves the pin for the committed reset", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const reserved = await harness.newCoordinator.reserveAsNewDevice();
+      const pairingId = reserved.pairingId;
+      await harness.trustedCoordinator.joinAsTrustedDevice(pairingId);
+      harness.worker.revealErrorCode = "pairing_round_stale";
+      let code = null;
+      try {
+        await harness.newCoordinator.readSas(pairingId);
+      } catch (error) {
+        code = error.code;
+      }
+      const pinAfter = await harness.newStore.readPairingPin(harness.newScope);
+      const resumed = await harness.newCoordinator.readSas(pairingId);
+      return {
+        code,
+        pinAfter,
+        resumedKind: resumed.kind,
+        cancels: harness.worker.requests.filter((request) =>
+          request.path.endsWith("/cancel"),
+        ).length,
+      };
+    }),
+  );
+  assert.equal(result.code, "pairing_round_stale");
+  assert.notEqual(result.pinAfter, null);
+  assert.equal(result.resumedKind, "waiting");
+  assert.equal(result.cancels, 0);
 });

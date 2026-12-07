@@ -1043,6 +1043,7 @@ function isRetryableTransportFailure(error) {
     "rate_limited",
     "unauthorized",
     "recent_auth_required",
+    "device_session_invalid",
     "csrf_forbidden",
     "origin_forbidden",
     "temporarily_unavailable",
@@ -1477,6 +1478,7 @@ export function createEnrollmentCoordinator({
   requestRecentAuth = null,
   locks = globalThis.navigator?.locks,
   authLock = "tanikun-auth-v1",
+  sweepIntervalMs = 30_000,
   now = Date.now,
   store: providedStore = null,
 } = {}) {
@@ -1489,6 +1491,7 @@ export function createEnrollmentCoordinator({
     createE2eeStore({ indexedDB, crypto: cryptoProvider, now });
   let active = null;
   let generation = 0;
+  let disposed = false;
   // Startup cleanup takes the same per-device lock as every ceremony write.
   // The lock call is direct here so it cannot await its own readiness promise.
   const readyPromise = (async () => {
@@ -1512,8 +1515,10 @@ export function createEnrollmentCoordinator({
   const expiryTimer =
     typeof globalThis.setInterval === "function"
       ? globalThis.setInterval(() => {
-          void withDeviceLock(() => sweepExpiredUnlocked()).catch(() => {});
-        }, 30_000)
+          void withDeviceLock(() => sweepExpiredUnlocked(), {
+            authorize: false,
+          }).catch(() => {});
+        }, sweepIntervalMs)
       : null;
 
   async function sweepExpiredUnlocked() {
@@ -1535,13 +1540,19 @@ export function createEnrollmentCoordinator({
     if (fence) await fence();
   }
 
-  async function withDeviceLock(operation) {
+  async function withDeviceLock(operation, { authorize = true } = {}) {
+    if (disposed) fail("aborted");
+    // Await readiness BEFORE requesting the shared lock so the startup sweep
+    // can never wait for a method that is itself waiting for the startup sweep.
+    await readyPromise;
+    if (disposed) fail("aborted");
     const material = await deviceMaterial();
     const run = async () => {
-      await readyPromise;
       const current = generation;
-      await recheck();
-      if (current !== generation) fail("aborted");
+      if (authorize) {
+        await recheck();
+        if (current !== generation) fail("aborted");
+      }
       return operation(current);
     };
     if (locks?.request)
@@ -1616,6 +1627,18 @@ export function createEnrollmentCoordinator({
         status.last_reset.from_round >= pin.round &&
         status.last_reset.to_round > pin.round
       ) {
+        await grants.writeReset(scope, {
+          version: RECORD_VERSION,
+          pairingId,
+          fromRound: pin.round,
+          toRound: status.pairing.round,
+          newDeviceId: status.pairing.new_device_id,
+          newPublicKey: status.new_device?.public_key ?? null,
+          trustedDeviceId: status.pairing.trusted_device_id,
+          trustedPublicKey: status.trusted_device?.public_key ?? null,
+          rejectId: status.last_reset.reject_id,
+          observedAt: now(),
+        });
         await clearCeremony(pairingId, pin.round);
         return { reset: status.last_reset, status };
       }
@@ -1673,17 +1696,22 @@ export function createEnrollmentCoordinator({
     );
   }
 
+  async function recordCancelIntent(pairingId, pin, reason) {
+    if (!pin) return;
+    await grants.writeCancel(scope, {
+      version: RECORD_VERSION,
+      pairingId,
+      round: pin.round,
+      reason,
+      createdAt: now(),
+    });
+  }
+
   async function burnSasMismatch(pairingId, pin) {
-    try {
-      if (pin)
-        await transport.cancel(scope.documentId, pairingId, {
-          expected_round: pin.round,
-          reason: "sas_mismatch",
-        });
-    } catch {
-      // The pairing may already be terminal; the local pins still go.
-    }
+    await recordCancelIntent(pairingId, pin, "sas_mismatch");
     await clearCeremony(pairingId, pin?.round);
+    const confirmed = await cancelRound(pairingId, pin, "sas_mismatch");
+    if (confirmed) await grants.clearCancel(scope);
     fail("sas_mismatch");
   }
 
@@ -1755,18 +1783,13 @@ export function createEnrollmentCoordinator({
   }
 
   async function burnGrantFailure(pairingId, pin, reason = "grant_unverified") {
-    // Drop provisional/staged bytes before any network wait; the captured pin
-    // is the only state the cancellation needs.
+    // The durable retry record is written before the first network wait. The
+    // pin and staged grant are dropped immediately so neither consent nor a
+    // provisional wrap can be used while cancellation is pending.
+    await recordCancelIntent(pairingId, pin, reason);
     await clearCeremony(pairingId, pin?.round);
     const confirmed = await cancelRound(pairingId, pin, reason);
-    if (!confirmed && pin)
-      await grants.writeCancel(scope, {
-        version: RECORD_VERSION,
-        pairingId,
-        round: pin.round,
-        reason,
-        createdAt: now(),
-      });
+    if (confirmed) await grants.clearCancel(scope);
   }
 
   async function settleApprovalError(error, pin, observedState) {
@@ -1833,6 +1856,7 @@ export function createEnrollmentCoordinator({
           if (existing.expiresAt > now()) fail("pairing_replayed");
           await clearCeremony(existing.pairingId);
         }
+        await grants.clearReset(scope);
         const response = await transport.reserve(scope.documentId);
         if (!isRecord(response?.pairing)) fail("malformed_response");
         const pairingId = response.pairing.pairing_id;
@@ -1877,6 +1901,11 @@ export function createEnrollmentCoordinator({
             commitment,
           });
         } catch (error) {
+          if (
+            error?.code === "pairing_round_stale" ||
+            error?.code === "pairing_expired"
+          )
+            throw error;
           if (isRetryableTransportFailure(error)) {
             await clearCeremony(pairingId, pin.round);
             throw error;
@@ -1900,12 +1929,63 @@ export function createEnrollmentCoordinator({
     async continueRoundAsNewDevice(pairingId) {
       const device = await deviceMaterial();
       return withDeviceLock(async () => {
+        const existingPin = await readPin();
+        const observedReset = await grants.readReset(scope);
+        const expected =
+          existingPin && existingPin.pairingId === pairingId
+            ? {
+                fromRound: existingPin.round,
+                newDeviceId: existingPin.newDevice.deviceId,
+                newPublicKey: existingPin.newDevice.publicKey,
+                trustedDeviceId: existingPin.trustedDevice?.deviceId ?? null,
+                trustedPublicKey: existingPin.trustedDevice?.publicKey ?? null,
+              }
+            : observedReset && observedReset.pairingId === pairingId
+              ? {
+                  fromRound: observedReset.fromRound,
+                  newDeviceId: observedReset.newDeviceId,
+                  newPublicKey: observedReset.newPublicKey,
+                  trustedDeviceId: observedReset.trustedDeviceId,
+                  trustedPublicKey: observedReset.trustedPublicKey,
+                }
+              : null;
+        if (!expected) fail("pairing_expired");
         const response = await pairingStatus(pairingId);
         const status = response.pairing;
         if (status.state === "failed_attempts") fail("attempts_exceeded");
         if (status.state === "failed" || status.state === "canceled")
           fail("pairing_replayed");
-        if (status.state !== "reserved") fail("pairing_round_stale");
+        const newDevicePublicKey = response.new_device?.public_key;
+        let validIdentity = false;
+        try {
+          validIdentity =
+            status.document_id === scope.documentId &&
+            status.pairing_id === pairingId &&
+            status.state === "reserved" &&
+            status.round === expected.fromRound + 1 &&
+            status.new_device_id === expected.newDeviceId &&
+            isRecord(newDevicePublicKey) &&
+            isRecord(expected.newPublicKey) &&
+            samePublicKey(newDevicePublicKey, expected.newPublicKey) &&
+            (await deriveDeviceId(cryptoProvider, newDevicePublicKey)) ===
+              status.new_device_id &&
+            response.last_reset !== null &&
+            response.last_reset.from_round === expected.fromRound &&
+            response.last_reset.to_round === status.round &&
+            (expected.trustedDeviceId === null ||
+              (status.trusted_device_id === expected.trustedDeviceId &&
+                isRecord(response.trusted_device?.public_key) &&
+                isRecord(expected.trustedPublicKey) &&
+                samePublicKey(
+                  response.trusted_device.public_key,
+                  expected.trustedPublicKey,
+                )));
+        } catch {
+          validIdentity = false;
+        }
+        if (!validIdentity) {
+          fail("pairing_round_stale");
+        }
         const nonce = randomBytes(cryptoProvider, 32);
         const ownNonce = encodeBase64Url(nonce);
         const commitment = await commitmentFor(cryptoProvider, {
@@ -1943,6 +2023,7 @@ export function createEnrollmentCoordinator({
           commitment,
         });
         await persistPin(pin);
+        await grants.clearReset(scope);
         return { pairingId, round: status.round, commitment };
       });
     },
@@ -2037,6 +2118,11 @@ export function createEnrollmentCoordinator({
             commitment,
           });
         } catch (error) {
+          if (
+            error?.code === "pairing_round_stale" ||
+            error?.code === "pairing_expired"
+          )
+            throw error;
           if (isRetryableTransportFailure(error)) {
             await clearCeremony(pairingId, pin.round);
             throw error;
@@ -2101,10 +2187,7 @@ export function createEnrollmentCoordinator({
         await assertLivePin(pin);
         const observed = await resolveRound(pairingId, pin);
         if (observed.reset) return { kind: "reset", reset: observed.reset };
-        if (observed.resetMismatch) {
-          await clearCeremony(pairingId, pin.round);
-          fail("pairing_round_stale");
-        }
+        if (observed.resetMismatch) fail("pairing_round_stale");
         if (observed.stale) fail("pairing_round_stale");
         if (observed.mismatch) await burnSasMismatch(pairingId, pin);
         const status = observed.status.pairing;
@@ -2164,7 +2247,12 @@ export function createEnrollmentCoordinator({
             try {
               await revealOwn({ pin, device, peer: pin.trustedDevice });
             } catch (error) {
-              if (isRetryableTransportFailure(error)) throw error;
+              if (
+                isRetryableTransportFailure(error) ||
+                error?.code === "pairing_round_stale" ||
+                error?.code === "pairing_expired"
+              )
+                throw error;
               await burnSasMismatch(pairingId, pin);
             }
           }
@@ -2178,7 +2266,12 @@ export function createEnrollmentCoordinator({
             try {
               await revealOwn({ pin, device, peer: pin.newDevice });
             } catch (error) {
-              if (isRetryableTransportFailure(error)) throw error;
+              if (
+                isRetryableTransportFailure(error) ||
+                error?.code === "pairing_round_stale" ||
+                error?.code === "pairing_expired"
+              )
+                throw error;
               await burnSasMismatch(pairingId, pin);
             }
           }
@@ -2287,10 +2380,11 @@ export function createEnrollmentCoordinator({
         await assertLivePin(pin);
         if (!pin.transcriptBinding) fail("malformed_request");
         const observed = await resolveRound(pairingId, pin);
-        if (observed.reset || observed.resetMismatch) {
+        if (observed.reset) {
           await clearCeremony(pairingId, pin.round);
           fail("pairing_round_stale");
         }
+        if (observed.resetMismatch) fail("pairing_round_stale");
         if (observed.stale) fail("pairing_round_stale");
         if (observed.mismatch) await burnSasMismatch(pairingId, pin);
         let matches = false;
@@ -2322,10 +2416,7 @@ export function createEnrollmentCoordinator({
         if (!pin || pin.pairingId !== pairingId) return { reset: null };
         await assertLivePin(pin);
         const observed = await resolveRound(pairingId, pin);
-        if (observed.resetMismatch) {
-          await clearCeremony(pairingId, pin.round);
-          fail("pairing_round_stale");
-        }
+        if (observed.resetMismatch) fail("pairing_round_stale");
         if (observed.mismatch) await burnSasMismatch(pairingId, pin);
         const state = observed.status?.pairing?.state;
         if (
@@ -2408,6 +2499,7 @@ export function createEnrollmentCoordinator({
               !isRecord(body.grant) ||
               !isRecord(body.grant.manifest) ||
               typeof body.grant.mac !== "string" ||
+              typeof body.grant.grant_id !== "string" ||
               !isRecord(body.base) ||
               !Number.isSafeInteger(body.base.key_version) ||
               typeof body.base.rotation_id !== "string" ||
@@ -2421,6 +2513,7 @@ export function createEnrollmentCoordinator({
             try {
               encodeGrantManifest(body.grant.manifest);
               decodeBase64Url(body.grant.mac, 32, "grant.mac");
+              decodeBase64Url(body.grant.grant_id, 16, "grant.grant_id");
             } catch {
               await burnGrantFailure(pairingId, pin, "grant_unverified");
               fail("grant_unverified");
@@ -2495,10 +2588,11 @@ export function createEnrollmentCoordinator({
           fail("malformed_request");
         if (!keyState) fail("invalid_key_state_transport");
         const observed = await resolveRound(pairingId, pin);
-        if (observed.reset || observed.resetMismatch) {
+        if (observed.reset) {
           await clearCeremony(pairingId, pin.round);
           fail("pairing_round_stale");
         }
+        if (observed.resetMismatch) fail("pairing_round_stale");
         if (observed.stale) fail("pairing_round_stale");
         if (observed.mismatch) await burnSasMismatch(pairingId, pin);
         const state = observed.status.pairing.state;
@@ -2517,6 +2611,13 @@ export function createEnrollmentCoordinator({
         let pending = await grants.readApproval(scope, pairingId);
         if (pending && pending.round !== pin.round) pending = null;
         if (!pending && (state === "approved" || state === "activated")) {
+          let matches = false;
+          try {
+            matches = await statusMatchesPins(pin, observed.status, device);
+          } catch {
+            matches = false;
+          }
+          if (!matches) await burnSasMismatch(pairingId, pin);
           // The grant is already committed. Without the exact saved request
           // there is nothing to verify or cancel; clear only local state.
           await clearCeremony(pairingId, pin.round);
@@ -2750,12 +2851,18 @@ export function createEnrollmentCoordinator({
     },
 
     async ready() {
+      if (disposed) fail("aborted");
       await readyPromise;
       return active ? { ...active } : null;
     },
 
     close() {
+      disposed = true;
       this.clear();
+    },
+
+    get closed() {
+      return disposed;
     },
 
     state() {

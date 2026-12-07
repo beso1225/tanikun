@@ -489,7 +489,8 @@ function createCoordinator(config, storage, statusClient, auth) {
     enrollmentFactory = (documentId) => {
       const coordinatorKey = `${accountHandle}\u0000${apiOrigin}\u0000${documentId}`;
       const existing = enrollmentCoordinators.get(coordinatorKey);
-      if (existing) return existing;
+      if (existing && !existing.closed) return existing;
+      if (existing) enrollmentCoordinators.delete(coordinatorKey);
       const scope = {
         accountHandle,
         apiOrigin,

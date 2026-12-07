@@ -62,6 +62,7 @@ const PAIRING_RECORD = "tanikun-e2ee-pairing-v1";
 const GRANT_RECORD = "tanikun-e2ee-grant-v1";
 const APPROVAL_RECORD = "tanikun-e2ee-approval-v1";
 const CANCEL_RECORD = "tanikun-e2ee-cancel-v1";
+const RESET_RECORD = "tanikun-e2ee-reset-v1";
 const HANDLE = /^[A-Za-z0-9_-]{43}$/u;
 const DOCUMENT_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -569,6 +570,18 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     await write("grants", keyName(CANCEL_RECORD, scope), undefined);
   }
 
+  async function readReset(scope) {
+    return (await read("grants", keyName(RESET_RECORD, scope))) ?? null;
+  }
+
+  async function writeReset(scope, record) {
+    await write("grants", keyName(RESET_RECORD, scope), record);
+  }
+
+  async function clearReset(scope) {
+    await write("grants", keyName(RESET_RECORD, scope), undefined);
+  }
+
   async function clearAll(scope) {
     const database = await open();
     const transaction = database.transaction(
@@ -612,6 +625,9 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     readCancel,
     writeCancel,
     clearCancel,
+    readReset,
+    writeReset,
+    clearReset,
     clearAll,
     close() {
       opening?.then((database) => database.close()).catch(() => {});
