@@ -51,6 +51,7 @@ import {
   E2eeError,
   encodeBase64Url,
   encodeGrantManifest,
+  decodeGrantManifest,
   encodeRoster,
   validateGrant,
 } from "../../../packages/sync-contract/e2ee.mjs";
@@ -2499,6 +2500,146 @@ export function createE2eeTransactionRepository(db, options = {}) {
       return {
         pairing: pairingStateRecord(row),
         lastReset: snapshot.reset ? resetRecord(snapshot.reset) : null,
+      };
+    },
+
+    // The approved new device's frozen grant snapshot and the immutable closed
+    // historical epochs. It never reads a live base row: the base key state,
+    // active-epoch memberships, confirmations, entering transition, and the
+    // caller's own wraps all come from the stored manifest. Historical closed
+    // epochs below the base are the only live rows read, and they are immutable.
+    // `after` is an exclusive key-version cursor with at most
+    // `E2EE_LIMITS.maxEpochPage` records in one page.
+    async readPairingKeyMaterial({
+      ownerId,
+      documentId,
+      pairingId,
+      deviceId,
+      after = 0,
+      limit = E2EE_LIMITS.maxEpochPage,
+    }) {
+      const current = currentTime();
+      await ownedDocument(ownerId, documentId);
+      requirePairingId(pairingId);
+      requireDeviceId(deviceId);
+      if (!Number.isSafeInteger(after) || after < 0)
+        throw new SyncError("malformed_request");
+      if (
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > E2EE_LIMITS.maxEpochPage
+      )
+        throw new SyncError("malformed_request");
+      const row = await requirePairingRow(ownerId, documentId, pairingId);
+      if (row.new_device_id !== deviceId) throw new SyncError("not_found");
+      const device = await deviceRow(ownerId, deviceId);
+      if (!device) throw new SyncError("not_found");
+      if (device.state === "revoked") throw new SyncError("device_revoked");
+      if (isLivePairingState(row.state) && row.expires_at <= current) {
+        await expirePairing(row, row.round, current);
+        throw new SyncError("pairing_expired");
+      }
+      if (row.state === "activated") throw new SyncError("pairing_replayed");
+      if (!isLivePairingState(row.state))
+        throw new SyncError("pairing_replayed");
+      if (row.state !== "approved") {
+        const keyState = await keyStateRow(documentId);
+        if (device.state === "pending") throw new SyncError("device_pending");
+        throw conflict(
+          "key_state_conflict",
+          keyState ? keyStateWire(keyState) : null,
+        );
+      }
+      const stored = await snapshotRow(ownerId, documentId, pairingId);
+      if (!stored || stored.expires_at <= current)
+        throw new SyncError("pairing_expired");
+      const manifestBytes = toBytes(stored.manifest);
+      const proposedRosterBytes = toBytes(stored.proposed_roster);
+      if (!manifestBytes || !proposedRosterBytes)
+        throw new SyncError("temporarily_unavailable");
+      let manifest;
+      try {
+        manifest = decodeGrantManifest(manifestBytes);
+      } catch {
+        throw new SyncError("temporarily_unavailable");
+      }
+      if (
+        manifest.document_id !== documentId ||
+        manifest.pairing_id !== pairingId ||
+        manifest.round !== row.round ||
+        manifest.new_device_id !== deviceId ||
+        manifest.new_public_key.x !== device.public_key_x ||
+        manifest.new_public_key.y !== device.public_key_y ||
+        row.trusted_device_id === null ||
+        manifest.trusted_device_id !== row.trusted_device_id
+      )
+        throw new SyncError("temporarily_unavailable");
+      const baseVersion = stored.base_key_version;
+      const wraps = manifest.wraps.map((entry) => ({
+        document_id: documentId,
+        key_version: entry.key_version,
+        device_id: deviceId,
+        wrap_algorithm: wrapAlgorithm,
+        suite: wrapSuite,
+        context: "enrollment",
+        sender_device_id: manifest.trusted_device_id,
+        sender_public_key: manifest.trusted_public_key,
+        recipient_device_id: deviceId,
+        recipient_public_key: manifest.new_public_key,
+        ephemeral_public_key: entry.ephemeral_public_key,
+        hkdf_salt: entry.hkdf_salt,
+        nonce: entry.nonce,
+        wrapped_key: entry.wrapped_key,
+        pairing_id: pairingId,
+        sas_transcript_binding: manifest.sas_transcript_binding,
+      }));
+      for (const wrap of wraps) requireKeyEnvelope(wrap);
+      const historical =
+        baseVersion === 1
+          ? []
+          : await readAll(
+              `SELECT ${epochColumns} FROM document_epochs WHERE document_id = ?1 AND key_version < ?2 AND closed_at IS NOT NULL ORDER BY key_version`,
+              documentId,
+              baseVersion,
+            );
+      const page = historical
+        .filter((epoch) => epoch.key_version > after)
+        .slice(0, limit);
+      const versions = page.map((epoch) => epoch.key_version);
+      const memberships = [];
+      const confirmations = [];
+      const transitions = [];
+      for (const keyVersion of versions) {
+        memberships.push(...(await membershipWires(documentId, keyVersion)));
+        confirmations.push(
+          ...(await confirmationWires(documentId, keyVersion)),
+        );
+        const transition = await transitionWireRow(documentId, keyVersion);
+        if (transition) transitions.push(transition);
+      }
+      return {
+        pairing: pairingStateRecord(row),
+        grantId: stored.grant_id,
+        baseKeyVersion: baseVersion,
+        baseRotationId: stored.base_rotation_id,
+        baseRosterHash: bytesToBase64Url(stored.base_roster_hash),
+        proposedRosterHash: bytesToBase64Url(stored.proposed_roster_hash),
+        manifest,
+        manifestBytes,
+        manifestMac: bytesToBase64Url(stored.manifest_mac),
+        proposedRoster: proposedRosterBytes,
+        wraps,
+        epochs: page.map(epochRecord),
+        memberships,
+        confirmations,
+        transitions,
+        page: {
+          after,
+          nextAfter: versions.length === 0 ? after : versions.at(-1),
+          hasMore:
+            historical.length > 0 &&
+            historical.at(-1).key_version > (versions.at(-1) ?? after),
+        },
       };
     },
 

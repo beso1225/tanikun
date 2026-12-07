@@ -1451,6 +1451,147 @@ export function validateGrantManifest(record) {
   return record;
 }
 
+// The inverse of `encodeGrantManifest` for the canonical grant bytes a trusted
+// device uploaded and the Worker stored. It is deliberately strict: the parsed
+// array is rebuilt into the record shape and must re-encode byte-for-byte, so a
+// caller can never accept a non-canonical or field-dropping variant. This
+// decoder contains no crypto and no randomness; it exists because the frozen
+// snapshot stores the canonical bytes, not a second mutable JSON copy.
+export function decodeGrantManifest(bytes) {
+  if (!(bytes instanceof Uint8Array)) fail("grant_manifest.bytes");
+  let array;
+  try {
+    array = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    fail("grant_manifest.bytes");
+  }
+  if (!Array.isArray(array) || array.length !== 20)
+    fail("grant_manifest.bytes");
+  const [
+    protocol,
+    label,
+    documentId,
+    pairingId,
+    round,
+    baseKeyVersion,
+    baseRotationId,
+    baseRosterHash,
+    proposedRosterHash,
+    newDeviceId,
+    newPublicKey,
+    trustedDeviceId,
+    trustedPublicKey,
+    sasTranscriptBinding,
+    wraps,
+    memberships,
+    confirmations,
+    baseMemberships,
+    baseConfirmations,
+    baseTransition,
+  ] = array;
+  if (protocol !== E2EE_PROTOCOL || label !== E2EE_RECORD.GRANT_MANIFEST)
+    fail("grant_manifest.bytes");
+  if (!Array.isArray(newPublicKey) || newPublicKey.length !== 3)
+    fail("grant_manifest.bytes");
+  if (!Array.isArray(trustedPublicKey) || trustedPublicKey.length !== 3)
+    fail("grant_manifest.bytes");
+  const publicKey = (value) => {
+    if (
+      !Array.isArray(value) ||
+      value.length !== 3 ||
+      value[0] !== "P-256" ||
+      typeof value[1] !== "string" ||
+      typeof value[2] !== "string"
+    )
+      fail("grant_manifest.bytes");
+    return { crv: value[0], x: value[1], y: value[2] };
+  };
+  const membership = (value) => {
+    if (!Array.isArray(value) || value.length !== 8)
+      fail("grant_manifest.bytes");
+    return {
+      document_id: value[0],
+      key_version: value[1],
+      device_id: value[2],
+      public_key: publicKey(value[3]),
+      role: value[4],
+      approver_device_id: value[5],
+      pairing_id: value[6],
+      mac: value[7],
+    };
+  };
+  const confirmation = (value) => {
+    if (!Array.isArray(value) || value.length !== 9)
+      fail("grant_manifest.bytes");
+    return {
+      document_id: value[0],
+      key_version: value[1],
+      device_id: value[2],
+      public_key: publicKey(value[3]),
+      context: value[4],
+      roster_hash: value[5],
+      plaintext_cutoff_seq: value[6],
+      plaintext_prefix_digest: value[7],
+      mac: value[8],
+    };
+  };
+  if (!Array.isArray(wraps)) fail("grant_manifest.bytes");
+  const wrapRecords = wraps.map((value) => {
+    if (!Array.isArray(value) || value.length !== 5)
+      fail("grant_manifest.bytes");
+    return {
+      key_version: value[0],
+      ephemeral_public_key: publicKey(value[1]),
+      hkdf_salt: value[2],
+      nonce: value[3],
+      wrapped_key: value[4],
+    };
+  });
+  if (!Array.isArray(memberships) || !Array.isArray(confirmations))
+    fail("grant_manifest.bytes");
+  if (!Array.isArray(baseMemberships) || !Array.isArray(baseConfirmations))
+    fail("grant_manifest.bytes");
+  let transition = [];
+  if (!Array.isArray(baseTransition)) fail("grant_manifest.bytes");
+  if (baseTransition.length !== 0) {
+    if (baseTransition.length !== 9) fail("grant_manifest.bytes");
+    transition = {
+      document_id: baseTransition[0],
+      from_key_version: baseTransition[1],
+      to_key_version: baseTransition[2],
+      rotation_id: baseTransition[3],
+      roster_hash_from: baseTransition[4],
+      roster_hash_to: baseTransition[5],
+      successor_key_commitment: baseTransition[6],
+      mac_from: baseTransition[7],
+      mac_to: baseTransition[8],
+    };
+  }
+  const record = {
+    document_id: documentId,
+    pairing_id: pairingId,
+    round,
+    base_key_version: baseKeyVersion,
+    base_rotation_id: baseRotationId,
+    base_roster_hash: baseRosterHash,
+    proposed_roster_hash: proposedRosterHash,
+    new_device_id: newDeviceId,
+    new_public_key: publicKey(newPublicKey),
+    trusted_device_id: trustedDeviceId,
+    trusted_public_key: publicKey(trustedPublicKey),
+    sas_transcript_binding: sasTranscriptBinding,
+    wraps: wrapRecords,
+    memberships: memberships.map(membership),
+    confirmations: confirmations.map(confirmation),
+    base_memberships: baseMemberships.map(membership),
+    base_confirmations: baseConfirmations.map(confirmation),
+    base_transition: transition,
+  };
+  const encoded = encodeGrantManifest(record);
+  if (!sameBytes(encoded, bytes)) fail("grant_manifest.bytes");
+  return record;
+}
+
 // Wire wrapper for the approved grant. The MAC is checked by the new device
 // under its grant key; the Worker checks only its canonical shape.
 export function validateGrant(record) {

@@ -551,6 +551,23 @@ test("the grant manifest is ordered, authenticated, and substitution-resistant",
   );
 });
 
+test("the canonical grant decoder round-trips both fixture manifests", () => {
+  for (const name of ["grant_manifest", "grant_manifest_third_device"]) {
+    const vector = fixture.vectors[name];
+    const bytes = e2ee.encodeGrantManifest(vector.record);
+    assert.deepEqual(e2ee.decodeGrantManifest(bytes), vector.record);
+    assert.deepEqual(
+      e2ee.encodeGrantManifest(e2ee.decodeGrantManifest(bytes)),
+      bytes,
+    );
+  }
+  assert.throws(
+    () => e2ee.decodeGrantManifest(new Uint8Array([1, 2, 3])),
+    (error) =>
+      error instanceof e2ee.E2eeError && error.code === "malformed_request",
+  );
+});
+
 test("domain-separated HKDF info is pinned and distinct", () => {
   const encodersByKey = {
     wrap: e2ee.wrapHkdfInfo,

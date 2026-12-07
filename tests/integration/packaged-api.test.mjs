@@ -65,6 +65,7 @@ test(
       "apps/api/http/session-auth.mjs",
       "apps/api/http/devices.mjs",
       "apps/api/http/key-state.mjs",
+      "apps/api/http/pairings.mjs",
       "apps/api/rate-limits/limiter.mjs",
       "apps/api/rate-limits/policy.mjs",
       "apps/api/repositories/auth-data.mjs",
