@@ -333,6 +333,7 @@ test(
     const canary = "Session replica planner canary 209";
     let cookieState = null;
     let alice = null;
+    let replicaSession = null;
     let credentialId = null;
     let aliceOffline = null;
     let beforeDuplicate = null;
@@ -406,6 +407,7 @@ test(
         await resetReplicaToServer(pageB);
         await waitSynced(pageB);
         await syncNow(pageB, "同期済み");
+        replicaSession = await activeSession(pageB);
         assertConverged(
           aliceStart,
           await readPlannerState(pageB, {
@@ -579,7 +581,7 @@ test(
 
         beforeDuplicate = await d1Counts(harness);
         const appendDuplicate = () =>
-          pageA.evaluate(
+          pageB.evaluate(
             async ({ documentId: targetDocument, csrfToken, envelope }) => {
               const response = await fetch(
                 `/api/v1/sync/documents/${targetDocument}/changes`,
@@ -597,7 +599,7 @@ test(
             },
             {
               documentId,
-              csrfToken: alice.csrfToken,
+              csrfToken: replicaSession.csrfToken,
               envelope: duplicateEnvelope,
             },
           );
@@ -636,6 +638,21 @@ test(
           "Alice replica B after reload",
         );
         assert.deepEqual(await readD1State(harness), server);
+        const lastSeq = Number(documentRow.last_seq);
+        const [cursorA, cursorB] = await Promise.all([
+          readPlannerState(pageA, {
+            apiOrigin: AUTH_ORIGIN,
+            documentId,
+            accountHandle: alice.accountHandle,
+          }),
+          readPlannerState(pageB, {
+            apiOrigin: AUTH_ORIGIN,
+            documentId,
+            accountHandle: alice.accountHandle,
+          }),
+        ]);
+        assert.equal(cursorA.metadata.mergedCursor, lastSeq);
+        assert.equal(cursorB.metadata.mergedCursor, lastSeq);
         assert.ok(
           aliceOffline.source.enrollments.some(
             (row) => row.offering_id === "phy302-s",
