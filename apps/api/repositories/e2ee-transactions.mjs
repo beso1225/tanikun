@@ -887,6 +887,17 @@ export function createE2eeTransactionRepository(db, options = {}) {
   // first check; this one runs in the same D1 batch as the snapshot insert and
   // share debit, so a revoked session, expired recent-auth window, or rotated
   // device credential cannot publish a grant after admission.
+  async function expireApprovalPairingIfNeeded(
+    ownerId,
+    documentId,
+    pairingId,
+    current,
+  ) {
+    const row = await pairingRow(ownerId, documentId, pairingId);
+    if (row && isLivePairingState(row.state) && row.expires_at <= current)
+      await expirePairing(row, row.round, current);
+  }
+
   async function approvalAuthorityError({
     ownerId,
     sessionDigest,
@@ -2080,17 +2091,6 @@ export function createE2eeTransactionRepository(db, options = {}) {
       trustedDeviceId = null,
     }) {
       await ownedDocument(ownerId, documentId);
-      // Opportunistic, bounded cleanup of pairings and snapshots whose
-      // read-back window closed. Share counts are a separate ledger and are
-      // never reclaimed, so this cannot refund a spent enrollment share.
-      try {
-        await sideRecords.cleanupExpired({
-          limit: E2EE_STORAGE_LIMITS.cleanupBatch,
-        });
-      } catch {
-        // Cleanup is opportunistic; reservation correctness does not depend on
-        // it and a storage failure is handled by the reservation's own writes.
-      }
       requirePairingId(pairingId);
       requireDeviceId(newDeviceId);
       const device = await deviceRow(ownerId, newDeviceId);
@@ -2105,6 +2105,17 @@ export function createE2eeTransactionRepository(db, options = {}) {
       await admit([E2EE_RATE_LIMIT_POLICIES.pairingCreationAccount], {
         account: ownerId,
       });
+      // Opportunistic, bounded cleanup of pairings and snapshots whose
+      // read-back window closed. It runs only after admission and both creation
+      // buckets pass, and never reclaims the independent share counter.
+      try {
+        await sideRecords.cleanupExpired({
+          limit: E2EE_STORAGE_LIMITS.cleanupBatch,
+        });
+      } catch {
+        // Cleanup is opportunistic; reservation correctness does not depend on
+        // it and a storage failure is handled by the reservation's own writes.
+      }
       await sideRecords.reservePairing({
         ownerId,
         documentId,
@@ -2745,7 +2756,10 @@ export function createE2eeTransactionRepository(db, options = {}) {
       const newDevice = await deviceRow(ownerId, row.new_device_id);
       if (!newDevice) throw new SyncError("not_found");
       if (newDevice.state === "revoked") throw new SyncError("device_revoked");
-      if (newDevice.state !== "pending")
+      if (
+        newDevice.state !== "pending" &&
+        !(row.state === "activated" && newDevice.state === "active")
+      )
         throw new SyncError("pairing_replayed");
       // Canonical validation is live-free, so an already-approved retry is
       // answered from the immutable snapshot before any live base check.
@@ -2781,7 +2795,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
         manifestMacBytes,
         rosterBytes: envelope.proposedRosterBytes,
       };
-      if (row.state === "approved") {
+      if (row.state === "approved" || row.state === "activated") {
         const stored = await snapshotRow(ownerId, documentId, pairingId);
         const keyState = await keyStateRow(documentId);
         if (stored && matchesSnapshot(stored, identity))
@@ -2913,12 +2927,19 @@ export function createE2eeTransactionRepository(db, options = {}) {
           keyStateGuardStatement(documentId),
         ]);
       } catch {
+        const failedAt = currentTime();
+        await expireApprovalPairingIfNeeded(
+          ownerId,
+          documentId,
+          pairingId,
+          failedAt,
+        );
         const lost = await approvalAuthorityError({
           ownerId,
           sessionDigest: sessionBytes,
           credentialDigest: credentialBytes,
           deviceId,
-          current,
+          current: failedAt,
         });
         if (lost) throw lost;
         return diagnoseApprovalFailure({
@@ -2931,12 +2952,19 @@ export function createE2eeTransactionRepository(db, options = {}) {
         });
       }
       if (results[1].meta.changes !== 1) {
+        const failedAt = currentTime();
+        await expireApprovalPairingIfNeeded(
+          ownerId,
+          documentId,
+          pairingId,
+          failedAt,
+        );
         const lost = await approvalAuthorityError({
           ownerId,
           sessionDigest: sessionBytes,
           credentialDigest: credentialBytes,
           deviceId,
-          current,
+          current: failedAt,
         });
         if (lost) throw lost;
         return diagnoseApprovalFailure({

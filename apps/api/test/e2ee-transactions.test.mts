@@ -1089,6 +1089,52 @@ describe("pairing state machine", () => {
     expect((await epochByVersion(1)).share_count).toBe(1);
   });
 
+  it("does not run opportunistic cleanup for a rate-limited reservation", async () => {
+    await seedEpochOne();
+    await createDevice({ device: deviceC });
+    const expiredAt = NOW - 700_000;
+    await insertRow("pairings", {
+      pairing_id: pairingIdTwo,
+      document_id: documentId,
+      owner_id: ownerId,
+      new_device_id: deviceC.device_id,
+      trusted_device_id: deviceA.device_id,
+      state: "approved",
+      round: 1,
+      attempts: 0,
+      created_at: expiredAt - 600_000,
+      updated_at: expiredAt - 600_000,
+      expires_at: expiredAt,
+      cancel_reason: null,
+      terminal_reject_id: null,
+    });
+    const bucket = await limiter(NOW);
+    for (
+      let index = 0;
+      index < E2EE_RATE_LIMIT_POLICIES.pairingCreationAccount.limit;
+      index += 1
+    )
+      await bucket.enforce([E2EE_RATE_LIMIT_POLICIES.pairingCreationAccount], {
+        account: ownerId,
+      });
+    const repository = createE2eeTransactionRepository(env.DB, {
+      now: () => NOW,
+      rateLimit: bucket.enforce,
+    });
+    const failure = await captureError(() =>
+      reserve(repository, pairingIdThree, deviceB),
+    );
+    expect(failure).toMatchObject({ code: "rate_limited" });
+    expect(
+      (
+        await rows(
+          "SELECT 1 AS found FROM pairings WHERE pairing_id = ?1",
+          pairingIdTwo,
+        )
+      ).length,
+    ).toBe(1);
+  });
+
   it("checks server-time expiry at commit, reveal, reject, and cancel", async () => {
     await seedEpochOne();
     const early = (await context(NOW)).repository;
@@ -1802,6 +1848,69 @@ describe("approval staging", () => {
     );
     expect(different).toMatchObject({ code: "key_state_conflict" });
     expect((await epochByVersion(1)).share_count).toBe(2);
+  });
+
+  it("reads back an exact approval after the recipient activates", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await revealedPairing(repository);
+    const fixture = await grantFixture();
+    expect((await approve(repository, fixture)).status).toBe("approved");
+    expect(
+      (await activate(repository, fixture, { credentialDigest: bytes(9, 32) }))
+        .status,
+    ).toBe("activated");
+    const readBack = await approve(repository, fixture);
+    expect(readBack.status).toBe("read_back");
+    expect(readBack.snapshot.grantId).toBe(fixture.grantId);
+    expect(await countRows("pairing_grant_snapshots")).toBe(1);
+    expect((await epochByVersion(1)).share_count).toBe(2);
+    expect((await deviceBy(deviceB.device_id)).state).toBe("active");
+  });
+
+  it("classifies authority lost between preflight and the D1 batch", async () => {
+    for (const scenario of ["session", "recent", "credential"]) {
+      await resetDatabase();
+      await seedEpochOne();
+      const { repository: base } = await context();
+      await revealedPairing(base);
+      const fixture = await grantFixture();
+      let expected;
+      const racing = faultyDb({
+        beforeBatch: async () => {
+          if (scenario === "session")
+            await env.DB.prepare(
+              "UPDATE sessions SET revoked_at = ?2, revoke_reason = 'logout' WHERE digest = ?1",
+            )
+              .bind(sessionDigest, NOW)
+              .run();
+          else if (scenario === "recent")
+            await env.DB.prepare(
+              "UPDATE sessions SET recent_auth_at = ?2 WHERE digest = ?1",
+            )
+              .bind(sessionDigest, NOW - 300_001)
+              .run();
+          else
+            await env.DB.prepare(
+              "UPDATE devices SET credential_digest = ?2 WHERE device_id = ?1",
+            )
+              .bind(deviceA.device_id, bytes(0xee, 32))
+              .run();
+        },
+      });
+      expected =
+        scenario === "session"
+          ? "unauthorized"
+          : scenario === "recent"
+            ? "recent_auth_required"
+            : "device_session_invalid";
+      const repository = repositoryFor(racing);
+      const failure = await captureError(() => approve(repository, fixture));
+      expect(failure).toMatchObject({ code: expected });
+      expect(await countRows("pairing_grant_snapshots")).toBe(0);
+      expect((await epochByVersion(1)).share_count).toBe(1);
+      expect((await pairingState()).state).toBe("revealed");
+    }
   });
 
   it("rechecks session, recent auth, and the approver credential in the approval batch", async () => {
