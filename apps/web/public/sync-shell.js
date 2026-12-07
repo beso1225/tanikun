@@ -4,6 +4,10 @@ import {
   createDeviceKeyStore,
 } from "./device-keys.js";
 import {
+  createEnrollmentCoordinator,
+  createPairingHttpTransport,
+} from "./e2ee-enrollment.js";
+import {
   createDeviceHttpTransport,
   createE2eeSession,
   createKeyStateTransport,
@@ -70,6 +74,8 @@ let current = {
 const history = [];
 let coordinator = null;
 let sessionClient = null;
+let enrollmentFactory = null;
+let currentDeviceCredential = "";
 let retryQueued = false;
 let saveTriggerInstalled = false;
 let starting = false;
@@ -372,6 +378,7 @@ function createCoordinator(config, storage, statusClient, auth) {
   let deviceStore = null;
   let keyStateTransport = null;
   let e2eeFactory = null;
+  enrollmentFactory = null;
   if (config.mode === M.SESSION) {
     deviceStore = createDeviceKeyStore({
       profileId: "default",
@@ -397,6 +404,8 @@ function createCoordinator(config, storage, statusClient, auth) {
         getCsrfToken: () => statusClient?.csrfToken ?? "",
       });
       const setCredential = (credential) => {
+        currentDeviceCredential =
+          typeof credential === "string" ? credential : "";
         keyStateTransport.setCredential(credential);
         deviceTransport.setCredential(credential);
       };
@@ -468,6 +477,36 @@ function createCoordinator(config, storage, statusClient, auth) {
         },
         deviceState: ({ deviceId }) =>
           deviceTransport.state(documentId, deviceId),
+      });
+    };
+    // #209 owns the enrollment protocol; #211 owns the user interface. The
+    // shell exposes the coordinator for the current document and account, and
+    // every mutation rechecks the live session and the account-generation
+    // fence inside the coordinator.
+    enrollmentFactory = (documentId) => {
+      const scope = {
+        accountHandle,
+        apiOrigin,
+        documentId,
+        profileId: "default",
+      };
+      const pairingTransport = createPairingHttpTransport({
+        fetch: callFetch,
+        baseUrl: apiOrigin,
+        getCsrfToken: () => statusClient?.csrfToken ?? "",
+        getDeviceCredential: () => currentDeviceCredential,
+      });
+      return createEnrollmentCoordinator({
+        scope,
+        deviceStore,
+        transport: pairingTransport,
+        keyState: keyStateTransport,
+        syncTransport: transport,
+        verifySession,
+        fence,
+        requestRecentAuth: () =>
+          globalThis.tanikunAuthController?.ensureRecentAuth?.(),
+        locks: globalThis.navigator?.locks,
       });
     };
   }
@@ -848,6 +887,12 @@ globalThis.tanikunSyncShell = Object.freeze({
   get session() {
     const account = sessionClient?.account;
     return account ? { account } : null;
+  },
+  // The #211 surface uses this factory. It returns null outside session mode
+  // or before the account scope is ready.
+  createEnrollment(documentId) {
+    if (typeof enrollmentFactory !== "function") return null;
+    return enrollmentFactory(documentId);
   },
   sync: triggerSync,
   pauseForAuthChange,
