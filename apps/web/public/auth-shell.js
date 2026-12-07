@@ -1087,6 +1087,11 @@ async function ensureRecentAuth(expected, signal) {
     signal,
     beforeVerify: () => freshCsrf(expected),
   });
+  if (signal?.aborted)
+    throw Object.assign(new Error("aborted"), { code: "aborted" });
+  await checkCeremonyScope(expected);
+  if (signal?.aborted)
+    throw Object.assign(new Error("aborted"), { code: "aborted" });
   state.session = {
     ...(state.session ?? session),
     recent_auth: true,
@@ -2255,6 +2260,8 @@ function boot() {
     },
     refresh,
     open: openDialog,
+    ensureRecentAuth: async (expected, options) =>
+      ensureRecentAuth(expected ?? scopeOf(state.auth), options?.signal),
     onSyncStatus: handleSyncStatus,
   };
   globalThis.tanikunAuthController = controller;

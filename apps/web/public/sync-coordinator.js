@@ -107,6 +107,7 @@ const retryable = (result) =>
     plannerKey = "planner",
     fence = null,
     verifySession = null,
+    e2eeFactory = null,
     syncLockName = null,
     authLock = null,
     onStatus = () => {},
@@ -129,6 +130,9 @@ const retryable = (result) =>
     let epoch = 0;
     let discarding = false;
     let aborted = false;
+    let e2ee = null;
+    const retainedTooLarge = new Set();
+    let discardedMissing = 0;
     const controller = new AbortController();
     const pendingEnqueues = new Set();
     let origin;
@@ -189,10 +193,18 @@ const retryable = (result) =>
     const retry = async (operation) => {
       for (let attempt = 0; ; attempt += 1) {
         if (aborted) throw new SyncCoordinatorError("aborted");
+        // A retry is a new network continuation: recheck the bound session and
+        // the local account generation before reusing the same request.
+        await verifyBoundSession();
+        await checkFence();
         const result = await operation();
         if (!retryable(result) || attempt >= maxRetry) {
-          if (retryable(result))
+          if (retryable(result)) {
+            // An exhausted retryable response is still a network continuation.
+            await verifyBoundSession();
+            await checkFence();
             throw new SyncCoordinatorError(result.code ?? result.kind, result);
+          }
           return result;
         }
         const minimum =
@@ -234,6 +246,64 @@ const retryable = (result) =>
       return run();
     };
 
+    // One producer at a time per document selects, encrypts, and persists a
+    // local change. The Web Lock extends that ordering across tabs; the promise
+    // chain covers environments without Web Locks. The outbox store additionally
+    // inserts if absent, so an interleaving can never overwrite a committed
+    // ciphertext envelope with a second nonce.
+    let outboxQueue = Promise.resolve();
+    const withOutboxProducer = (operation) => {
+      const run = async () => {
+        await checkFence();
+        return operation();
+      };
+      const invoke = () =>
+        locks?.request
+          ? locks.request(`${lockName()}:outbox`, { mode: "exclusive" }, run)
+          : run();
+      // Chain the invocation itself. Starting work before the chain would let a
+      // concurrent save hook run alongside an active scan when Web Locks are
+      // unavailable.
+      const chained = outboxQueue.then(invoke, invoke);
+      outboxQueue = chained.catch(() => {});
+      return chained;
+    };
+
+    // Trusted local evidence (a durable staging floor or an in-memory E2EE
+    // observation) may raise the stored high-water. Network responses are
+    // compared strictly instead: a response below the floor is a rollback.
+    const importHighWater = async (cursor) => {
+      if (!Number.isSafeInteger(cursor))
+        return metadataStore.read(metadataKey());
+      const current = await metadataStore.read(metadataKey());
+      if (cursor <= current.observedHighWater) return current;
+      return metadataStore.observe(metadataKey(), cursor, fenceOptions());
+    };
+
+    const recordNetworkHighWater = async (cursor) => {
+      if (!Number.isSafeInteger(cursor))
+        throw new SyncCoordinatorError("inconsistent_cursor");
+      const current = await metadataStore.read(metadataKey());
+      if (cursor < current.observedHighWater)
+        throw new SyncCoordinatorError("rollback");
+      if (cursor === current.observedHighWater) return current;
+      return metadataStore.observe(metadataKey(), cursor, fenceOptions());
+    };
+
+    const requireE2ee = () => {
+      if (!e2ee && e2eeFactory && documentId) e2ee = e2eeFactory(documentId);
+      return e2ee;
+    };
+
+    const makeEnvelope = async (change, changeId) => {
+      const session = requireE2ee();
+      if (!session) return envelopeFor(change, documentId);
+      return session.envelopeFor(change, {
+        changeId,
+        signal: controller.signal,
+      });
+    };
+
     const ensureDocument = async () => {
       await checkFence();
       if (documentId) return;
@@ -255,11 +325,28 @@ const retryable = (result) =>
       await verifyBoundSession();
       await checkFence();
       documentId = result.document_id;
-      await metadataStore.observe(metadataKey(), result.cursor, fenceOptions());
+      const session = requireE2ee();
+      const storedFloor = await session?.durableObservedHighWater?.();
+      const durableFloor = Number.isSafeInteger(storedFloor) ? storedFloor : 0;
+      if (durableFloor > result.cursor)
+        throw new SyncCoordinatorError("rollback");
+      if (durableFloor > 0) await importHighWater(durableFloor);
+      // A bootstrap cursor is a network observation: it must not be below any
+      // already-known floor, including the planner high-water.
+      await recordNetworkHighWater(result.cursor);
     };
 
     const enqueueChange = async (change, expectedEpoch = epoch) => {
       if (discarding || !documentId || epoch !== expectedEpoch) return false;
+      if (e2eeFactory && !e2ee) return false;
+      return withOutboxProducer(() =>
+        enqueueChangeLocked(change, expectedEpoch),
+      );
+    };
+
+    const enqueueChangeLocked = async (change, expectedEpoch) => {
+      if (discarding || !documentId || epoch !== expectedEpoch) return false;
+      if (controller.signal.aborted) throw new SyncCoordinatorError("aborted");
       const changeId = decodeHash(change);
       const seen = await syncStore.seenHashes(syncScope());
       if (seen.has(changeId)) return false;
@@ -270,11 +357,21 @@ const retryable = (result) =>
         .changes()
         .findIndex((candidate) => decodeHash(candidate) === changeId);
       if (discarding || epoch !== expectedEpoch) return false;
+      let envelope;
+      try {
+        envelope = await makeEnvelope(change, changeId);
+      } catch (error) {
+        if (error?.code === "payload_too_large") {
+          retainedTooLarge.add(changeId);
+          return false;
+        }
+        throw error;
+      }
       await withAuthMutation(() =>
         syncStore.enqueue(syncScope(), [
           {
             change_id: changeId,
-            envelope: envelopeFor(change, documentId),
+            envelope,
             order: index < 0 ? Number.MAX_SAFE_INTEGER : index,
           },
         ]),
@@ -292,23 +389,37 @@ const retryable = (result) =>
       void pending.finally(() => pendingEnqueues.delete(pending));
     });
 
-    const scanLocalChanges = async () => {
-      await checkFence();
-      const changes = storage.changes();
-      const seen = await syncStore.seenHashes(syncScope());
-      const outbox = await syncStore.outboxHashes(syncScope());
-      const entries = [];
-      for (const [index, change] of changes.entries()) {
-        const changeId = decodeHash(change);
-        if (seen.has(changeId) || outbox.has(changeId)) continue;
-        entries.push({
-          change_id: changeId,
-          envelope: envelopeFor(change, documentId),
-          order: index,
-        });
-      }
-      await withAuthMutation(() => syncStore.enqueue(syncScope(), entries));
-    };
+    const scanLocalChanges = () =>
+      withOutboxProducer(async () => {
+        await checkFence();
+        if (controller.signal.aborted)
+          throw new SyncCoordinatorError("aborted");
+        const changes = storage.changes();
+        const seen = await syncStore.seenHashes(syncScope());
+        const outbox = await syncStore.outboxHashes(syncScope());
+        const entries = [];
+        for (const [index, change] of changes.entries()) {
+          const changeId = decodeHash(change);
+          if (seen.has(changeId) || outbox.has(changeId)) continue;
+          let envelope;
+          try {
+            envelope = await makeEnvelope(change, changeId);
+          } catch (error) {
+            if (error?.code === "payload_too_large") {
+              retainedTooLarge.add(changeId);
+              continue;
+            }
+            throw error;
+          }
+          retainedTooLarge.delete(changeId);
+          entries.push({
+            change_id: changeId,
+            envelope,
+            order: index,
+          });
+        }
+        await withAuthMutation(() => syncStore.enqueue(syncScope(), entries));
+      });
 
     const pushBatch = async (batch) => {
       await verifyBoundSession();
@@ -332,20 +443,20 @@ const retryable = (result) =>
         return;
       }
       if (result.kind !== "pushed") {
+        await verifyBoundSession();
         await checkFence();
+        await e2ee?.noteAppendResult(result);
         if (Number.isSafeInteger(result.cursor))
-          await metadataStore.observe(
-            metadataKey(),
-            result.cursor,
-            fenceOptions(),
-          );
+          await recordNetworkHighWater(result.cursor);
         throw new SyncCoordinatorError(result.code ?? result.kind, result);
       }
       // A switch while the append is in flight must leave the outbox intact.
       // The server may have accepted the batch, so retrying the identical
       // envelopes under the new account scope is not this tab's decision.
+      await verifyBoundSession();
       await checkFence();
-      await metadataStore.observe(metadataKey(), result.cursor, fenceOptions());
+      // Never acknowledge or delete queued ciphertext from a regressed view.
+      await recordNetworkHighWater(result.cursor);
       await withAuthMutation(() =>
         syncStore.acknowledge(
           syncScope(),
@@ -356,10 +467,197 @@ const retryable = (result) =>
 
     const pushOutbox = async (maxBatch) => {
       while (true) {
-        const entries = await syncStore.listOutbox(syncScope());
+        const entries = (await syncStore.listOutbox(syncScope())).filter(
+          (entry) => !retainedTooLarge.has(entry.change_id),
+        );
         if (entries.length === 0) return;
+        if (e2ee) e2ee.assertUploadable(entries);
         await pushBatch(entries.slice(0, maxBatch));
       }
+    };
+
+    // Legacy plaintext outbox entries are reconciled only from the verified
+    // sealed-prefix map. Entries already inside the merged prefix are dropped
+    // after the planner commit; a change that no longer exists locally is
+    // dropped with a count; anything else is re-encoded under the active epoch.
+    let recoveredChangeIds = new Set();
+    const reconcileOutbox = async () => {
+      if (!e2ee) return null;
+      let entries = await syncStore.listOutbox(syncScope());
+      // Recovery durably marks every authenticated replay hash in seenHashes
+      // before the separate outbox acknowledgement. Include that evidence so a
+      // failed acknowledgement or restart can finish the cleanup.
+      const seen = await syncStore.seenHashes(syncScope());
+      // A seen marker is written before the planner CAS. Only accept it when
+      // the committed local planner contains the same change, proving the
+      // recovery commit actually persisted the bytes.
+      const localChangeIds = new Set(
+        storage
+          .changes()
+          .map((change) => globalThis.Automerge.decodeChange(change).hash),
+      );
+      const committed = entries.filter(
+        (entry) =>
+          entry.envelope?.crypto_algorithm === "none" &&
+          localChangeIds.has(entry.change_id) &&
+          (recoveredChangeIds.has(entry.change_id) ||
+            seen.has(entry.change_id)),
+      );
+      if (committed.length > 0) {
+        await withAuthMutation(() =>
+          syncStore.acknowledge(
+            syncScope(),
+            committed.map((entry) => entry.change_id),
+          ),
+        );
+        entries = entries.filter(
+          (entry) =>
+            entry.envelope?.crypto_algorithm !== "none" ||
+            !localChangeIds.has(entry.change_id) ||
+            (!recoveredChangeIds.has(entry.change_id) &&
+              !seen.has(entry.change_id)),
+        );
+      }
+      if (entries.length === 0) return null;
+      const metadata = await metadataStore.read(metadataKey());
+      const outcome = await e2ee.reconcileOutbox({
+        entries: entries.map((entry) => ({
+          ...entry,
+          replace: (envelope) =>
+            withAuthMutation(() =>
+              syncStore.replace(syncScope(), [
+                {
+                  change_id: entry.change_id,
+                  envelope,
+                  order: entry.order,
+                  expectedEnvelope: entry.envelope,
+                },
+              ]),
+            ),
+        })),
+        localChanges: storage.changes(),
+        mergedCursor: metadata.mergedCursor,
+        signal: controller.signal,
+      });
+      if (outcome.dropped.length > 0)
+        await withAuthMutation(() =>
+          syncStore.acknowledge(syncScope(), outcome.dropped),
+        );
+      for (const changeId of outcome.oversized ?? [])
+        retainedTooLarge.add(changeId);
+      return outcome;
+    };
+
+    const recoverMissingPlanner = async (maxPageSize, initial) => {
+      let cursor = 0;
+      let observed = initial.observedHighWater;
+      const changes = [];
+      const hashes = [];
+      // The recovered document starts empty, so a seen-hash cache entry is not
+      // evidence that the change bytes are available. Only hashes accumulated
+      // from the pulled pages satisfy dependencies.
+      const known = new Set();
+      let terminal = false;
+      for (let pages = 0; pages < 10_000; pages += 1) {
+        await verifyBoundSession();
+        await checkFence();
+        const result = await retry(() =>
+          transport.pull(documentId, {
+            after: cursor,
+            limit: maxPageSize,
+            signal: controller.signal,
+          }),
+        );
+        if (result.kind !== "pulled") {
+          const seenCursor = Number.isSafeInteger(result.observedCursor)
+            ? result.observedCursor
+            : Number.isSafeInteger(result.cursor)
+              ? result.cursor
+              : null;
+          if (seenCursor !== null) await recordNetworkHighWater(seenCursor);
+          await verifyBoundSession();
+          await checkFence();
+          throw new SyncCoordinatorError(result.code ?? result.kind, result);
+        }
+        if (
+          !Number.isSafeInteger(result.cursor) ||
+          !Number.isSafeInteger(result.next_cursor) ||
+          !Array.isArray(result.changes)
+        )
+          throw new SyncCoordinatorError("inconsistent_cursor");
+        if (result.cursor < cursor) throw new SyncCoordinatorError("rollback");
+        if (result.cursor < initial.mergedCursor)
+          throw new SyncCoordinatorError("rollback");
+        if (result.next_cursor > result.cursor)
+          throw new SyncCoordinatorError("inconsistent_cursor");
+        if (result.changes.length > 0 && result.next_cursor <= cursor)
+          throw new SyncCoordinatorError("inconsistent_cursor");
+        if (result.has_more !== result.next_cursor < result.cursor)
+          throw new SyncCoordinatorError("inconsistent_cursor");
+        observed = Math.max(observed, result.cursor);
+        await checkFence();
+        await recordNetworkHighWater(result.cursor);
+        await verifyBoundSession();
+        await checkFence();
+        if (result.changes.length > 0) {
+          let decoded;
+          try {
+            decoded = await e2ee.decodePage({
+              changes: result.changes,
+              after: cursor,
+              cursor: result.cursor,
+            });
+          } catch (error) {
+            throw new SyncCoordinatorError(
+              error?.code ?? "decrypt_failed",
+              error,
+            );
+          }
+          for (const entry of decoded) {
+            const bytes = entry.bytes;
+            const change = globalThis.Automerge.decodeChange(bytes);
+            if (change.hash !== entry.change_id)
+              throw new SyncCoordinatorError("malformed_response");
+            if (change.deps.some((dependency) => !known.has(dependency)))
+              throw new SyncCoordinatorError("missing_dependency");
+            known.add(change.hash);
+            hashes.push(change.hash);
+            changes.push(bytes);
+          }
+        }
+        cursor = result.next_cursor;
+        if (!result.has_more) {
+          terminal = true;
+          break;
+        }
+      }
+      if (!terminal) throw new SyncCoordinatorError("too_many_pages");
+      if (changes.length === 0)
+        throw new SyncCoordinatorError("inconsistent_cursor");
+      const roots = new Set();
+      for (const bytes of changes) {
+        const change = globalThis.Automerge.decodeChange(bytes);
+        if (change.deps.length === 0) roots.add(change.hash);
+      }
+      if (roots.size !== 1) throw new SyncCoordinatorError("history_mismatch");
+      await withAuthMutation(() => syncStore.markRemote(syncScope(), hashes));
+      await checkFence();
+      await metadataStore.applyPage({
+        key: metadataKey(),
+        plannerKey,
+        fence: fenceOptions(),
+        expectedMergedCursor: initial.mergedCursor,
+        expectedPlannerBytes: null,
+        changes,
+        nextMergedCursor: cursor,
+        observedHighWater: Math.max(observed, cursor),
+        validate: (text) => storage.validateText?.(text) === true,
+      });
+      // The persistence instance still holds the pre-recovery null snapshot.
+      // Hydrate it before legacy reconciliation and any same-window save.
+      await storage.load();
+      recoveredChangeIds = new Set(hashes);
+      return metadataStore.read(metadataKey());
     };
 
     const pullPages = async (maxPageSize) => {
@@ -374,13 +672,25 @@ const retryable = (result) =>
         // that no longer exists. Clear them before a scan can re-upload a
         // discarded plan. If the metadata still points past the start of the
         // log, reset only the merged cursor and preserve the high-water.
-        if (documentId)
+        if (documentId && !e2ee) {
+          // The dev-bearer path keeps the Phase 4 recovery behavior. The
+          // session E2EE path preserves every legacy entry until the recovery
+          // page has been validated and committed to the local planner.
+          discardedMissing += (await syncStore.listOutbox(syncScope())).length;
           await withAuthMutation(() => syncStore.clear(syncScope()));
-        if (metadata.mergedCursor > 0)
+        }
+        if (metadata.mergedCursor > 0 && e2ee) {
+          // Rebuild the whole log and commit the recovered planner and the
+          // new merged cursor in one compare-and-set transaction. A failure
+          // leaves the original merged cursor and outbox untouched.
+          return await recoverMissingPlanner(maxPageSize, metadata);
+        }
+        if (metadata.mergedCursor > 0) {
           metadata = await metadataStore.resetMerged(
             metadataKey(),
             fenceOptions(),
           );
+        }
       } else if (metadata.mergedCursor > 0) {
         const localRoots = new Set(
           storage
@@ -413,13 +723,14 @@ const retryable = (result) =>
           }),
         );
         if (result.kind !== "pulled") {
+          const observed = Number.isSafeInteger(result.observedCursor)
+            ? result.observedCursor
+            : Number.isSafeInteger(result.cursor)
+              ? result.cursor
+              : null;
+          if (observed !== null) await recordNetworkHighWater(observed);
+          await verifyBoundSession();
           await checkFence();
-          if (Number.isSafeInteger(result.cursor))
-            await metadataStore.observe(
-              metadataKey(),
-              result.cursor,
-              fenceOptions(),
-            );
           throw new SyncCoordinatorError(result.code ?? result.kind, result);
         }
         const after = metadata.mergedCursor;
@@ -433,6 +744,14 @@ const retryable = (result) =>
           throw new SyncCoordinatorError("inconsistent_cursor");
         if (result.has_more !== result.next_cursor < result.cursor)
           throw new SyncCoordinatorError("inconsistent_cursor");
+        if (result.cursor < metadata.observedHighWater)
+          throw new SyncCoordinatorError("rollback");
+        // Persist the valid observed cursor before the session recheck, so a
+        // failed status request cannot discard rollback evidence.
+        await checkFence();
+        metadata = await recordNetworkHighWater(result.cursor);
+        await verifyBoundSession();
+        await checkFence();
         if (result.changes.length === 0) {
           if (
             result.has_more ||
@@ -440,38 +759,44 @@ const retryable = (result) =>
             result.cursor !== after
           )
             throw new SyncCoordinatorError("inconsistent_cursor");
-          await checkFence();
-          metadata = await metadataStore.observe(
-            metadataKey(),
-            result.cursor,
-            fenceOptions(),
-          );
           return metadata;
         }
         if (result.next_cursor <= after)
           throw new SyncCoordinatorError("inconsistent_cursor");
-        // ADR-0013 requires the observed high-water commit before page
-        // processing. Keep it even if dependency or root validation rejects
-        // this page, so a later rollback is still detectable.
-        await checkFence();
-        metadata = await metadataStore.observe(
-          metadataKey(),
-          result.cursor,
-          fenceOptions(),
-        );
-
         const local = storage.changes().map((change) => ({
           bytes: change,
           decoded: globalThis.Automerge.decodeChange(change),
         }));
-        const page = result.changes.map((envelope) => {
-          const bytes = base64ToBytes(envelope.payload);
-          return {
-            envelope,
-            bytes,
-            decoded: globalThis.Automerge.decodeChange(bytes),
-          };
-        });
+        let page;
+        if (e2ee) {
+          let decoded;
+          try {
+            decoded = await e2ee.decodePage({
+              changes: result.changes,
+              after,
+              cursor: result.cursor,
+            });
+          } catch (error) {
+            throw new SyncCoordinatorError(
+              error?.code ?? "decrypt_failed",
+              error,
+            );
+          }
+          page = decoded.map((entry) => ({
+            envelope: { change_id: entry.change_id },
+            bytes: entry.bytes,
+            decoded: globalThis.Automerge.decodeChange(entry.bytes),
+          }));
+        } else {
+          page = result.changes.map((envelope) => {
+            const bytes = base64ToBytes(envelope.payload);
+            return {
+              envelope,
+              bytes,
+              decoded: globalThis.Automerge.decodeChange(bytes),
+            };
+          });
+        }
         const localRoots = new Set(
           local
             .filter((entry) => entry.decoded.deps.length === 0)
@@ -527,22 +852,58 @@ const retryable = (result) =>
 
     const runSync = async ({ maxBatchChanges, maxPageChanges }) => {
       await checkFence();
+      requireE2ee();
+      let reconciled = null;
+      if (e2ee) {
+        const before = await metadataStore.read(metadataKey());
+        try {
+          await e2ee.prepare({
+            syncTransport: transport,
+            signal: controller.signal,
+            observedHighWater: before.observedHighWater,
+          });
+        } catch (error) {
+          const observed = e2ee.observedHighWater?.();
+          if (Number.isSafeInteger(observed)) await importHighWater(observed);
+          throw new SyncCoordinatorError(
+            error?.code ?? "e2ee_unavailable",
+            error,
+          );
+        }
+        await checkFence();
+        const e2eeHighWater = e2ee.observedHighWater?.();
+        if (Number.isSafeInteger(e2eeHighWater) && e2eeHighWater > 0)
+          await importHighWater(e2eeHighWater);
+      }
       // Pull first: a fresh client must obtain the server history before it
       // uploads local history. The first page root check rejects independent
       // Automerge roots instead of silently merging two histories.
+      discardedMissing = 0;
+      recoveredChangeIds = new Set();
       await pullPages(maxPageChanges);
+      reconciled = await reconcileOutbox();
       await scanLocalChanges();
       await pushOutbox(maxBatchChanges);
       const metadata = await metadataStore.read(metadataKey());
-      emit("synced", {
+      const detail = {
         cursor: metadata.mergedCursor,
         pending: (await syncStore.listOutbox(syncScope())).length,
+        retained: retainedTooLarge.size,
+        missing: (reconciled?.missing ?? 0) + discardedMissing,
+        reencoded: reconciled?.reencoded ?? 0,
+      };
+      emit(retainedTooLarge.size === 0 ? "synced" : "error", {
+        ...detail,
+        ...(retainedTooLarge.size === 0 ? {} : { code: "payload_too_large" }),
       });
       return {
         kind: "synced",
         document_id: documentId,
         cursor: metadata.mergedCursor,
         observed_high_water: metadata.observedHighWater,
+        retained_too_large: retainedTooLarge.size,
+        missing_local: detail.missing,
+        reencoded: detail.reencoded,
       };
     };
 
@@ -566,7 +927,11 @@ const retryable = (result) =>
           const code = error?.code ?? "sync_failed";
           const state =
             code === "offline" || code === "timeout" ? "offline" : "error";
-          const retryAfter = error?.result?.retry_after;
+          const retryAfter =
+            error?.result?.retry_after ??
+            error?.result?.retryAfter ??
+            error?.retry_after ??
+            error?.retryAfter;
           const detail =
             retryAfter !== undefined ? { retry_after: retryAfter } : {};
           emit(state, { code, ...detail });
@@ -580,6 +945,9 @@ const retryable = (result) =>
 
     const discard = async () => {
       discarding = true;
+      retainedTooLarge.clear();
+      discardedMissing = 0;
+      e2ee?.clear();
       try {
         if (running) await running;
         epoch += 1;
@@ -603,6 +971,7 @@ const retryable = (result) =>
     const abort = () => {
       aborted = true;
       epoch += 1;
+      e2ee?.clear();
       controller.abort();
     };
 
@@ -612,6 +981,7 @@ const retryable = (result) =>
       abort,
       status: () => currentStatus,
       documentId: () => documentId,
+      signal: controller.signal,
     };
   };
 

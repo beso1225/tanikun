@@ -92,6 +92,20 @@ export const DEVICE_RATE_LIMIT_POLICIES = Object.freeze({
 
 // Device list is an unbudgeted authenticated read, like the Phase 5 credential
 // list. Every mutating device route charges at least one account bucket.
+// Phase 6 key state (#208). The contract owns the initialization budget in
+// docs/PHASE_6.md ("Caps and rate limits"). The GET key-state read is an
+// authenticated, unbudgeted read like the device list.
+export const KEY_STATE_RATE_LIMIT_POLICIES = Object.freeze({
+  initializationAccount: policy(
+    "key_state_initialization_account",
+    "account",
+    5,
+    3_600_000,
+  ),
+});
+
+// Device list is an unbudgeted authenticated read, like the Phase 5 credential
+// list. Every mutating device route charges at least one account bucket.
 export const DEVICE_ROUTE_RATE_LIMIT_POLICIES = Object.freeze({
   register: Object.freeze([DEVICE_RATE_LIMIT_POLICIES.registrationAccount]),
   list: Object.freeze([]),

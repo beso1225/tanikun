@@ -1,3 +1,13 @@
+import {
+  CREDENTIAL_RENEWAL_MARGIN_MS,
+  CREDENTIAL_RENEWAL_WINDOW_MS,
+  createDeviceKeyStore,
+} from "./device-keys.js";
+import {
+  createDeviceHttpTransport,
+  createE2eeSession,
+  createKeyStateTransport,
+} from "./e2ee-sync.js";
 import { createSessionStatusClient } from "./sync-session.js";
 import { createSyncTransport, SYNC_TRANSPORT_MODES } from "./sync-transport.js";
 
@@ -25,6 +35,30 @@ const STATUS_LABELS = Object.freeze({
   history_mismatch: "履歴が一致しません",
   stale_account: "アカウントが切り替わりました",
   paused: "アカウント切り替え中",
+  key_not_initialized: "暗号化キーの初期化が必要です",
+  key_not_confirmed: "暗号化キーの確認が必要です",
+  device_pending: "端末の承認待ちです",
+  device_missing: "端末の登録が必要です",
+  device_revoked: "端末が失効しています",
+  device_session_invalid: "端末の資格情報が無効です",
+  recent_auth_required: "再認証が必要です",
+  nonce_reuse: "暗号化キーの更新が必要です",
+  nonce_counter_lost: "暗号化状態が失われました",
+  epoch_share_exhausted: "暗号化キーの更新が必要です",
+  key_state_conflict: "暗号化キーの状態が競合しました",
+  cutoff_conflict: "同期履歴が更新されました",
+  plaintext_prefix_mismatch: "同期履歴が一致しません",
+  decrypt_failed: "暗号化データを復号できません",
+  payload_truncated: "暗号化データが破損しています",
+  crypto_unavailable: "この環境では暗号化を利用できません",
+  epoch_unknown: "暗号化キーの世代が不明です",
+  epoch_superseded: "暗号化キーの世代が古いです",
+  write_paused: "同期が一時停止中です",
+  membership_unverified: "端末の登録情報を確認できません",
+  roster_mismatch: "端末の登録情報が一致しません",
+  payload_too_large: "大きすぎる変更を保留中です（他は同期済み）",
+  aborted: "同期を中止しました",
+  unauthorized: "再認証が必要です",
 });
 
 let current = {
@@ -71,6 +105,12 @@ const RETRYABLE_CODES = new Set([
   "temporarily_unavailable",
   "sync_failed",
   "rate_limited",
+  "key_not_initialized",
+  "key_not_confirmed",
+  "recent_auth_required",
+  "device_session_invalid",
+  "device_missing",
+  "payload_too_large",
 ]);
 
 function retryIsSafe(state, code) {
@@ -79,17 +119,35 @@ function retryIsSafe(state, code) {
   );
 }
 
-function setStatus(state, code = null, retryAfter) {
+export function statusTextWithCounts(base, detail = {}) {
+  const counts = [];
+  if (detail.retained > 0) counts.push(`保留 ${detail.retained} 件`);
+  if (detail.missing > 0) counts.push(`未検出 ${detail.missing} 件`);
+  if (detail.reencoded > 0) counts.push(`再暗号化 ${detail.reencoded} 件`);
+  return counts.length > 0 ? `${base}（${counts.join(" / ")}）` : base;
+}
+
+function setStatus(state, code = null, retryAfter, detail = {}) {
   clearTimeout(retryTimer);
   retryNotBefore =
     code === "rate_limited" ? Date.now() + (retryAfter ?? 1) * 1000 : 0;
   if (retryNotBefore > Date.now())
     retryTimer = setTimeout(render, retryNotBefore - Date.now());
+  const text = statusTextWithCounts(labelFor(state, code), detail);
   current = {
     state,
-    text: labelFor(state, code),
+    text,
     retry: retryIsSafe(state, code),
     code,
+    ...(Number.isSafeInteger(detail.retained)
+      ? { retained: detail.retained }
+      : {}),
+    ...(Number.isSafeInteger(detail.missing)
+      ? { missing: detail.missing }
+      : {}),
+    ...(Number.isSafeInteger(detail.reencoded)
+      ? { reencoded: detail.reencoded }
+      : {}),
   };
   history.push({ ...current });
   if (history.length > 100) history.shift();
@@ -311,6 +369,108 @@ function createCoordinator(config, storage, statusClient, auth) {
           );
         }
       : null;
+  let deviceStore = null;
+  let keyStateTransport = null;
+  let e2eeFactory = null;
+  if (config.mode === M.SESSION) {
+    deviceStore = createDeviceKeyStore({
+      profileId: "default",
+      fence,
+      authLock: "tanikun-auth-v1",
+    });
+    keyStateTransport = createKeyStateTransport({
+      fetch: callFetch,
+      baseUrl: apiOrigin,
+      getCsrfToken: () => statusClient?.csrfToken ?? "",
+    });
+    e2eeFactory = (documentId) => {
+      const scope = {
+        accountHandle,
+        apiOrigin,
+        documentId,
+        profileId: "default",
+      };
+      const deviceTransport = createDeviceHttpTransport({
+        fetch: callFetch,
+        baseUrl: apiOrigin,
+        documentId,
+        getCsrfToken: () => statusClient?.csrfToken ?? "",
+      });
+      const setCredential = (credential) => {
+        keyStateTransport.setCredential(credential);
+        deviceTransport.setCredential(credential);
+      };
+      const maintainCredential = async ({ expired = false } = {}) => {
+        const flow = expired
+          ? deviceStore.recoverDeviceFlow(scope, {
+              transport: deviceTransport,
+              fence,
+              sessionToken: statusClient?.csrfToken ?? "",
+            })
+          : deviceStore.renewDeviceFlow(scope, {
+              transport: deviceTransport,
+              fence,
+              sessionToken: statusClient?.csrfToken ?? "",
+            });
+        const result = await flow;
+        if (result.status !== "installed")
+          throw Object.assign(
+            new Error(result.reason ?? "device_session_invalid"),
+            { code: result.reason ?? "device_session_invalid" },
+          );
+        const installed = await deviceStore.readCredential(scope);
+        if (installed === null)
+          throw Object.assign(new Error("device_missing"), {
+            code: "device_missing",
+          });
+        setCredential(installed.credential);
+        return installed;
+      };
+      return createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: keyStateTransport,
+        transport,
+        verifySession,
+        fence,
+        locks: globalThis.navigator?.locks,
+        authLock: "tanikun-auth-v1",
+        refreshDevice: maintainCredential,
+        ensureDevice: async ({ documentId: id }) => {
+          const deviceScope = { ...scope, documentId: id };
+          let existing = await deviceStore.readCredential(deviceScope);
+          if (
+            existing !== null &&
+            existing.expiresAt - Date.now() <=
+              CREDENTIAL_RENEWAL_WINDOW_MS - CREDENTIAL_RENEWAL_MARGIN_MS
+          )
+            existing = await maintainCredential({
+              expired: existing.expiresAt <= Date.now(),
+            });
+          if (existing !== null) {
+            setCredential(existing.credential);
+            return;
+          }
+          const result = await deviceStore.registerDeviceFlow(deviceScope, {
+            transport: deviceTransport,
+            fence,
+          });
+          if (result.status !== "installed")
+            throw Object.assign(new Error(result.reason ?? "device_pending"), {
+              code: result.reason ?? "device_pending",
+            });
+          const installed = await deviceStore.readCredential(deviceScope);
+          if (installed === null)
+            throw Object.assign(new Error("device_missing"), {
+              code: "device_missing",
+            });
+          setCredential(installed.credential);
+        },
+        deviceState: ({ deviceId }) =>
+          deviceTransport.state(documentId, deviceId),
+      });
+    };
+  }
   return globalThis.tanikunSyncCoordinator.createSyncCoordinator({
     storage,
     transport,
@@ -322,6 +482,7 @@ function createCoordinator(config, storage, statusClient, auth) {
     plannerKey,
     fence,
     verifySession,
+    e2eeFactory,
     authLock: config.mode === M.SESSION ? "tanikun-auth-v1" : null,
     syncLockName:
       config.mode === M.SESSION
@@ -335,12 +496,22 @@ function createCoordinator(config, storage, statusClient, auth) {
     maxRetry: Number.isSafeInteger(config.maxRetry)
       ? config.maxRetry
       : undefined,
-    onStatus: ({ state, code, pending, retry_after }) => {
+    onStatus: ({
+      state,
+      code,
+      pending,
+      retry_after,
+      retained,
+      missing,
+      reencoded,
+    }) => {
+      const detail = { retained, missing, reencoded };
       if (
         CONFIG?.mode === M.SESSION &&
         (code === "unauthorized" || code === "reauth_required")
       ) {
         sessionClient?.clear();
+        coordinator?.abort?.();
         coordinator = null;
         notifyAuth({ code: "reauth_required" });
         setStatus("reauth_required");
@@ -350,6 +521,7 @@ function createCoordinator(config, storage, statusClient, auth) {
         CONFIG?.mode === M.SESSION &&
         (code === "stale_account" || code === "account_changed")
       ) {
+        coordinator?.abort?.();
         coordinator = null;
         notifyAuth({ code });
         setStatus("error", code);
@@ -360,7 +532,88 @@ function createCoordinator(config, storage, statusClient, auth) {
         setStatus("error", code);
         return;
       }
-      setStatus(state, code, retry_after);
+      if (
+        CONFIG?.mode === M.SESSION &&
+        (code === "key_not_initialized" ||
+          code === "key_not_confirmed" ||
+          code === "device_pending" ||
+          code === "device_missing" ||
+          code === "device_revoked" ||
+          code === "device_session_invalid" ||
+          code === "recent_auth_required" ||
+          code === "key_state_conflict" ||
+          code === "nonce_reuse" ||
+          code === "nonce_counter_lost" ||
+          code === "decrypt_failed" ||
+          code === "plaintext_prefix_mismatch" ||
+          code === "plaintext_not_allowed" ||
+          code === "payload_truncated" ||
+          code === "crypto_unavailable")
+      ) {
+        if (code === "recent_auth_required") {
+          setStatus("error", code, undefined, detail);
+          const reauth = globalThis.tanikunAuthController?.ensureRecentAuth;
+          if (typeof reauth === "function") {
+            const initiating = {
+              accountHandle,
+              generation,
+              sessionState: "active",
+            };
+            const initiatingCoordinator = coordinator;
+            void reauth(initiating, {
+              signal: initiatingCoordinator?.signal,
+            })
+              .then(async () => {
+                if (
+                  coordinator !== initiatingCoordinator ||
+                  initiatingCoordinator?.signal?.aborted
+                )
+                  return;
+                let scope;
+                try {
+                  scope = await authState.currentScope();
+                } catch {
+                  return;
+                }
+                if (
+                  coordinator !== initiatingCoordinator ||
+                  initiatingCoordinator?.signal?.aborted ||
+                  scope.accountHandle !== accountHandle ||
+                  scope.generation !== generation ||
+                  scope.sessionState !== "active"
+                )
+                  return;
+                triggerSync();
+              })
+              .catch(async () => {
+                if (
+                  coordinator !== initiatingCoordinator ||
+                  initiatingCoordinator?.signal?.aborted
+                )
+                  return;
+                let scope;
+                try {
+                  scope = await authState.currentScope();
+                } catch {
+                  return;
+                }
+                if (
+                  coordinator !== initiatingCoordinator ||
+                  initiatingCoordinator?.signal?.aborted ||
+                  scope.accountHandle !== accountHandle ||
+                  scope.generation !== generation ||
+                  scope.sessionState !== "active"
+                )
+                  return;
+                setStatus("reauth_required");
+              });
+          }
+          return;
+        }
+        setStatus("error", code, undefined, detail);
+        return;
+      }
+      setStatus(state, code, retry_after, detail);
       if (state === "synced" && pending > 0) queueSync();
     },
   });

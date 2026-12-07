@@ -580,7 +580,10 @@ test("serializes an account switch with an in-flight device mutation on the shar
       globalThis.pendingDevice = store.ensureDevice(value, {
         fence: async () => {
           localStorage.setItem("device-op-started", "1");
-          if (waited) return;
+          if (waited) {
+            localStorage.setItem("device-op-finished", "1");
+            return;
+          }
           waited = true;
           await new Promise((done) => {
             globalThis.releaseDeviceGate = done;

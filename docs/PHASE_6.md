@@ -676,6 +676,14 @@ Phase 6 adds a separate database and leaves the planner layout untouched:
   Phase 5 key layout. No Phase 6 upgrade touches it. A future version is
   additive and never rewrites planner bytes.
 
+> Amendment 2026-12-06 (#208): the database stays at version 1 with the stores
+> above. Epoch handles live in `keys` under `tanikun-e2ee-epoch-v1:<scope>`, the
+> caller's own wraps in `wraps`, counters in `counters`, and the sealed-prefix
+> staging record plus the exact pending epoch-1 request in `grants`. No store is
+> added, so #207's database and its browser tests keep their version. The
+> session scopes, key names, and the single-device handoff to #209 are recorded
+> in [docs/PHASE_6_SESSION_SYNC.md](PHASE_6_SESSION_SYNC.md).
+
 ## Key wrapping and the DEK handle
 
 ### Construction
@@ -1922,15 +1930,15 @@ may renew or recover its own credential with the proof described above.
 
 ## Deployment gates
 
-| Gate                         | Rule                                                                                                                                                 |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Session mode encryption      | Enabled only when AES envelopes and initialized key state are required. Session mode never accepts `none`.                                           |
-| Dev bearer                   | The only mode that accepts `crypto_algorithm: none`, and only locally.                                                                               |
-| New routes                   | Every device, key-state, pairing, rotation, and revocation route is closed unless its gate is on.                                                    |
-| Closed gate response         | Indistinguishable `404 not_found` before routing, auth, or D1.                                                                                       |
-| Default, preview, production | Reject session mode, plaintext sync, dev auth, dev mappings, test document ids, and every unapproved key endpoint.                                   |
-| PRF                          | Deferred with the [Phase 5 physical evidence](PHASE_5_PRF_RESULTS.md). No Phase 6 flow requests, requires, stores, forwards, or displays PRF output. |
-| Claims                       | No production cryptographic-blindness claim until #213's packaged proof and Phase 8 review.                                                          |
+| Gate                         | Rule                                                                                                                                                                                                             |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Session mode encryption      | Enabled only when AES envelopes and initialized key state are required. Session mode never accepts `none`.                                                                                                       |
+| Dev bearer                   | The only mode that accepts `crypto_algorithm: none`, and only locally.                                                                                                                                           |
+| New routes                   | Every device, key-state, pairing, rotation, and revocation route is closed unless its gate is on.                                                                                                                |
+| Closed gate response         | Indistinguishable from the active mode's ordinary unknown route: same Origin handling, status, body, and headers; no auth or D1 access. A wrong Origin therefore keeps the mode's normal `403 origin_forbidden`. |
+| Default, preview, production | Reject session mode, plaintext sync, dev auth, dev mappings, test document ids, and every unapproved key endpoint.                                                                                               |
+| PRF                          | Deferred with the [Phase 5 physical evidence](PHASE_5_PRF_RESULTS.md). No Phase 6 flow requests, requires, stores, forwards, or displays PRF output.                                                             |
+| Claims                       | No production cryptographic-blindness claim until #213's packaged proof and Phase 8 review.                                                                                                                      |
 
 The deployment check runs before deployment in addition to the request-time
 `404`. A missing, incomplete, or ambiguous mode fails closed. A storage or

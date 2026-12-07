@@ -3,6 +3,11 @@ import {
   matchDeviceRoute,
   readPhase6DeviceConfig,
 } from "./devices.mjs";
+import {
+  handleKeyStateRequest,
+  matchKeyStateRoute,
+  readPhase6KeyStateConfig,
+} from "./key-state.mjs";
 import { jsonResponse } from "./respond.mjs";
 import { handleSessionAuthRequest } from "./session-auth.mjs";
 import { handleSyncRequest } from "./sync.mjs";
@@ -27,6 +32,11 @@ export async function handleApiRequest(request, env, dependencies = {}) {
     return handleSessionAuthRequest(request, env, dependencies);
   if (matchDeviceRoute(pathname) && readPhase6DeviceConfig(env))
     return handleDeviceRequest(request, env, dependencies);
+  // The key-state routes share the Phase 6 gate. A closed gate falls through to
+  // the active mode's ordinary unknown-route path, exactly like the device
+  // namespace, so the closed response stays indistinguishable.
+  if (matchKeyStateRoute(pathname) && readPhase6KeyStateConfig(env))
+    return handleKeyStateRequest(request, env, dependencies);
   // Sync owns its remaining route matching so the exact development and
   // session rejection orders stay in one place.
   return handleSyncRequest(request, env, dependencies);

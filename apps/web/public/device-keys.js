@@ -47,6 +47,11 @@ import {
   validateDeviceId,
 } from "./sync-contract-e2ee.mjs";
 
+// Matches the Worker's credential renewal window (30 days). The browser starts
+// proactive renewal inside this window, before the credential expires.
+export const CREDENTIAL_RENEWAL_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+export const CREDENTIAL_RENEWAL_MARGIN_MS = 60 * 60 * 1000;
+
 export const E2EE_DEVICE_DATABASE = "tanikun-e2ee";
 export const E2EE_DEVICE_VERSION = 1;
 
@@ -880,6 +885,22 @@ export function createDeviceKeyStore({
     const scope = requireScope(scopeInput, profileId);
     const record = await readKeyRecord(scope);
     return record === null ? null : publicIdentity(record);
+  }
+
+  // #208 payload encryption needs the non-extractable device private key for
+  // one ECDH unwrap of the device's own epoch wrap. The handle stays in memory
+  // only: it is never serialized, returned as JSON, logged, or placed in a URL.
+  // Callers drop the reference on sign-out, account switch, or generation
+  // change; JavaScript cannot guarantee zeroization.
+  async function readDeviceKeyMaterial(scopeInput) {
+    const scope = requireScope(scopeInput, profileId);
+    const record = await readKeyRecord(scope);
+    if (record === null) return null;
+    return {
+      deviceId: record.deviceId,
+      publicKey: { ...record.publicKey },
+      devicePrivateKey: record.devicePrivateKey,
+    };
   }
 
   async function readKeyRecordOrThrow(scope) {
@@ -1930,6 +1951,7 @@ export function createDeviceKeyStore({
     ensureDevice,
     withDeviceFlow,
     readDevice,
+    readDeviceKeyMaterial,
     deriveDeviceId: (publicKey) =>
       deriveDeviceId(cryptoProvider, requirePublicKey(publicKey)),
     signRecoveryChallenge,

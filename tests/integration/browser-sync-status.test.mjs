@@ -64,6 +64,8 @@ async function openPage(
     waitForReady = true,
     mode = "dev_bearer",
     expectedAccountHandle,
+    keyStateRateLimit = false,
+    pushError = null,
   } = {},
 ) {
   const { server, origin } = await startStaticServer(dist);
@@ -90,6 +92,8 @@ async function openPage(
         { expected: expectedAccountHandle },
       );
       api = await installFakeSessionApi(page, origin);
+      if (keyStateRateLimit) api.keyStateRateLimit = true;
+      if (pushError !== null) api.pushError = pushError;
     } else {
       await page.addInitScript(
         ({ apiOrigin, authToken }) => {
@@ -230,8 +234,9 @@ async function installFakeApi(page, origin) {
 }
 
 async function installFakeSessionApi(page, origin) {
-  const handle = "S".repeat(43);
-  const csrf = "C".repeat(43);
+  const handle = Buffer.alloc(32, 0x10).toString("base64url");
+  const csrf = Buffer.alloc(32, 0x43).toString("base64url");
+  const deviceCredential = Buffer.alloc(32, 0x44).toString("base64url");
   const changes = [];
   const bootstrapCalls = [];
   const pushBodies = [];
@@ -242,6 +247,25 @@ async function installFakeSessionApi(page, origin) {
   let authorizationSeen = null;
   let bootstrapBody = null;
   let bootstrapUrl = null;
+  let keyState = null;
+  let pushError = null;
+  let pushCalls = 0;
+  let keyStateRateLimit = false;
+  let renewOptionsCalls = 0;
+  let renewConfirmCalls = 0;
+  let recoveryOptionsCalls = 0;
+  let recoveryConfirmCalls = 0;
+  let currentCredential = deviceCredential;
+  let candidateCredential = null;
+  let candidateRotationId = null;
+  let credentialExpiresAt = Date.now() + 90 * 24 * 60 * 60 * 1000;
+  const renewPair = { header: null, body: null };
+  const recoveryCredential = Buffer.alloc(32, 0x46).toString("base64url");
+  let epoch = null;
+  let wrap = null;
+  let membership = null;
+  let confirmation = null;
+  let deviceId = null;
 
   const recordPush = (envelopes) =>
     envelopes.map((envelope) => {
@@ -285,6 +309,272 @@ async function installFakeSessionApi(page, origin) {
       await route.fulfill(syncJson(401, { error: { code: "unauthorized" } }));
       return;
     }
+    // The Phase 6 session pipeline registers one device and initializes epoch 1
+    // before it appends. These in-memory routes echo the client's own canonical
+    // records; they never verify crypto, exactly like the real Worker.
+    if (
+      /\/devices\/[^/]+\/renew\/options$/u.test(url.pathname) &&
+      request.method() === "POST"
+    ) {
+      renewOptionsCalls += 1;
+      const now = Date.now();
+      if (
+        (headers["x-tanikun-device"] ?? "") !== currentCredential ||
+        credentialExpiresAt <= now
+      ) {
+        await route.fulfill(
+          syncJson(403, { error: { code: "device_session_invalid" } }),
+        );
+        return;
+      }
+      if (credentialExpiresAt - now > 30 * 24 * 60 * 60 * 1000) {
+        await route.fulfill(
+          syncJson(409, { error: { code: "credential_rotation_stale" } }),
+        );
+        return;
+      }
+      candidateCredential = Buffer.alloc(32, 0x45).toString("base64url");
+      candidateRotationId = Buffer.alloc(16, 7).toString("base64url");
+      await route.fulfill(
+        syncJson(200, {
+          rotation_id: candidateRotationId,
+          credential: candidateCredential,
+          expires_at: now + 600_000,
+        }),
+      );
+      return;
+    }
+    if (
+      /\/devices\/[^/]+\/renew\/confirm$/u.test(url.pathname) &&
+      request.method() === "POST"
+    ) {
+      renewConfirmCalls += 1;
+      const body = JSON.parse(request.postData() ?? "{}");
+      renewPair.header = headers["x-tanikun-device"] ?? null;
+      renewPair.body = body.credential ?? null;
+      if (
+        renewPair.header !== currentCredential ||
+        body.credential !== candidateCredential ||
+        body.rotation_id !== candidateRotationId ||
+        renewPair.header === renewPair.body
+      ) {
+        await route.fulfill(
+          syncJson(409, { error: { code: "credential_rotation_stale" } }),
+        );
+        return;
+      }
+      currentCredential = candidateCredential;
+      credentialExpiresAt = Date.now() + 90 * 24 * 60 * 60 * 1000;
+      await route.fulfill(
+        syncJson(200, {
+          device: {
+            device_id: deviceId,
+            created_at: 1,
+            state: "active",
+            activated_at: 2,
+            revoked_at: null,
+            credential_expires_at: credentialExpiresAt,
+          },
+          grace_expires_at: Date.now() + 600_000,
+          credential_revision: 1,
+        }),
+      );
+      return;
+    }
+    if (
+      /\/devices\/[^/]+\/recovery\/options$/u.test(url.pathname) &&
+      request.method() === "POST"
+    ) {
+      recoveryOptionsCalls += 1;
+      await route.fulfill(
+        syncJson(200, {
+          challenge_id: Buffer.alloc(16, 0x10).toString("base64url"),
+          challenge: Buffer.alloc(32, 0x10).toString("base64url"),
+          expires_at: Date.now() + 600_000,
+        }),
+      );
+      return;
+    }
+    if (
+      /\/devices\/[^/]+\/recovery\/verify$/u.test(url.pathname) &&
+      request.method() === "POST"
+    ) {
+      await route.fulfill(
+        syncJson(200, {
+          recovery_id: Buffer.alloc(16, 0x10).toString("base64url"),
+          credential: recoveryCredential,
+          expires_at: Date.now() + 600_000,
+        }),
+      );
+      return;
+    }
+    if (
+      /\/devices\/[^/]+\/recovery\/confirm$/u.test(url.pathname) &&
+      request.method() === "POST"
+    ) {
+      recoveryConfirmCalls += 1;
+      currentCredential = recoveryCredential;
+      credentialExpiresAt = Date.now() + 90 * 24 * 60 * 60 * 1000;
+      await route.fulfill(
+        syncJson(200, {
+          device: {
+            device_id: deviceId,
+            created_at: 1,
+            state: "active",
+            activated_at: 2,
+            revoked_at: null,
+            credential_expires_at: credentialExpiresAt,
+          },
+          grace_expires_at: Date.now() + 600_000,
+          credential_revision: 2,
+        }),
+      );
+      return;
+    }
+    if (
+      url.pathname === `/api/v1/sync/documents/${documentId}/devices` &&
+      request.method() === "POST"
+    ) {
+      const body = JSON.parse(request.postData() ?? "{}");
+      if (headers["x-csrf-token"] !== csrf) {
+        await route.fulfill(
+          syncJson(403, { error: { code: "csrf_forbidden" } }),
+        );
+        return;
+      }
+      deviceId = body.device_id;
+      await route.fulfill(
+        syncJson(200, {
+          device: {
+            device_id: deviceId,
+            created_at: 1,
+            state: "pending",
+            activated_at: null,
+            revoked_at: null,
+            credential_expires_at: credentialExpiresAt,
+          },
+          credential: deviceCredential,
+          credential_revision: 0,
+        }),
+      );
+      return;
+    }
+    if (
+      url.pathname === `/api/v1/sync/documents/${documentId}/devices` &&
+      request.method() === "GET"
+    ) {
+      await route.fulfill(
+        syncJson(200, {
+          devices: [
+            {
+              device_id: deviceId,
+              created_at: 1,
+              state: "active",
+              activated_at: 2,
+              revoked_at: null,
+              credential_expires_at: credentialExpiresAt,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (
+      url.pathname === `/api/v1/sync/documents/${documentId}/key-state` &&
+      request.method() === "POST"
+    ) {
+      if (keyStateRateLimit) {
+        await route.fulfill({
+          ...syncJson(429, { error: { code: "rate_limited" } }),
+          headers: { "Retry-After": "3" },
+        });
+        return;
+      }
+      if (headers["x-csrf-token"] !== csrf) {
+        await route.fulfill(
+          syncJson(403, { error: { code: "csrf_forbidden" } }),
+        );
+        return;
+      }
+      const body = JSON.parse(request.postData() ?? "{}");
+      if (keyState !== null) {
+        const same =
+          JSON.stringify(body.wrap) === JSON.stringify(wrap) &&
+          JSON.stringify(body.membership) === JSON.stringify(membership);
+        if (!same) {
+          await route.fulfill(
+            syncJson(409, {
+              error: { code: "key_state_conflict" },
+              key_state: keyState,
+            }),
+          );
+          return;
+        }
+        await route.fulfill(
+          syncJson(200, {
+            status: "read_back",
+            key_state: keyState,
+            epoch,
+            wrap,
+            membership,
+            confirmation,
+          }),
+        );
+        return;
+      }
+      wrap = body.wrap;
+      membership = body.membership;
+      confirmation = body.confirmation;
+      keyState = {
+        document_id: documentId,
+        active_key_version: 1,
+        roster_hash: body.roster_hash,
+        plaintext_cutoff_seq: body.expected_cutoff,
+        plaintext_prefix_digest: body.plaintext_prefix_digest,
+        write_paused: false,
+        pending_cutover: false,
+        rotation_id: "",
+        updated_at: 1,
+      };
+      epoch = {
+        document_id: documentId,
+        key_version: 1,
+        created_at: 1,
+        closed_at: null,
+        change_count: 0,
+        roster_hash: body.roster_hash,
+        share_count: 1,
+      };
+      await route.fulfill(
+        syncJson(200, {
+          status: "initialized",
+          key_state: keyState,
+          epoch,
+          wrap,
+          membership,
+          confirmation,
+        }),
+      );
+      return;
+    }
+    if (
+      url.pathname === `/api/v1/sync/documents/${documentId}/key-state` &&
+      request.method() === "GET"
+    ) {
+      await route.fulfill(
+        syncJson(200, {
+          key_state: keyState,
+          cursor: changes.length,
+          caller: { device_id: deviceId, state: "active" },
+          epochs: epoch === null ? [] : [epoch],
+          wraps: wrap === null ? [] : [wrap],
+          memberships: membership === null ? [] : [membership],
+          confirmations: confirmation === null ? [] : [confirmation],
+          transitions: [],
+        }),
+      );
+      return;
+    }
     if (
       url.pathname === "/api/v1/sync/document" &&
       request.method() === "POST"
@@ -312,6 +602,7 @@ async function installFakeSessionApi(page, origin) {
       url.pathname === `/api/v1/sync/documents/${documentId}/changes` &&
       request.method() === "POST"
     ) {
+      pushCalls += 1;
       pushCsrf.push(headers["x-csrf-token"] ?? null);
       const body = JSON.parse(request.postData() ?? "{}");
       const envelopes = Array.isArray(body.changes) ? body.changes : [];
@@ -319,6 +610,14 @@ async function installFakeSessionApi(page, origin) {
       if (headers["x-csrf-token"] !== csrf) {
         await route.fulfill(
           syncJson(403, { error: { code: "csrf_forbidden" } }),
+        );
+        return;
+      }
+      if (pushError !== null) {
+        await route.fulfill(
+          syncJson(pushError.status, {
+            error: { code: pushError.code },
+          }),
         );
         return;
       }
@@ -379,6 +678,33 @@ async function installFakeSessionApi(page, origin) {
     },
     get changes() {
       return changes.slice();
+    },
+    set pushError(value) {
+      pushError = value;
+    },
+    get pushCalls() {
+      return pushCalls;
+    },
+    set keyStateRateLimit(value) {
+      keyStateRateLimit = value;
+    },
+    get renewOptionsCalls() {
+      return renewOptionsCalls;
+    },
+    get renewConfirmCalls() {
+      return renewConfirmCalls;
+    },
+    get recoveryOptionsCalls() {
+      return recoveryOptionsCalls;
+    },
+    get recoveryConfirmCalls() {
+      return recoveryConfirmCalls;
+    },
+    get renewPair() {
+      return { ...renewPair };
+    },
+    set credentialExpiry(value) {
+      credentialExpiresAt = value;
     },
     get unauthorized() {
       return unauthorized;
@@ -548,7 +874,7 @@ test(
     await waitForSync(page, "同期済み");
     api.mode = "unauthorized";
     await addOffering(page);
-    await waitForSync(page, "同期エラー");
+    await waitForSync(page, "再認証が必要です");
     assert.equal(await page.locator("#sync-retry").isVisible(), false);
     assert.deepEqual(errors, []);
   },
@@ -1182,5 +1508,355 @@ test(
     assert.equal(auth.sessionState, "signed_out");
     assert.equal(auth.accountHandle, null);
     assert.deepEqual(errors, []);
+  },
+);
+
+test(
+  "renders a distinct nonce_reuse state without offering retry",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page } = await openPage(t, undefined, {
+      mode: "session",
+      pushError: { status: 409, code: "nonce_reuse" },
+    });
+    await waitForSync(page, "暗号化キーの更新が必要です");
+    assert.equal(
+      await page.locator("#sync-retry").isVisible(),
+      false,
+      "a definitive epoch stop must not offer retry",
+    );
+    const status = await page.evaluate(
+      () => globalThis.tanikunSyncShell.status,
+    );
+    assert.equal(status.code, "nonce_reuse");
+  },
+);
+
+test(
+  "carries the key-state Retry-After into the cooldown",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page } = await openPage(t, undefined, {
+      mode: "session",
+      keyStateRateLimit: true,
+    });
+    await waitForSync(page, "同期エラー");
+    const status = await page.evaluate(
+      () => globalThis.tanikunSyncShell.status,
+    );
+    assert.equal(status.code, "rate_limited");
+    assert.equal(await page.locator("#sync-retry").isVisible(), true);
+    assert.equal(await page.locator("#sync-retry").isDisabled(), true);
+  },
+);
+
+async function setCredentialExpiry(page, api, expiresAt) {
+  api.credentialExpiry = expiresAt;
+  await page.evaluate(async (target) => {
+    const request = indexedDB.open("tanikun-e2ee", 1);
+    const database = await new Promise((done, fail) => {
+      request.onsuccess = () => done(request.result);
+      request.onerror = () => fail(request.error);
+    });
+    const transaction = database.transaction("credentials", "readwrite");
+    const store = transaction.objectStore("credentials");
+    const keys = store.getAllKeys();
+    const values = store.getAll();
+    await new Promise((done, fail) => {
+      let ready = 0;
+      const apply = () => {
+        ready += 1;
+        if (ready !== 2) return;
+        for (const [index, value] of values.result.entries())
+          store.put({ ...value, expiresAt: target }, keys.result[index]);
+      };
+      keys.onsuccess = apply;
+      values.onsuccess = apply;
+      transaction.oncomplete = () => {
+        database.close();
+        done();
+      };
+      transaction.onerror = () => fail(transaction.error);
+    });
+  }, expiresAt);
+}
+
+test(
+  "proactively renews a credential inside the 30-day window",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    await setCredentialExpiry(page, api, Date.now() + 29 * 24 * 60 * 60 * 1000);
+    await addOffering(page);
+    await waitForSync(page, "同期済み");
+    assert.ok(api.renewOptionsCalls >= 1);
+    assert.ok(api.renewConfirmCalls >= 1);
+    assert.notEqual(api.renewPair.header, api.renewPair.body);
+    assert.equal(api.recoveryOptionsCalls, 0);
+  },
+);
+
+test(
+  "does not renew a credential just outside the 30-day window",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    await setCredentialExpiry(
+      page,
+      api,
+      Date.now() + 30 * 24 * 60 * 60 * 1000 + 30 * 60 * 1000,
+    );
+    await addOffering(page);
+    await waitForSync(page, "同期済み");
+    assert.equal(api.renewOptionsCalls, 0);
+    assert.equal(api.renewConfirmCalls, 0);
+  },
+);
+
+test(
+  "routes an expired credential through ECDSA recovery",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    await setCredentialExpiry(page, api, Date.now() - 1);
+    await addOffering(page);
+    await waitForSync(page, "同期済み");
+    assert.ok(api.recoveryOptionsCalls >= 1);
+    assert.ok(api.recoveryConfirmCalls >= 1);
+    assert.equal(api.renewOptionsCalls, 0);
+  },
+);
+
+test(
+  "invokes the recent-auth continuation for a session E2EE requirement",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    await page.evaluate(() => {
+      globalThis.recentAuthCalls = 0;
+      globalThis.tanikunAuthController.ensureRecentAuth = async () => {
+        globalThis.recentAuthCalls += 1;
+        throw Object.assign(new Error("recent_auth_required"), {
+          code: "recent_auth_required",
+        });
+      };
+    });
+    api.pushError = { status: 403, code: "recent_auth_required" };
+    await addOffering(page);
+    await waitForSync(page, "再認証が必要");
+    assert.equal(await page.evaluate(() => globalThis.recentAuthCalls), 1);
+  },
+);
+
+test(
+  "a delayed step-up completion does not retry the new coordinator",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    await page.evaluate(() => {
+      globalThis.stepUp = {};
+      globalThis.tanikunAuthController.ensureRecentAuth = () =>
+        new Promise((resolve, reject) => {
+          globalThis.stepUp.resolve = resolve;
+          globalThis.stepUp.reject = reject;
+        });
+    });
+    api.pushError = { status: 403, code: "recent_auth_required" };
+    await addOffering(page);
+    await waitForSync(page, "再認証が必要です");
+    const before = api.pushCalls;
+    await page.evaluate(async () => {
+      const scope = await globalThis.tanikunAuthState.currentScope();
+      await globalThis.tanikunAuthState.setSessionState(
+        "reauth_required",
+        scope,
+      );
+    });
+    await page.evaluate(() => globalThis.stepUp.resolve());
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(api.pushCalls, before);
+  },
+);
+
+test(
+  "a delayed step-up rejection does not touch the newly bound account",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    await page.evaluate(() => {
+      globalThis.stepUp = {};
+      globalThis.tanikunAuthController.ensureRecentAuth = () =>
+        new Promise((_resolve, reject) => {
+          globalThis.stepUp.reject = reject;
+        });
+    });
+    api.pushError = { status: 403, code: "recent_auth_required" };
+    await addOffering(page);
+    await waitForSync(page, "再認証が必要です");
+    const before = await page.evaluate(async () => {
+      const expected = await globalThis.tanikunAuthState.currentScope();
+      await globalThis.tanikunAuthState.write({
+        accountHandle: "D".repeat(43),
+        sessionState: "active",
+        expected,
+      });
+      return {
+        text: document.querySelector("#sync-status-text").textContent,
+        session: globalThis.tanikunAuthController.state.session,
+      };
+    });
+    await page.evaluate(() =>
+      globalThis.stepUp.reject(
+        Object.assign(new Error("recent_auth_required"), {
+          code: "recent_auth_required",
+        }),
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const after = await page.evaluate(() => ({
+      text: document.querySelector("#sync-status-text").textContent,
+      session: globalThis.tanikunAuthController.state.session,
+    }));
+    assert.equal(after.text, before.text);
+    assert.deepEqual(after.session, before.session);
+  },
+);
+
+test(
+  "renders retained, missing, and reencoded migration counts in #sync-status-text after a real sync",
+  { timeout: 60_000 },
+  async (t) => {
+    const { page, api } = await openPage(t, undefined, { mode: "session" });
+    await waitForSync(page, "同期済み");
+    api.pushError = { status: 503, code: "temporarily_unavailable" };
+    await addOffering(page);
+    await waitForSync(page, "同期エラー");
+    await page.evaluate(async () => {
+      const auth = await globalThis.tanikunAuthState.read();
+      const plannerKey = globalThis.tanikunAuthState.plannerKey(auth);
+      // Rewrite the queued local change in tanikun-sync.outbox to a legacy
+      // plaintext entry (without marking it seen via acknowledge) so
+      // reconciliation re-encodes it (reencoded: 1), and add one absent-local
+      // legacy entry (missing: 1).
+      const outboxScope = await new Promise((resolve, reject) => {
+        const req = globalThis.indexedDB.open("tanikun-sync", 1);
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction("outbox", "readwrite");
+          const store = tx.objectStore("outbox");
+          const getAll = store.getAll();
+          const getKeys = store.getAllKeys();
+          let ready = 0;
+          let scopeValue = null;
+          let nextOrder = 1;
+          const apply = () => {
+            ready += 1;
+            if (ready !== 2) return;
+            const first = getAll.result[0];
+            const firstKey = getKeys.result[0];
+            scopeValue = first.scope;
+            nextOrder = (first.order ?? 0) + 1;
+            store.put(
+              {
+                ...first,
+                envelope: { crypto_algorithm: "none" },
+              },
+              firstKey,
+            );
+          };
+          getAll.onsuccess = apply;
+          getKeys.onsuccess = apply;
+          getAll.onerror = () => reject(getAll.error);
+          getKeys.onerror = () => reject(getKeys.error);
+          tx.oncomplete = () => {
+            db.close();
+            resolve({ scope: scopeValue, nextOrder });
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+        req.onerror = () => reject(req.error);
+      });
+      const syncStore = globalThis.tanikunSyncStore.createSyncStore({
+        indexedDB: globalThis.indexedDB,
+      });
+      await syncStore.enqueue(outboxScope.scope, [
+        {
+          change_id: "f".repeat(64),
+          envelope: { crypto_algorithm: "none" },
+          order: outboxScope.nextOrder,
+        },
+      ]);
+      // Append one oversized Automerge change (> 262128 bytes) without altering
+      // planner JSON text so scanLocalChanges retains it locally (retained: 1).
+      await new Promise((resolve, reject) => {
+        const req = globalThis.indexedDB.open("tanikun-planner", 1);
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction("documents", "readwrite");
+          const store = tx.objectStore("documents");
+          const get = store.get(plannerKey);
+          get.onsuccess = () => {
+            const record = get.result;
+            const doc = globalThis.Automerge.load(record.bytes);
+            const next = globalThis.Automerge.change(doc, (draft) => {
+              const payload = new Uint8Array(270_000);
+              let state = 0x12345678;
+              for (let i = 0; i < payload.length; i += 1) {
+                state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+                payload[i] = state & 0xff;
+              }
+              draft.oversizedBlob = payload;
+            });
+            store.put(
+              {
+                ...record,
+                bytes: globalThis.Automerge.save(next),
+                updatedAt: Date.now(),
+              },
+              plannerKey,
+            );
+          };
+          get.onerror = () => reject(get.error);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+        req.onerror = () => reject(req.error);
+      });
+    });
+    api.pushError = null;
+    await page.reload();
+    await waitForPersistence(page);
+    await page.waitForFunction(
+      () => {
+        const text =
+          document.querySelector("#sync-status-text")?.textContent ?? "";
+        return (
+          text.length > 0 &&
+          !text.includes("同期準備中") &&
+          !text.includes("同期中")
+        );
+      },
+      null,
+      { timeout: 10_000 },
+    );
+    const statusText = await page.evaluate(
+      () => document.querySelector("#sync-status-text").textContent,
+    );
+    assert.match(statusText, /保留 1 件/, `actual statusText: ${statusText}`);
+    assert.match(statusText, /未検出 1 件/, `actual statusText: ${statusText}`);
+    assert.match(
+      statusText,
+      /再暗号化 1 件/,
+      `actual statusText: ${statusText}`,
+    );
   },
 );

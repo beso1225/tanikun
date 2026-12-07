@@ -205,6 +205,11 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
           `SELECT c.* FROM key_confirmations c JOIN documents d ON d.id = c.document_id WHERE c.document_id = ?1 AND c.key_version = 1 AND c.device_id = ?2 AND d.owner_id = ?3`,
         )
         .bind(documentId, deviceId, ownerId),
+      db
+        .prepare(
+          "SELECT state FROM devices WHERE device_id = ?1 AND owner_id = ?2",
+        )
+        .bind(deviceId, ownerId),
     ]);
     const state = results[0].results[0];
     if (!state) return null;
@@ -212,6 +217,7 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
     const wrapRow = results[2].results[0];
     const membershipRow = results[3].results[0];
     const confirmationRow = results[4].results[0];
+    const deviceState = results[5].results[0]?.state ?? null;
     const keyState = keyStateWire(state);
     if (
       wrapRow &&
@@ -225,6 +231,7 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
       return {
         status: "read_back",
         keyState,
+        deviceState,
         epoch: epochRecord(epoch),
         wrap: keyEnvelopeWire(wrapRow),
         membership: membershipWire(membershipRow),
@@ -233,7 +240,7 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
           : null,
       };
     }
-    return { keyState };
+    return { keyState, deviceState };
   }
 
   async function resolveInitializationFailure({
@@ -253,10 +260,15 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
       wrap,
       membership,
     );
-    if (readBack?.status === "read_back") return readBack;
+    if (readBack?.status === "read_back") {
+      if (readBack.deviceState === "revoked")
+        throw new SyncError("device_revoked");
+      return readBack;
+    }
     const device = await readDeviceRow(ownerId, deviceId);
     if (readBack?.keyState) {
-      if (device?.state === "revoked") throw new SyncError("device_revoked");
+      if (readBack.deviceState === "revoked" || device?.state === "revoked")
+        throw new SyncError("device_revoked");
       throw conflict("key_state_conflict", readBack.keyState);
     }
     if (device?.state === "revoked") throw new SyncError("device_revoked");
@@ -323,6 +335,10 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
       const { wrap, membership, confirmation } = input;
 
       const device = await requireOwnedDeviceRow(ownerId, deviceId);
+      // The resource table permits POST only for a pending device or an exact
+      // active read-back. A revoked device may read GET resources and maintain
+      // its credential, but it may not initialize or read back.
+      if (device.state === "revoked") throw new SyncError("device_revoked");
       checkEpochOneRecords({
         documentId,
         device,
@@ -335,10 +351,9 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
         confirmation,
       });
 
-      // An exact read-back is a read, not a mutation. An owned device may
-      // resolve its committed epoch-1 operation even after it became active or
-      // revoked, because this branch writes nothing and returns the committed
-      // rows. Every non-matching state still applies the device gate below.
+      // The read-back snapshot includes the device state. A revocation that
+      // commits after admission therefore wins deterministically over an
+      // otherwise exact active read-back.
       const readBack = await readEpochOneState(
         ownerId,
         documentId,
@@ -346,13 +361,12 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
         wrap,
         membership,
       );
+      if (readBack?.deviceState === "revoked")
+        throw new SyncError("device_revoked");
       if (readBack?.status === "read_back") return readBack;
-      if (readBack?.keyState) {
-        if (device.state === "revoked") throw new SyncError("device_revoked");
+      if (readBack?.keyState)
         throw conflict("key_state_conflict", readBack.keyState);
-      }
 
-      if (device.state === "revoked") throw new SyncError("device_revoked");
       if (device.state === "active") {
         // Another exact call may have committed between the first state read and
         // this device read. Re-run the owner-scoped read-back before declaring a
@@ -364,6 +378,8 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
           wrap,
           membership,
         );
+        if (overlap?.deviceState === "revoked")
+          throw new SyncError("device_revoked");
         if (overlap?.status === "read_back") return overlap;
         if (overlap?.keyState)
           throw conflict("key_state_conflict", overlap.keyState);

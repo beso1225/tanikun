@@ -1,5 +1,9 @@
 export const SYNC_LIMITS = Object.freeze({
   maxSequence: Number.MAX_SAFE_INTEGER,
+  // Phase 6: the AES-GCM ciphertext plus its 16-byte tag must stay inside the
+  // unchanged ADR-0013 decoded-payload cap. A larger local plaintext is never
+  // uploaded; the 413 backstop covers a nonconforming client only.
+  maxPlaintextBytes: 262128,
   maxPayloadBytes: 256 * 1024,
   maxRequestBytes: 4 * 1024 * 1024,
   maxResponseBytes: 8 * 1024 * 1024,

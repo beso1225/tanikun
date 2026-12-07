@@ -93,12 +93,88 @@ const scopePrefix = (scope) => `${scope}|`;
     };
 
     return {
+      // Ordinary insertion is insert-if-absent. The save hook, a sync scan, and
+      // another tab can select the same local change concurrently; only the
+      // first producer may persist the ciphertext envelope. Overwriting a
+      // committed envelope under a fresh nonce would break exact-byte retry.
+      // The transaction re-checks the outbox and seen stores, so the decision
+      // cannot be invalidated between the caller's snapshot and this write.
       async enqueue(scope, entries) {
         if (entries.length === 0) return;
-        await run([outboxStore], "readwrite", (transaction) => {
-          const store = transaction.objectStore(outboxStore);
-          for (const entry of entries)
-            store.put({ ...entry, scope }, scopeKey(scope, entry.change_id));
+        await run([outboxStore, seenStore], "readwrite", (transaction) => {
+          const outbox = transaction.objectStore(outboxStore);
+          const seen = transaction.objectStore(seenStore);
+          for (const entry of entries) {
+            const key = scopeKey(scope, entry.change_id);
+            const existing = outbox.get(key);
+            existing.addEventListener(
+              "success",
+              () => {
+                if (existing.result !== undefined) return;
+                const remote = seen.get(key);
+                remote.addEventListener(
+                  "success",
+                  () => {
+                    if (remote.result !== undefined) return;
+                    outbox.add({ ...entry, scope }, key);
+                  },
+                  { once: true },
+                );
+              },
+              { once: true },
+            );
+          }
+        });
+      },
+
+      // Conditional replacement for legacy plaintext migration only. The row
+      // must still exist, must still hold the exact expected plaintext
+      // envelope, and must not have been acknowledged since the snapshot. A
+      // ciphertext row or a deleted/acknowledged row is never replaced or
+      // recreated.
+      async replace(scope, entries) {
+        if (entries.length === 0) return;
+        await run([outboxStore, seenStore], "readwrite", (transaction) => {
+          const outbox = transaction.objectStore(outboxStore);
+          const seen = transaction.objectStore(seenStore);
+          for (const entry of entries) {
+            const key = scopeKey(scope, entry.change_id);
+            const existing = outbox.get(key);
+            existing.addEventListener(
+              "success",
+              () => {
+                if (existing.result === undefined) return;
+                // Only a persisted plaintext legacy row is replaceable. A
+                // ciphertext envelope must keep its exact bytes for retry.
+                if (existing.result.envelope?.crypto_algorithm !== "none")
+                  return;
+                if (
+                  entry.expectedEnvelope !== undefined &&
+                  JSON.stringify(existing.result.envelope) !==
+                    JSON.stringify(entry.expectedEnvelope)
+                )
+                  return;
+                const acknowledged = seen.get(key);
+                acknowledged.addEventListener(
+                  "success",
+                  () => {
+                    if (acknowledged.result !== undefined) return;
+                    outbox.put(
+                      {
+                        change_id: entry.change_id,
+                        envelope: entry.envelope,
+                        order: entry.order,
+                        scope,
+                      },
+                      key,
+                    );
+                  },
+                  { once: true },
+                );
+              },
+              { once: true },
+            );
+          }
         });
       },
 

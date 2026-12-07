@@ -20,9 +20,10 @@ export const FORBIDDEN_AUTH_KEYS = Object.freeze([
   "TEST_NEW_DOCUMENT_ID",
 ]);
 
-// Phase 6 device routes are local/test only in this milestone. The explicit
-// device gate must never appear in a default, preview, or production config,
-// even as a disabled value.
+// Every Phase 6 route namespace (device, key state, pairing, rotation, and
+// revocation) is local/test only in this milestone. The explicit Phase 6 gate
+// must never appear in a default, preview, or production config, even as a
+// disabled value.
 export const FORBIDDEN_PHASE6_KEYS = Object.freeze(["PHASE6_DEVICE_GATE"]);
 
 export const FORBIDDEN_PUBLIC_SYNC_KEYS = Object.freeze([

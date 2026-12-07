@@ -3,7 +3,10 @@ import {
   requireDocumentId,
   validateAppend,
 } from "../../../packages/sync-contract/contract.mjs";
-import { createChangeRepository } from "../repositories/changes.mjs";
+import {
+  createChangeRepository,
+  createSessionChangeRepository,
+} from "../repositories/changes.mjs";
 import {
   createSessionAdmission,
   assertSessionOrigin,
@@ -182,7 +185,7 @@ async function dispatchSession(request, env, dependencies) {
     csrf: request.method === "POST",
   });
   const ownerId = admitted.session.userId;
-  const repository = createChangeRepository(
+  const repository = createSessionChangeRepository(
     env.DB,
     dependencies.now ? { now: dependencies.now } : {},
   );
