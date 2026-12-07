@@ -923,8 +923,10 @@ export function createE2eeTransactionRepository(db, options = {}) {
     )
       return new SyncError("recent_auth_required");
     const device = await deviceRow(ownerId, deviceId);
+    if (!device || device.state === "revoked")
+      return new SyncError("device_revoked");
     if (
-      !device ||
+      device.state !== "active" ||
       !sameBytes(device.credential_digest, credentialDigest) ||
       device.credential_expires_at <= current
     )

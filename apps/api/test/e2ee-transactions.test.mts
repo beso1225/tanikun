@@ -1873,6 +1873,22 @@ describe("approval staging", () => {
     expect((await epochByVersion(1)).share_count).toBe(2);
   });
 
+  it("rejects read-back after the approver is revoked following preflight", async () => {
+    await seedEpochOne();
+    await revealedPairing((await context()).repository);
+    const fixture = await grantFixture();
+    const racing = faultyDb({
+      beforeBatch: () => revokeDeviceRow(deviceA.device_id),
+    });
+    const failure = await captureError(() =>
+      approve(repositoryFor(racing), fixture),
+    );
+    expect(failure).toMatchObject({ code: "device_revoked" });
+    expect(await countRows("pairing_grant_snapshots")).toBe(0);
+    expect((await epochByVersion(1)).share_count).toBe(1);
+    expect((await deviceBy(deviceA.device_id)).state).toBe("revoked");
+  });
+
   it("returns the exact snapshot when a batch race reaches diagnosis after activation", async () => {
     await seedEpochOne();
     const normal = repositoryFor(env.DB);
