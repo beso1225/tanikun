@@ -24,7 +24,12 @@ import {
   assertHarnessCleaned,
   assertSessionCookieFlags,
   d1Counts,
+  enrollReplica,
   registerAndSync,
+  resetReplicaToServer,
+  signInNewReplica,
+  waitForAuthState,
+  waitForSyncText,
   waitSynced,
 } from "./session-proof-helpers.mjs";
 import {
@@ -312,6 +317,369 @@ test(
       "userHandle",
       "X-CSRF-Token",
       "Authorization",
+    ]);
+    await assertHarnessCleaned(harness);
+    assert.equal(SESSION_COOKIE.startsWith("__Host-"), true);
+  },
+);
+
+test(
+  "two Alice replicas enroll, converge, and retain duplicate and reload behavior over real session HTTP",
+  { timeout: 360_000 },
+  async (t) => {
+    const harness = new SyncHarness({ mode: "session" });
+    t.after(() => harness.close());
+    await harness.start();
+    const canary = "Session replica planner canary 209";
+    let cookieState = null;
+    let alice = null;
+    let credentialId = null;
+    let aliceOffline = null;
+    let beforeDuplicate = null;
+    let server = null;
+
+    await harness.runJourneyGroup(
+      "session-enrollment-replica",
+      [
+        { label: "alice-a", identity: "alice", session: true },
+        { label: "alice-b", identity: "alice", session: true },
+      ],
+      async ([pageA, pageB], _errors, states) => {
+        const [aliceA, aliceB] = states;
+        await waitForPersistence(pageA);
+        await waitForPersistence(pageB);
+        await registerAndSync(pageA, "Alice Replica");
+        await syncNow(pageA, "同期済み");
+        alice = await activeSession(pageA);
+        const [{ id: documentId }] = await harness.d1Query(
+          "SELECT id FROM documents",
+        );
+        cookieState = await assertSessionCookieFlags(aliceA.context);
+        assert.equal(
+          await pageA.evaluate(() => document.cookie),
+          "",
+          "HttpOnly cookies are invisible to page script",
+        );
+        const credentials = await harness.exportCredentials(
+          aliceA.authenticator,
+        );
+        assert.equal(credentials.length, 1);
+        credentialId = credentials[0].credentialId;
+        const aliceStart = await readPlannerState(pageA, {
+          apiOrigin: AUTH_ORIGIN,
+          documentId,
+          accountHandle: alice.accountHandle,
+        });
+        assert.ok(aliceStart.source, "Alice has a committed account planner");
+        assert.ok(aliceStart.metadata.mergedCursor > 0);
+
+        // The second profile signs in with the same discoverable passkey. It is
+        // a pending device: without the #209 ceremony it can only report
+        // `device_pending` and cannot hold epoch 1.
+        await harness.importCredentials(aliceB.authenticator, credentials);
+        await signInNewReplica(pageB);
+        const replica = await waitForAuthState(pageB, "active");
+        assert.equal(replica.accountHandle, alice.accountHandle);
+        await waitForSyncText(pageB, "端末の承認待ちです");
+        const enrolled = await enrollReplica({
+          trustedPage: pageA,
+          newPage: pageB,
+          documentId,
+        });
+        assert.equal(enrolled.keyVersion, 1);
+        assert.equal(
+          (
+            await harness.d1Query(
+              "SELECT state FROM devices ORDER BY created_at, device_id",
+            )
+          ).filter((row) => row.state === "active").length,
+          2,
+        );
+        const rows = await harness.d1Query(
+          `SELECT crypto_alg, key_version FROM changes WHERE document_id = '${documentId}'`,
+        );
+        for (const row of rows) {
+          assert.equal(row.crypto_alg, "AES-256-GCM");
+          assert.equal(row.key_version, 1);
+        }
+
+        await resetReplicaToServer(pageB);
+        await waitSynced(pageB);
+        await syncNow(pageB, "同期済み");
+        assertConverged(
+          aliceStart,
+          await readPlannerState(pageB, {
+            apiOrigin: AUTH_ORIGIN,
+            documentId,
+            accountHandle: alice.accountHandle,
+          }),
+          "second Alice replica after approval and discoverable sign-in",
+        );
+        const activeSessions = await harness.d1Query(
+          "SELECT COUNT(*) AS count FROM sessions WHERE revoked_at IS NULL",
+        );
+        assert.equal(Number(activeSessions[0].count), 2);
+        assert.equal(
+          (await harness.d1Query("SELECT id FROM documents")).length,
+          1,
+        );
+        assert.equal(
+          (await harness.d1Query("SELECT COUNT(*) AS count FROM devices")).at(0)
+            .count,
+          2,
+        );
+
+        const gateA = await installApiGate(pageA);
+        const gateB = await installApiGate(pageB);
+        gateA.offline = true;
+        gateB.offline = true;
+        await addOffering(pageA, "phy302-s");
+        await waitForPersistence(pageA);
+        await addCustomCourse(pageB, canary);
+        await waitForPersistence(pageB);
+        await waitForSyncText(pageA, "オフライン");
+        await waitForSyncText(pageB, "オフライン");
+        aliceOffline = await readPlannerState(pageA, {
+          apiOrigin: AUTH_ORIGIN,
+          documentId,
+          accountHandle: alice.accountHandle,
+        });
+        await waitFor(
+          async () => {
+            const state = await readPlannerState(pageA, {
+              apiOrigin: AUTH_ORIGIN,
+              documentId,
+              accountHandle: alice.accountHandle,
+            });
+            return state.source.enrollments.some(
+              (row) => row.offering_id === "phy302-s",
+            );
+          },
+          "Alice replica A committed its offline offering",
+          30_000,
+        );
+        await waitFor(
+          async () => {
+            const state = await readPlannerState(pageB, {
+              apiOrigin: AUTH_ORIGIN,
+              documentId,
+              accountHandle: alice.accountHandle,
+            });
+            return state.source.catalogue.some((row) => row.name === canary);
+          },
+          "Alice replica B committed its offline custom course",
+          30_000,
+        );
+        const queued = await waitFor(
+          async () => {
+            const entries = await readOutboxEntries(pageA, {
+              apiOrigin: AUTH_ORIGIN,
+              documentId,
+              accountHandle: alice.accountHandle,
+            });
+            return entries.length > 0 ? entries : null;
+          },
+          "Alice replica A queued its offline change",
+          10_000,
+        );
+        const duplicateEnvelope = queued[0].envelope;
+        assert.equal(duplicateEnvelope.document_id, documentId);
+
+        await pageA.reload();
+        await waitForPersistence(pageA);
+        await waitForSyncText(pageA, "オフライン");
+        await pageB.reload();
+        await waitForPersistence(pageB);
+        await waitForSyncText(pageB, "オフライン");
+        await waitFor(
+          async () => {
+            const state = await readPlannerState(pageA, {
+              apiOrigin: AUTH_ORIGIN,
+              documentId,
+              accountHandle: alice.accountHandle,
+            });
+            return state.source.enrollments.some(
+              (row) => row.offering_id === "phy302-s",
+            );
+          },
+          "Alice replica A offline offering survived reload",
+          30_000,
+        );
+        await waitFor(
+          async () => {
+            const state = await readPlannerState(pageB, {
+              apiOrigin: AUTH_ORIGIN,
+              documentId,
+              accountHandle: alice.accountHandle,
+            });
+            return state.source.catalogue.some((row) => row.name === canary);
+          },
+          "Alice replica B offline custom course survived reload",
+          30_000,
+        );
+
+        gateA.offline = false;
+        gateB.offline = false;
+        await pageA.locator("#sync-retry").click();
+        await waitSynced(pageA);
+        await pageB.locator("#sync-retry").click();
+        await waitSynced(pageB);
+        await syncNow(pageA, "同期済み");
+        await syncNow(pageB, "同期済み");
+
+        const convergedA = await readPlannerState(pageA, {
+          apiOrigin: AUTH_ORIGIN,
+          documentId,
+          accountHandle: alice.accountHandle,
+        });
+        const convergedB = await readPlannerState(pageB, {
+          apiOrigin: AUTH_ORIGIN,
+          documentId,
+          accountHandle: alice.accountHandle,
+        });
+        assertConverged(
+          convergedA,
+          convergedB,
+          "two Alice replicas after exchange",
+        );
+        assert.ok(
+          convergedA.source.enrollments.some(
+            (row) => row.offering_id === "phy302-s",
+          ),
+        );
+        assert.ok(
+          convergedA.source.catalogue.some((row) => row.name === canary),
+        );
+        assert.equal(
+          new Set(convergedA.heads).size,
+          convergedA.heads.length,
+          "merged Automerge heads are unique",
+        );
+        server = await readD1State(harness);
+        const documentRow = server.documents.find(
+          (row) => row.id === documentId,
+        );
+        assert.equal(server.changes.length, Number(documentRow.last_seq));
+        assert.equal(
+          new Set(server.changes.map((row) => row.change_id)).size,
+          server.changes.length,
+        );
+        for (const page of [pageA, pageB]) {
+          assert.deepEqual(
+            (
+              await readSyncState(page, {
+                apiOrigin: AUTH_ORIGIN,
+                documentId,
+                accountHandle: alice.accountHandle,
+              })
+            ).outbox,
+            [],
+          );
+        }
+
+        beforeDuplicate = await d1Counts(harness);
+        const appendDuplicate = () =>
+          pageA.evaluate(
+            async ({ documentId: targetDocument, csrfToken, envelope }) => {
+              const response = await fetch(
+                `/api/v1/sync/documents/${targetDocument}/changes`,
+                {
+                  method: "POST",
+                  credentials: "same-origin",
+                  headers: {
+                    "Content-Type": "application/json",
+                    "X-CSRF-Token": csrfToken,
+                  },
+                  body: JSON.stringify({ changes: [envelope] }),
+                },
+              );
+              return { status: response.status, json: await response.json() };
+            },
+            {
+              documentId,
+              csrfToken: alice.csrfToken,
+              envelope: duplicateEnvelope,
+            },
+          );
+        const first = await appendDuplicate();
+        const second = await appendDuplicate();
+        assert.equal(first.status, 200);
+        assert.equal(second.status, 200);
+        assert.deepEqual(second.json, first.json);
+        assert.equal(first.json.accepted.length, 1);
+        assert.deepEqual(await d1Counts(harness), beforeDuplicate);
+
+        await pageA.reload();
+        await waitForPersistence(pageA);
+        await waitSynced(pageA);
+        await pageB.reload();
+        await waitForPersistence(pageB);
+        await waitSynced(pageB);
+        await syncNow(pageA, "同期済み");
+        await syncNow(pageB, "同期済み");
+        assertConverged(
+          convergedA,
+          await readPlannerState(pageA, {
+            apiOrigin: AUTH_ORIGIN,
+            documentId,
+            accountHandle: alice.accountHandle,
+          }),
+          "Alice replica A after reload",
+        );
+        assertConverged(
+          convergedA,
+          await readPlannerState(pageB, {
+            apiOrigin: AUTH_ORIGIN,
+            documentId,
+            accountHandle: alice.accountHandle,
+          }),
+          "Alice replica B after reload",
+        );
+        assert.deepEqual(await readD1State(harness), server);
+        assert.ok(
+          aliceOffline.source.enrollments.some(
+            (row) => row.offering_id === "phy302-s",
+          ),
+        );
+
+        acceptBrowserFaults(states[0], [
+          {
+            kind: "console",
+            text: /Failed to load resource: net::ERR_FAILED/u,
+            count: 3,
+            reason:
+              "Alice replica A edited and reloaded while the real API was gated offline",
+          },
+        ]);
+        acceptBrowserFaults(states[1], [
+          {
+            kind: "console",
+            text: /Failed to load resource: net::ERR_FAILED/u,
+            count: 3,
+            reason:
+              "Alice replica B edited and reloaded while the real API was gated offline",
+          },
+        ]);
+      },
+    );
+
+    assert.ok(cookieState?.session?.value);
+    assert.ok(alice?.accountHandle);
+    assert.ok(credentialId);
+    await harness.close();
+    await assertEvidenceSanitized(harness, [
+      cookieState.session.value,
+      alice.csrfToken,
+      credentialId,
+      canary,
+      "clientExtensionResults",
+      "attestationObject",
+      "authenticatorData",
+      "signature",
+      "userHandle",
+      "X-CSRF-Token",
+      "Authorization",
+      "tanikun-e2ee",
     ]);
     await assertHarnessCleaned(harness);
     assert.equal(SESSION_COOKIE.startsWith("__Host-"), true);
