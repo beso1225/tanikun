@@ -1491,6 +1491,16 @@ export function decodeGrantManifest(bytes) {
   ] = array;
   if (protocol !== E2EE_PROTOCOL || label !== E2EE_RECORD.GRANT_MANIFEST)
     fail("grant_manifest.bytes");
+  // The retained-epoch cap and the one-wrap-per-epoch rule are checked before
+  // any wrap tuple is walked, matching the encoder's order.
+  if (
+    !Number.isSafeInteger(baseKeyVersion) ||
+    baseKeyVersion < 1 ||
+    baseKeyVersion > E2EE_LIMITS.maxRetainedEpochs ||
+    !Array.isArray(wraps) ||
+    wraps.length !== baseKeyVersion
+  )
+    fail("grant_manifest.bytes");
   if (!Array.isArray(newPublicKey) || newPublicKey.length !== 3)
     fail("grant_manifest.bytes");
   if (!Array.isArray(trustedPublicKey) || trustedPublicKey.length !== 3)

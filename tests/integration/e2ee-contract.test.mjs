@@ -566,6 +566,24 @@ test("the canonical grant decoder round-trips both fixture manifests", () => {
     (error) =>
       error instanceof e2ee.E2eeError && error.code === "malformed_request",
   );
+  const oversized = JSON.parse(
+    decoder.decode(
+      e2ee.encodeGrantManifest(fixture.vectors.grant_manifest.record),
+    ),
+  );
+  oversized[5] = 4097;
+  oversized[14].push(structuredClone(oversized[14][0]));
+  assert.throws(
+    () =>
+      e2ee.decodeGrantManifest(
+        new TextEncoder().encode(JSON.stringify(oversized)),
+      ),
+    (error) =>
+      error instanceof e2ee.E2eeError &&
+      error.code === "malformed_request" &&
+      error.field === "grant_manifest.bytes",
+    "the decoded cap must win before any wrap tuple is walked",
+  );
 });
 
 test("domain-separated HKDF info is pinned and distinct", () => {
