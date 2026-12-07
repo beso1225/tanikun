@@ -120,14 +120,24 @@ cryptographic cancel moves the row to `failed` and charges no human attempt.
 Approval stores one immutable grant snapshot and debits exactly one
 active-epoch nonce share. An exact approved retry returns `status: "read_back"`
 with the same snapshot and spends no second share. A different manifest for the
-same pairing is `409 key_state_conflict` with top-level `key_state`.
+same pairing is `409 key_state_conflict` with top-level `key_state`. The
+approval batch rechecks the admitting session digest, both session expiries,
+the five-minute recent-auth window, and the approver's current unexpired device
+credential at the SQL clock. A lost session is `unauthorized`, a crossed
+recent-auth deadline is `recent_auth_required`, and a rotated or expired
+credential is `device_session_invalid`; none publishes a snapshot or debits a
+share.
 
 Activation compares and sets the base rotation identifier and roster hash in one
 batch, inserts the new device's wraps and `enrolled` membership, replaces the
 active-epoch confirmation set, marks the device active, and consumes the pairing.
 The exact lost-response retry returns `status: "read_back"` while the snapshot is
 retained. A stale base returns `409 key_state_conflict` with top-level
-`key_state` and leaves no live wrap slot.
+`key_state` and leaves no live wrap slot. A stale or unverifiable grant is
+canceled with `grant_unverified` (or `user_cancel` for a stale base) before the
+browser deletes its local pin, so a fresh reservation is not blocked by the old
+live pairing. The trusted browser persists the exact `{grant_id, manifest, mac}`
+before approval and retries that request across a lost response or reload.
 
 ### Key material
 
@@ -156,10 +166,19 @@ another device's wraps:
 
 Closed historical epochs are served in ascending `key_version` pages of at most
 16 rows. `?after=<key_version>&limit=<1..16>` moves the cursor; `limit` outside
-that range is `400 malformed_request`. The manifest already carries the entering
-base transition, so a page boundary cannot hide it. The response is bounded by
-the ADR-0013 8 MiB limit and fails closed with `503 temporarily_unavailable` if
-a page would exceed it.
+that range is `400 malformed_request`. The manifest, base fields, and wraps are
+returned only on the first page (`after = 0`); later pages carry only the
+historical rows. The manifest already carries the entering base transition, so
+a page boundary cannot hide it. The response is bounded by the ADR-0013 8 MiB
+limit and fails closed with `503 temporarily_unavailable` if a page would
+exceed it.
+
+The trusted device's `GET /key-state` still returns all retained epochs and
+records in one 8 MiB response (#208). A 4096-epoch, ten-device history can
+exceed that bound, so #210 owns the wider key-state page and #213 owns the
+packaged rotation/history proof at that scale. #209's proof is bounded by the
+same handoff; it does not claim enrollment of a history that the trusted device
+cannot read through #208.
 
 ## Error mapping
 
@@ -194,8 +213,10 @@ store. Both keys use the existing `grants` store.
 | `tanikun-e2ee-pairing-v1:<scope>`         | Pinned ceremony: pairing, round, role, both participant tuples, own nonce and commitment, consent, expiry, state |
 | `tanikun-e2ee-grant-v1:<scope>:<pairing>` | Staged grant snapshot, wraps, and closed historical epoch pages; never unwrapped before local confirmation       |
 
-`<scope>` is the JSON array
-`["tanikun-e2ee-enrollment-v1", account_handle, normalized_api_origin, document_id, profile_id]`.
+`<scope>` is the existing Phase 6 session scope, the JSON array
+`["tanikun-e2ee-session-v1", account_handle, normalized_api_origin, document_id, profile_id]`.
+The pairing and staged-grant keys reuse that scope; they do not introduce a
+second IndexedDB namespace.
 The six-digit code and its hash are never persisted. Pins and the staged grant
 are deleted on expiry, cancel, round reset, and activation. A grant is unwrapped
 only when the new device holds a local "compared and confirmed on the trusted
@@ -204,7 +225,11 @@ device" consent bound to `(pairing_id, round, sas_transcript_binding)`.
 After activation the active epoch handle is persisted in
 `tanikun-e2ee-epoch-v1:<scope>`, its wraps for every retained epoch in
 `tanikun-e2ee-wrap-v1:<scope>:<epoch>`, and the active counter starts at `0` in
-`tanikun-e2ee-counter-v1:<scope>:<epoch>`.
+`tanikun-e2ee-counter-v1:<scope>:<epoch>`. The coordinator sweeps expired pins
+and staged grants at creation and on a thirty-second timer, and every method
+awaits the sweep before using local ceremony state. Reservations opportunistically
+call the bounded `cleanupExpired` primitive for pairings and snapshots whose
+read-back window closed; the share counter is never refunded.
 
 ## Verification counts
 
@@ -237,14 +262,43 @@ After activation the active epoch handle is persisted in
   generation fence. Approval and activation recheck the live session and the
   generation before and after the proof.
 
+## Round 1 review revisions
+
+The independent round 1 review requested hardening beyond the initial
+implementation. The resolved changes are:
+
+- The proof derives the grant key from the locally pinned trusted key, checks
+  the header first, reconstructs every wrap from the MAC-authenticated manifest,
+  and rejects a redundant wire wrap before any WebCrypto unwrap.
+- Prefix and retained-change scans page to the observed high-water without the
+  former 256-page proof cap, fail closed on a gap or regression, and verify real
+  Automerge change hashes.
+- Approval rechecks the session, recent-auth deadline, and device credential in
+  the D1 write batch, and the trusted browser persists and retries the exact
+  approval request.
+- Every reveal path revalidates the fresh peer tuple, uses the local committed
+  nonce for its own transcript side, and burns the pairing on malformed inputs.
+- Terminal cleanup cancels the server pairing before dropping local state, the
+  coordinator sweeps local expiry at creation and on a timer, and reservations
+  opportunistically purge expired pairings and snapshots without refunding
+  shares.
+- Every transition is linked to the recomputed closing predecessor roster;
+  cached epoch wraps are read in their real scope; one per-device lock and the
+  account fence guard activation retries and durable promotion.
+- The two-profile proof replays the duplicate from the enrolled replica and
+  asserts both merged cursors equal the D1 high-water.
+- The browser fake now enforces `attempts = 3`, and a table-driven matrix covers
+  the manifest, membership, confirmation, transition, wrap, missing-epoch,
+  expiry, and lost-approval failures.
+
 ## Local verification (2026-12-07)
 
 | Command                                                                            | Result                    |
 | ---------------------------------------------------------------------------------- | ------------------------- |
 | `just fmt` and `just lint`                                                         | passed, 0 errors/warnings |
 | `just test`                                                                        | 186 passed                |
-| `just test-d1`                                                                     | 549 passed                |
-| `just test-browser`                                                                | 170 passed                |
+| `just test-d1`                                                                     | 554 passed                |
+| `just test-browser`                                                                | 184 passed                |
 | `just test-sync`                                                                   | 49 passed, 1 skipped      |
 | `just test-session-proof`                                                          | 18 passed, 3 skipped      |
 | `nix build path:.#web path:.#api path:.#release`                                   | three outputs built       |
