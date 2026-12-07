@@ -3501,3 +3501,70 @@ test("a numerically consistent reset with changed participants preserves the pin
   assert.equal(result.continued.round, 2);
   assert.equal(result.cancels, 0);
 });
+
+test("cancel after a verified reset cancels the current reserved round", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const reserved = await harness.newCoordinator.reserveAsNewDevice();
+      const pairingId = reserved.pairingId;
+      await globalThis.enrollmentTest.runCeremonyOn(harness, pairingId);
+      await harness.trustedCoordinator.rejectAsTrusted(pairingId, {
+        rejectId: "cancel-after-reset",
+      });
+      const observed = await harness.newCoordinator.observeReset(pairingId);
+      const canceled = await harness.newCoordinator.cancel(pairingId);
+      const afterState = {
+        reset: await harness.newStore.readReset(harness.newScope),
+        cancelRecord: await harness.newStore.readCancel(harness.newScope),
+        pin: await harness.newStore.readPairingPin(harness.newScope),
+      };
+      const fresh = await harness.newCoordinator.reserveAsNewDevice();
+      return {
+        observed,
+        canceled,
+        afterState,
+        fresh,
+        oldState: harness.worker.pairings.get(pairingId).state,
+        freshCalls: harness.worker.requests.filter((request) =>
+          request.path.endsWith("/pairings"),
+        ).length,
+      };
+    }),
+  );
+  assert.equal(result.observed.reset.from_round, 1);
+  assert.equal(result.canceled.status, "canceled");
+  assert.equal(result.afterState.reset, null);
+  assert.equal(result.afterState.cancelRecord, null);
+  assert.equal(result.afterState.pin, null);
+  assert.match(result.fresh.pairingId, /^[A-Za-z0-9_-]{22}$/u);
+  assert.equal(result.oldState, "canceled");
+});
+
+test("trusted cancel after its reject cancels the reserved next round", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const reserved = await harness.newCoordinator.reserveAsNewDevice();
+      const pairingId = reserved.pairingId;
+      await globalThis.enrollmentTest.runCeremonyOn(harness, pairingId);
+      const rejected = await harness.trustedCoordinator.rejectAsTrusted(
+        pairingId,
+        { rejectId: "trusted-cancel" },
+      );
+      await harness.newCoordinator.observeReset(pairingId);
+      const canceled = await harness.trustedCoordinator.cancel(pairingId);
+      const fresh = await harness.newCoordinator.reserveAsNewDevice();
+      return {
+        rejected,
+        canceled,
+        fresh,
+        oldState: harness.worker.pairings.get(pairingId).state,
+      };
+    }),
+  );
+  assert.equal(result.rejected.reset.to_round, 2);
+  assert.equal(result.canceled.status, "canceled");
+  assert.match(result.fresh.pairingId, /^[A-Za-z0-9_-]{22}$/u);
+  assert.equal(result.oldState, "canceled");
+});

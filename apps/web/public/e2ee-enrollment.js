@@ -1465,6 +1465,12 @@ function isTerminalServerState(error) {
   ]).has(error?.code);
 }
 
+function isTerminalCancelState(state) {
+  return new Set(["canceled", "failed", "expired", "failed_attempts"]).has(
+    state,
+  );
+}
+
 export function createEnrollmentCoordinator({
   scope: scopeInput,
   crypto: cryptoProvider = globalThis.crypto,
@@ -1812,24 +1818,51 @@ export function createEnrollmentCoordinator({
     }
   }
 
+  async function clearResetFor(record) {
+    const reset = await grants.readReset(scope);
+    if (
+      reset &&
+      reset.pairingId === record.pairingId &&
+      reset.toRound <= record.round
+    )
+      await grants.clearReset(scope);
+  }
+
+  async function attemptCancel(record) {
+    await reconcileCancel(record);
+    try {
+      const response = await transport.cancel(
+        scope.documentId,
+        record.pairingId,
+        {
+          expected_round: record.round,
+          reason: record.reason,
+        },
+      );
+      const state = response?.pairing?.state ?? response?.status;
+      if (!isTerminalCancelState(state)) return { confirmed: false, response };
+      await grants.clearCancel(scope);
+      await clearResetFor(record);
+      return { confirmed: true, response };
+    } catch (error) {
+      if (isTerminalServerState(error)) {
+        await grants.clearCancel(scope);
+        await clearResetFor(record);
+        return { confirmed: true, response: null };
+      }
+      return { confirmed: false, error };
+    }
+  }
+
   async function flushCancel() {
     const record = await grants.readCancel(scope);
     if (!record) return true;
-    await reconcileCancel(record);
-    try {
-      await transport.cancel(scope.documentId, record.pairingId, {
-        expected_round: record.round,
-        reason: record.reason,
-      });
+    const outcome = await attemptCancel(record);
+    if (!outcome.confirmed && !isRetryableTransportFailure(outcome.error)) {
       await grants.clearCancel(scope);
       return true;
-    } catch (error) {
-      if (isTerminalServerState(error) || !isRetryableTransportFailure(error)) {
-        await grants.clearCancel(scope);
-        return true;
-      }
-      return false;
     }
+    return outcome.confirmed;
   }
 
   async function persistPin(pin) {
@@ -2512,6 +2545,26 @@ export function createEnrollmentCoordinator({
           expected_round: pin.round,
           reject_id: id,
         });
+        if (response.reset) {
+          if (
+            response.reset.from_round !== pin.round ||
+            response.reset.to_round !== pin.round + 1 ||
+            response.pairing?.round !== response.reset.to_round
+          )
+            fail("pairing_round_stale");
+          await grants.writeReset(scope, {
+            version: RECORD_VERSION,
+            pairingId,
+            fromRound: pin.round,
+            toRound: response.reset.to_round,
+            newDeviceId: response.pairing.new_device_id,
+            newPublicKey: response.new_device?.public_key ?? null,
+            trustedDeviceId: response.pairing.trusted_device_id,
+            trustedPublicKey: response.trusted_device?.public_key ?? null,
+            rejectId: response.reset.reject_id,
+            observedAt: now(),
+          });
+        }
         await clearCeremony(pairingId, pin.round);
         return {
           status: response.status,
@@ -2524,17 +2577,22 @@ export function createEnrollmentCoordinator({
     async cancel(pairingId, reason = "user_cancel") {
       return withDeviceLock(async () => {
         const pin = await readPin();
-        if (!pin || pin.pairingId !== pairingId) {
+        const reset = await grants.readReset(scope);
+        const target =
+          pin && pin.pairingId === pairingId
+            ? { pairingId, round: pin.round }
+            : reset && reset.pairingId === pairingId
+              ? { pairingId, round: reset.toRound }
+              : null;
+        if (!target) {
           if (!(await flushCancel())) fail("temporarily_unavailable");
           return { status: "canceled" };
         }
-        const response = await transport.cancel(scope.documentId, pairingId, {
-          expected_round: pin.round,
-          reason,
-        });
-        await clearCeremony(pairingId, pin.round);
-        await grants.clearCancel(scope);
-        return response;
+        const record = await recordCancelIntent(pairingId, target, reason);
+        const outcome = await attemptCancel(record);
+        if (!outcome.confirmed) fail("temporarily_unavailable");
+        await clearCeremony(pairingId, target.round);
+        return outcome.response ?? { status: "canceled" };
       });
     },
 
