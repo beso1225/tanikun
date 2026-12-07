@@ -49,6 +49,7 @@ const PAGE = `<!doctype html>
 <html lang="en">
   <head><meta charset="utf-8" /><title>e2ee enrollment</title></head>
   <body>
+    <script src="/automerge.js"></script>
     <script type="module">
       import {
         createEnrollmentCoordinator,
@@ -68,8 +69,10 @@ const PAGE = `<!doctype html>
         encodeDeviceIdPreimage,
         encodeEpochConfirmation,
         encodeEpochTransition,
+        encodeGrantManifest,
         encodeMembershipRecord,
         encodeRoster,
+        grantHkdfInfo,
         sasHkdfInfo,
         encodeSasTranscript,
         encodeSasTranscriptBinding,
@@ -140,7 +143,12 @@ const PAGE = `<!doctype html>
           this.changes = [];
           this.ownWraps = new Map();
           this.failActivationOnce = false;
+          this.conflictActivationOnce = false;
+          this.activationGate = null;
+          this.approveGate = null;
+          this.failApproveOnce = false;
           this.wrapOverride = null;
+          this.approvalCalls = 0;
           this.activationCalls = 0;
           this.reserveCalls = 0;
         }
@@ -221,19 +229,23 @@ const PAGE = `<!doctype html>
           const versions = new Set(closed.map((epoch) => epoch.key_version));
           return {
             pairing: this.pairingWire(pairing),
-            grant: snapshot,
-            base: {
-              key_version: baseVersion,
-              rotation_id: manifest.base_rotation_id,
-              roster_hash: snapshot.base_roster_hash,
-              proposed_roster_hash: manifest.proposed_roster_hash,
-            },
-            wraps: manifest.wraps.map((entry) => {
-              const wrap = this.enrollmentWrap(manifest, entry);
-              if (this.wrapOverride?.key_version === entry.key_version)
-                wrap.wrapped_key = this.wrapOverride.wrapped_key;
-              return wrap;
-            }),
+            ...(after === 0
+              ? {
+                  grant: snapshot,
+                  base: {
+                    key_version: baseVersion,
+                    rotation_id: manifest.base_rotation_id,
+                    roster_hash: snapshot.base_roster_hash,
+                    proposed_roster_hash: manifest.proposed_roster_hash,
+                  },
+                  wraps: manifest.wraps.map((entry) => {
+                    const wrap = this.enrollmentWrap(manifest, entry);
+                    if (this.wrapOverride?.key_version === entry.key_version)
+                      wrap.wrapped_key = this.wrapOverride.wrapped_key;
+                    return wrap;
+                  }),
+                }
+              : {}),
             epochs: closed,
             memberships: this.memberships.filter((record) =>
               versions.has(record.key_version),
@@ -289,6 +301,7 @@ const PAGE = `<!doctype html>
               (row) =>
                 row.document_id === DOC &&
                 row.new_device_id === device.deviceId &&
+                row.expires_at > Date.now() &&
                 ["reserved", "new_committed", "trusted_committed", "revealed", "approved"].includes(
                   row.state,
                 ),
@@ -390,6 +403,7 @@ const PAGE = `<!doctype html>
               return error("not_found", 404);
             if (pairing.round === 3) {
               pairing.state = "failed_attempts";
+              pairing.attempts = 3;
               pairing.terminal_reject_id = body.reject_id;
               return error("attempts_exceeded", 409);
             }
@@ -417,6 +431,7 @@ const PAGE = `<!doctype html>
             });
           }
           if (method === "POST" && action === "approve") {
+            this.approvalCalls += 1;
             if (device.deviceId !== pairing.trusted_device_id)
               return error("not_found", 404);
             if (pairing.state === "approved") {
@@ -442,6 +457,15 @@ const PAGE = `<!doctype html>
             };
             this.snapshots.set(pairing.pairing_id, snapshot);
             pairing.state = "approved";
+            if (this.failApproveOnce) {
+              this.failApproveOnce = false;
+              throw new TypeError("network");
+            }
+            if (this.approveGate) {
+              const gate = this.approveGate;
+              this.approveGate = null;
+              await gate;
+            }
             return json({
               status: "approved",
               pairing: this.pairingWire(pairing),
@@ -467,11 +491,19 @@ const PAGE = `<!doctype html>
             }
             if (pairing.state !== "approved")
               return error("device_pending", 409);
+            if (this.conflictActivationOnce) {
+              this.conflictActivationOnce = false;
+              return error("key_state_conflict", 409);
+            }
+            if (this.activationGate) {
+              const gate = this.activationGate;
+              this.activationGate = null;
+              await gate;
+            }
             pairing.state = "activated";
             device.state = "active";
             if (this.failActivationOnce) {
               this.failActivationOnce = false;
-          this.wrapOverride = null;
               throw new TypeError("network");
             }
             return json({
@@ -530,9 +562,12 @@ const PAGE = `<!doctype html>
             const next = page.length
               ? page.at(-1).server_sequence
               : after;
+            const highWater = worker.changes.length
+              ? worker.changes.at(-1).server_sequence
+              : 0;
             return {
               kind: "pulled",
-              cursor: after,
+              cursor: highWater,
               next_cursor: next,
               changes: page,
               has_more: rows.length > page.length,
@@ -609,8 +644,12 @@ const PAGE = `<!doctype html>
             nonce: null,
           },
         ];
-        const plaintext = text("retained epoch one change");
-        const changeId = hex(await sha256(plaintext));
+        const planner = Automerge.from({
+          version: 1,
+          courses: [{ id: "retained-epoch-one" }],
+        });
+        const plaintext = Automerge.getAllChanges(planner)[0];
+        const changeId = Automerge.decodeChange(plaintext).hash;
         const encrypted = await encryptSessionChange(crypto, {
           documentHandle: epoch.documentHandle,
           keyVersion: 1,
@@ -776,8 +815,9 @@ const PAGE = `<!doctype html>
           { createClaim: true },
         );
         await trustedStore.writeWrap(trustedScope, 1, one.epoch.wrap);
+        let two = null;
         if (rotated) {
-          const two = await rotateToSecondEpoch(trusted, worker, one);
+          two = await rotateToSecondEpoch(trusted, worker, one);
           await trustedStore.writeWrap(trustedScope, 2, two.second.wrap);
         }
         const trustedTransport = createPairingHttpTransport({
@@ -832,7 +872,16 @@ const PAGE = `<!doctype html>
           trustedCoordinator,
           newCoordinator,
           one,
+          two,
         };
+      }
+
+      async function approveCeremony(harness) {
+        const ceremony = await runCeremony(harness);
+        await harness.newCoordinator.confirmCompared(ceremony.pairingId);
+        await harness.trustedCoordinator.confirmCompared(ceremony.pairingId);
+        await harness.trustedCoordinator.approveAsTrusted(ceremony.pairingId);
+        return ceremony;
       }
 
       async function runCeremonyOn(harness, pairingId) {
@@ -899,6 +948,9 @@ const PAGE = `<!doctype html>
         const sas = await derive(
           sasHkdfInfo({ document_id: DOC, pairing_id: pairingId }),
         );
+        const grant = await derive(
+          grantHkdfInfo({ document_id: DOC, pairing_id: pairingId }),
+        );
         const ephemeral = await crypto.subtle.importKey(
           "jwk",
           {
@@ -951,6 +1003,7 @@ const PAGE = `<!doctype html>
           dek: b64(recovered.dekBytes),
           shared: b64(shared),
           sas: b64(sas),
+          grant: b64(grant),
           wrapKey: b64(wrapKey),
           wrapAad: b64(
             encodeWrapAad({
@@ -972,16 +1025,64 @@ const PAGE = `<!doctype html>
         };
       }
 
+      async function resignSnapshot(harness, pairingId, mutate) {
+        const snapshot = harness.worker.snapshots.get(pairingId);
+        const secrets = await derivedSecretsForTest(harness, pairingId);
+        const key = await crypto.subtle.importKey(
+          "raw",
+          decodeBase64Url(secrets.grant, 32, "grant"),
+          { name: "HMAC", hash: "SHA-256" },
+          false,
+          ["sign"],
+        );
+        const manifest = structuredClone(snapshot.manifest);
+        mutate(manifest);
+        const mac = b64(
+          new Uint8Array(
+            await crypto.subtle.sign(
+              "HMAC",
+              key,
+              encodeGrantManifest(manifest),
+            ),
+          ),
+        );
+        snapshot.manifest = manifest;
+        snapshot.mac = mac;
+        snapshot.sas_transcript_binding = manifest.sas_transcript_binding;
+        const draft = await harness.newStore.readGrant(
+          harness.newScope,
+          pairingId,
+        );
+        if (draft) {
+          draft.grant = {
+            grant_id: snapshot.grant_id,
+            manifest,
+            mac,
+          };
+          await harness.newStore.writeGrant(
+            harness.newScope,
+            pairingId,
+            draft,
+          );
+        }
+        return snapshot;
+      }
+
       globalThis.enrollmentTest = {
         makeHarness,
         runCeremony,
         runCeremonyOn,
+        approveCeremony,
         derivedSecretsForTest,
+        resignSnapshot,
         createEnrollmentCoordinator,
         createPairingHttpTransport,
         createE2eeStore,
+        sealConfirmation,
+        sealedPrefixDigest,
         encodeSasTranscript,
         encodeSasTranscriptBinding,
+        encodeEpochTransition,
         encodeWrapAad,
         encodeBase64Url,
         b64,
@@ -1227,7 +1328,7 @@ test("human rejections reset rounds with fresh codes and exhaust at the third at
   assert.equal(result.thirdCode, "attempts_exceeded");
   assert.equal(result.observationCode, "attempts_exceeded");
   assert.equal(result.pairingState, "failed_attempts");
-  assert.equal(result.attempts, 2);
+  assert.equal(result.attempts, 3);
   assert.equal(result.pin, null);
 });
 
@@ -1392,7 +1493,7 @@ test("a substituted wrap fails the pre-activation proof and never activates", as
       };
     }),
   );
-  assert.equal(result.code, "decrypt_failed");
+  assert.equal(result.code, "grant_unverified");
   assert.equal(result.hasEpoch, false);
   assert.equal(result.activationCalls, 0);
 });
@@ -1611,4 +1712,770 @@ test("a lost activation response recovers through the idempotent read-back", asy
   assert.equal(result.activationCalls, 2);
   assert.equal(result.deviceState, "active");
   assert.equal(result.epoch.keyVersion, 1);
+});
+
+test("the 9-step proof rejects each tampered record before activation", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const scenarios = [
+        "manifest_mac",
+        "base_membership",
+        "proposed_membership",
+        "confirmation",
+        "base_transition",
+        "wrap",
+        "missing_wrap",
+        "expired_pin",
+      ];
+      const outcomes = [];
+      for (const scenario of scenarios) {
+        const harness = await globalThis.enrollmentTest.makeHarness({
+          rotated:
+            scenario === "base_transition" || scenario === "missing_wrap",
+        });
+        let code = null;
+        let unwraps = null;
+        let pairingId = null;
+        try {
+          if (scenario === "missing_wrap") {
+            const ceremony =
+              await globalThis.enrollmentTest.runCeremony(harness);
+            pairingId = ceremony.pairingId;
+            await harness.newCoordinator.confirmCompared(ceremony.pairingId);
+            await harness.trustedCoordinator.confirmCompared(
+              ceremony.pairingId,
+            );
+            harness.worker.ownWraps.set(harness.trusted.deviceId, [
+              harness.one.epoch.wrap,
+            ]);
+            await harness.trustedStore.clearWrap(harness.trustedScope, 2);
+            await harness.trustedCoordinator.approveAsTrusted(
+              ceremony.pairingId,
+            );
+          } else {
+            const ceremony =
+              await globalThis.enrollmentTest.approveCeremony(harness);
+            pairingId = ceremony.pairingId;
+            if (scenario === "manifest_mac") {
+              harness.worker.snapshots.get(ceremony.pairingId).mac =
+                globalThis.enrollmentTest.b64(
+                  globalThis.enrollmentTest.random(32),
+                );
+            }
+            if (scenario === "expired_pin") {
+              await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+              const pin = await harness.newStore.readPairingPin(
+                harness.newScope,
+              );
+              pin.expiresAt = Date.now() - 1;
+              await harness.newStore.writePairingPin(harness.newScope, pin);
+            } else {
+              await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+              if (scenario === "base_membership") {
+                await globalThis.enrollmentTest.resignSnapshot(
+                  harness,
+                  ceremony.pairingId,
+                  (manifest) => {
+                    const mac = globalThis.enrollmentTest.b64(
+                      globalThis.enrollmentTest.random(32),
+                    );
+                    manifest.base_memberships[0].mac = mac;
+                    const proposed = manifest.memberships.find(
+                      (row) =>
+                        row.device_id ===
+                        manifest.base_memberships[0].device_id,
+                    );
+                    proposed.mac = mac;
+                  },
+                );
+              } else if (scenario === "proposed_membership") {
+                await globalThis.enrollmentTest.resignSnapshot(
+                  harness,
+                  ceremony.pairingId,
+                  (manifest) => {
+                    const record = manifest.memberships.find(
+                      (row) => row.device_id === harness.newDevice.deviceId,
+                    );
+                    record.mac = globalThis.enrollmentTest.b64(
+                      globalThis.enrollmentTest.random(32),
+                    );
+                  },
+                );
+              } else if (scenario === "confirmation") {
+                await globalThis.enrollmentTest.resignSnapshot(
+                  harness,
+                  ceremony.pairingId,
+                  (manifest) => {
+                    manifest.confirmations[0].mac =
+                      globalThis.enrollmentTest.b64(
+                        globalThis.enrollmentTest.random(32),
+                      );
+                  },
+                );
+              } else if (scenario === "base_transition") {
+                await globalThis.enrollmentTest.resignSnapshot(
+                  harness,
+                  ceremony.pairingId,
+                  (manifest) => {
+                    manifest.base_transition.mac_from =
+                      globalThis.enrollmentTest.b64(
+                        globalThis.enrollmentTest.random(32),
+                      );
+                  },
+                );
+              } else if (scenario === "wrap") {
+                const draft = await harness.newStore.readGrant(
+                  harness.newScope,
+                  ceremony.pairingId,
+                );
+                draft.wraps[0].wrapped_key = globalThis.enrollmentTest.b64(
+                  globalThis.enrollmentTest.random(48),
+                );
+                await harness.newStore.writeGrant(
+                  harness.newScope,
+                  ceremony.pairingId,
+                  draft,
+                );
+                const original = SubtleCrypto.prototype.unwrapKey;
+                let count = 0;
+                SubtleCrypto.prototype.unwrapKey = function (...args) {
+                  count += 1;
+                  return original.apply(this, args);
+                };
+                try {
+                  await harness.newCoordinator.activate(ceremony.pairingId);
+                } catch (error) {
+                  code = error.code;
+                } finally {
+                  SubtleCrypto.prototype.unwrapKey = original;
+                  unwraps = count;
+                }
+              }
+            }
+          }
+          if (code === null) await harness.newCoordinator.activate(pairingId);
+        } catch (error) {
+          if (code === null) code = error.code ?? "unknown";
+          outcomes.push({
+            scenario,
+            code,
+            errorName: error?.name ?? null,
+            errorMessage: error?.message ?? null,
+            errorField: error?.field ?? null,
+            activationCalls: harness.worker.activationCalls,
+            hasEpoch:
+              (await harness.newStore.readEpoch(harness.newScope)) !== null,
+            deviceState: harness.worker.devices.get(harness.newDevice.deviceId)
+              .state,
+          });
+          continue;
+        }
+        outcomes.push({
+          scenario,
+          code,
+          unwraps,
+          activationCalls: harness.worker.activationCalls,
+          hasEpoch:
+            (await harness.newStore.readEpoch(harness.newScope)) !== null,
+          deviceState: harness.worker.devices.get(harness.newDevice.deviceId)
+            .state,
+        });
+      }
+      return outcomes;
+    }),
+  );
+  const expected = {
+    manifest_mac: "grant_unverified",
+    base_membership: "membership_unverified",
+    proposed_membership: "membership_unverified",
+    confirmation: "membership_unverified",
+    base_transition: "transition_unverified",
+    wrap: "grant_unverified",
+    missing_wrap: "retained_epoch_missing",
+    expired_pin: "pairing_expired",
+  };
+  for (const outcome of result) {
+    assert.equal(outcome.code, expected[outcome.scenario], outcome.scenario);
+    assert.equal(outcome.activationCalls, 0, outcome.scenario);
+    assert.equal(outcome.hasEpoch, false, outcome.scenario);
+    assert.equal(outcome.deviceState, "pending", outcome.scenario);
+  }
+  assert.equal(
+    result.find((row) => row.scenario === "wrap").unwraps,
+    0,
+    "a substituted wrap is rejected before unwrapKey",
+  );
+});
+
+test("a lost approval response retries the same grant and leaves one snapshot", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const ceremony = await globalThis.enrollmentTest.runCeremony(harness);
+      await harness.newCoordinator.confirmCompared(ceremony.pairingId);
+      await harness.trustedCoordinator.confirmCompared(ceremony.pairingId);
+      harness.worker.failApproveOnce = true;
+      const approved = await harness.trustedCoordinator.approveAsTrusted(
+        ceremony.pairingId,
+      );
+      const snapshot = harness.worker.snapshots.get(ceremony.pairingId);
+      const pendingApproval = await harness.trustedStore.readApproval(
+        harness.trustedScope,
+        ceremony.pairingId,
+      );
+      await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+      const activated = await harness.newCoordinator.activate(
+        ceremony.pairingId,
+      );
+      return {
+        approved,
+        snapshotCount: harness.worker.snapshots.size,
+        snapshotMac: snapshot.mac,
+        approvalCalls: harness.worker.approvalCalls,
+        pendingApproval,
+        activated,
+        pairingState: harness.worker.pairings.get(ceremony.pairingId).state,
+      };
+    }),
+  );
+  assert.equal(result.approved.status, "read_back");
+  assert.equal(result.snapshotCount, 1);
+  assert.equal(result.approvalCalls, 2);
+  assert.equal(result.pendingApproval, null);
+  assert.equal(result.activated.state, "active");
+  assert.equal(result.pairingState, "activated");
+});
+
+test("a retained sample beyond 256 pages is still found and verified", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const change = Automerge.getAllChanges(Automerge.from({ late: true }))[0];
+      const changeId = Automerge.decodeChange(change).hash;
+      const encrypted = await (
+        await import("/e2ee-sync.js")
+      ).encryptSessionChange(crypto, {
+        documentHandle: harness.one.epoch.documentHandle,
+        keyVersion: 1,
+        documentId: harness.newScope.documentId,
+        changeId,
+        plaintext: change,
+      });
+      const rows = harness.worker.changes.slice(0, 2);
+      for (let sequence = 3; sequence < 26_000; sequence += 1)
+        rows.push({
+          document_id: harness.newScope.documentId,
+          change_id: String(sequence).padStart(64, "0"),
+          server_sequence: sequence,
+          crypto_algorithm: "filler",
+          key_version: 0,
+          payload: "",
+          nonce: null,
+        });
+      rows.push({ ...encrypted, server_sequence: 26_000 });
+      harness.worker.changes = rows;
+      const ceremony = await globalThis.enrollmentTest.approveCeremony(harness);
+      await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+      const activated = await harness.newCoordinator.activate(
+        ceremony.pairingId,
+      );
+      return {
+        activated,
+        hasEpoch: (await harness.newStore.readEpoch(harness.newScope)) !== null,
+        activationCalls: harness.worker.activationCalls,
+      };
+    }),
+  );
+  assert.equal(result.activated.state, "active");
+  assert.equal(result.hasEpoch, true);
+  assert.equal(result.activationCalls, 1);
+});
+
+test("a regressed pull high-water fails the proof closed", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const ceremony = await globalThis.enrollmentTest.approveCeremony(harness);
+      await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+      let pageIndex = 0;
+      const regressed = globalThis.enrollmentTest.createEnrollmentCoordinator({
+        scope: harness.newScope,
+        deviceStore: {
+          readDeviceKeyMaterial: async () => ({
+            deviceId: harness.newDevice.deviceId,
+            publicKey: harness.newDevice.publicKey,
+            devicePrivateKey: harness.newDevice.devicePrivateKey,
+          }),
+        },
+        transport: globalThis.enrollmentTest.createPairingHttpTransport({
+          fetch: (url, init) => harness.worker.fetch(url, init),
+          baseUrl: location.origin,
+          getCsrfToken: () => "csrf",
+          getDeviceCredential: () => harness.newCredential,
+        }),
+        syncTransport: {
+          async pull() {
+            pageIndex += 1;
+            if (pageIndex === 1)
+              return {
+                kind: "pulled",
+                cursor: 100,
+                next_cursor: 100,
+                changes: harness.worker.changes.slice(0, 2),
+                has_more: true,
+              };
+            return {
+              kind: "pulled",
+              cursor: 50,
+              next_cursor: 50,
+              changes: [],
+              has_more: false,
+            };
+          },
+        },
+        store: harness.newStore,
+      });
+      let code = null;
+      try {
+        await regressed.activate(ceremony.pairingId);
+      } catch (error) {
+        code = error.code;
+      }
+      return {
+        code,
+        activationCalls: harness.worker.activationCalls,
+        hasEpoch: (await harness.newStore.readEpoch(harness.newScope)) !== null,
+      };
+    }),
+  );
+  assert.equal(result.code, "decrypt_failed");
+  assert.equal(result.activationCalls, 0);
+  assert.equal(result.hasEpoch, false);
+});
+
+test("every changed pinned SAS field and malformed peer input burns the pairing", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const scenarios = [
+        "new_key",
+        "trusted_key",
+        "trusted_device_id",
+        "document",
+        "trusted_commitment",
+        "malformed_mac",
+        "malformed_key",
+      ];
+      const outcomes = [];
+      for (const scenario of scenarios) {
+        const harness = await globalThis.enrollmentTest.makeHarness();
+        const reserved = await harness.newCoordinator.reserveAsNewDevice();
+        const pairingId = reserved.pairingId;
+        await harness.trustedCoordinator.joinAsTrustedDevice(pairingId);
+        const pairing = harness.worker.pairings.get(pairingId);
+        if (scenario === "malformed_mac") {
+          await harness.newCoordinator.readSas(pairingId);
+          await harness.trustedCoordinator.readSas(pairingId);
+          pairing.trusted_reveal_mac = "AAAA";
+        } else {
+          await harness.newCoordinator.readSas(pairingId);
+          if (scenario === "new_key")
+            harness.worker.devices.get(harness.newDevice.deviceId).publicKey =
+              harness.worker.devices.get(
+                harness.worker.pairings.get(pairingId).trusted_device_id,
+              ).publicKey;
+          if (scenario === "trusted_key")
+            harness.worker.devices.get(pairing.trusted_device_id).publicKey =
+              harness.worker.devices.get(harness.newDevice.deviceId).publicKey;
+          if (scenario === "trusted_device_id")
+            pairing.trusted_device_id = harness.newDevice.deviceId;
+          if (scenario === "document")
+            pairing.document_id = "22222222-2222-4222-8222-222222222222";
+          if (scenario === "trusted_commitment")
+            pairing.trusted_commitment = globalThis.enrollmentTest.b64(
+              globalThis.enrollmentTest.random(32),
+            );
+          if (scenario === "malformed_key")
+            harness.worker.devices.get(pairing.trusted_device_id).publicKey = {
+              crv: "P-256",
+              x: "A",
+              y: "B",
+            };
+        }
+        let code = null;
+        try {
+          await harness.newCoordinator.readSas(pairingId);
+        } catch (error) {
+          code = error.code;
+        }
+        outcomes.push({
+          scenario,
+          code,
+          state: harness.worker.pairings.get(pairingId).state,
+          reason: harness.worker.pairings.get(pairingId).cancel_reason,
+          pin: await harness.newStore.readPairingPin(harness.newScope),
+        });
+      }
+      return outcomes;
+    }),
+  );
+  for (const outcome of result) {
+    assert.equal(outcome.code, "sas_mismatch", outcome.scenario);
+    assert.equal(outcome.state, "failed", outcome.scenario);
+    assert.equal(outcome.reason, "sas_mismatch", outcome.scenario);
+    assert.equal(outcome.pin, null, outcome.scenario);
+  }
+});
+
+test("a transition whose source roster is separately valid but disagrees with the closing epoch fails", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness({
+        rotated: true,
+      });
+      const ceremony = await globalThis.enrollmentTest.approveCeremony(harness);
+      await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+      const changed = {
+        ...harness.worker.snapshots.get(ceremony.pairingId).manifest
+          .base_transition,
+        roster_hash_from: globalThis.enrollmentTest.b64(
+          globalThis.enrollmentTest.random(32),
+        ),
+      };
+      const canonical = globalThis.enrollmentTest.encodeEpochTransition({
+        document_id: changed.document_id,
+        from_key_version: changed.from_key_version,
+        to_key_version: changed.to_key_version,
+        rotation_id: changed.rotation_id,
+        roster_hash_from: changed.roster_hash_from,
+        roster_hash_to: changed.roster_hash_to,
+        successor_key_commitment: changed.successor_key_commitment,
+      });
+      const sign = async (key) =>
+        globalThis.enrollmentTest.b64(
+          new Uint8Array(await crypto.subtle.sign("HMAC", key, canonical)),
+        );
+      changed.mac_from = await sign(harness.one.epoch.membershipKey);
+      changed.mac_to = await sign(harness.two.second.membershipKey);
+      await globalThis.enrollmentTest.resignSnapshot(
+        harness,
+        ceremony.pairingId,
+        (manifest) => {
+          manifest.base_transition = changed;
+        },
+      );
+      let code = null;
+      try {
+        await harness.newCoordinator.activate(ceremony.pairingId);
+      } catch (error) {
+        code = error.code;
+      }
+      return {
+        code,
+        activationCalls: harness.worker.activationCalls,
+        hasEpoch: (await harness.newStore.readEpoch(harness.newScope)) !== null,
+      };
+    }),
+  );
+  assert.equal(result.code, "transition_unverified");
+  assert.equal(result.activationCalls, 0);
+  assert.equal(result.hasEpoch, false);
+});
+
+test("retained epoch recovery reads the real scoped IndexedDB wrap when the response omits it", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness({
+        rotated: true,
+      });
+      const ceremony = await globalThis.enrollmentTest.runCeremony(harness);
+      await harness.newCoordinator.confirmCompared(ceremony.pairingId);
+      await harness.trustedCoordinator.confirmCompared(ceremony.pairingId);
+      harness.worker.ownWraps.set(harness.trusted.deviceId, [
+        harness.one.epoch.wrap,
+      ]);
+      const approved = await harness.trustedCoordinator.approveAsTrusted(
+        ceremony.pairingId,
+      );
+      await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+      const activated = await harness.newCoordinator.activate(
+        ceremony.pairingId,
+      );
+      return {
+        approved: approved.status,
+        activated,
+        wrapOne: await harness.newStore.readWrap(harness.newScope, 1),
+        wrapTwo: await harness.newStore.readWrap(harness.newScope, 2),
+      };
+    }),
+  );
+  assert.equal(result.approved, "approved");
+  assert.equal(result.activated.keyVersion, 2);
+  assert.equal(result.wrapOne.wrap.key_version, 1);
+  assert.equal(result.wrapTwo.wrap.key_version, 2);
+});
+
+test("a stale-base activation cancels the pairing so a fresh reservation succeeds", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const ceremony = await globalThis.enrollmentTest.approveCeremony(harness);
+      await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+      harness.worker.conflictActivationOnce = true;
+      let code = null;
+      try {
+        await harness.newCoordinator.activate(ceremony.pairingId);
+      } catch (error) {
+        code = error.code;
+      }
+      const canceled = harness.worker.pairings.get(ceremony.pairingId);
+      const reserved = await harness.newCoordinator.reserveAsNewDevice();
+      return {
+        code,
+        canceledState: canceled.state,
+        canceledReason: canceled.cancel_reason,
+        reservedRound: reserved.round,
+        reservedPairing: reserved.pairingId,
+      };
+    }),
+  );
+  assert.equal(result.code, "key_state_conflict");
+  assert.equal(result.canceledState, "canceled");
+  assert.equal(result.canceledReason, "user_cancel");
+  assert.equal(result.reservedRound, 1);
+  assert.match(result.reservedPairing, /^[A-Za-z0-9_-]{22}$/u);
+});
+
+test("a cold coordinator sweep deletes an expired pin and staged grant", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const ceremony = await globalThis.enrollmentTest.approveCeremony(harness);
+      await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+      const pin = await harness.newStore.readPairingPin(harness.newScope);
+      pin.expiresAt = Date.now() - 1;
+      await harness.newStore.writePairingPin(harness.newScope, pin);
+      const draft = await harness.newStore.readGrant(
+        harness.newScope,
+        ceremony.pairingId,
+      );
+      draft.expiresAt = Date.now() - 1;
+      await harness.newStore.writeGrant(
+        harness.newScope,
+        ceremony.pairingId,
+        draft,
+      );
+      const cold = globalThis.enrollmentTest.createEnrollmentCoordinator({
+        scope: harness.newScope,
+        deviceStore: {
+          readDeviceKeyMaterial: async () => ({
+            deviceId: harness.newDevice.deviceId,
+            publicKey: harness.newDevice.publicKey,
+            devicePrivateKey: harness.newDevice.devicePrivateKey,
+          }),
+        },
+        transport: globalThis.enrollmentTest.createPairingHttpTransport({
+          fetch: (url, init) => harness.worker.fetch(url, init),
+          baseUrl: location.origin,
+          getCsrfToken: () => "csrf",
+          getDeviceCredential: () => harness.newCredential,
+        }),
+        store: harness.newStore,
+      });
+      await cold.ready();
+      return {
+        pin: await harness.newStore.readPairingPin(harness.newScope),
+        grant: await harness.newStore.readGrant(
+          harness.newScope,
+          ceremony.pairingId,
+        ),
+      };
+    }),
+  );
+  assert.equal(result.pin, null);
+  assert.equal(result.grant, null);
+});
+
+test("a generation change during an activation response aborts before durable promotion", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const ceremony = await globalThis.enrollmentTest.approveCeremony(harness);
+      await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+      let release;
+      harness.worker.activationGate = new Promise((releaseGate) => {
+        release = releaseGate;
+      });
+      const activation = harness.newCoordinator
+        .activate(ceremony.pairingId)
+        .then(
+          () => null,
+          (error) => error.code,
+        );
+      await new Promise((done) => setTimeout(done, 50));
+      harness.newCoordinator.clear();
+      release();
+      const code = await activation;
+      return {
+        code,
+        activationCalls: harness.worker.activationCalls,
+        hasEpoch: (await harness.newStore.readEpoch(harness.newScope)) !== null,
+        deviceState: harness.worker.devices.get(harness.newDevice.deviceId)
+          .state,
+      };
+    }),
+  );
+  assert.equal(result.code, "aborted");
+  assert.equal(result.activationCalls, 1);
+  assert.equal(result.hasEpoch, false);
+  // The Worker may have committed before the local account changed; the
+  // browser must not promote its provisional handles into the stale session.
+  assert.equal(result.deviceState, "active");
+});
+
+test("an expired local pairing rolls over to a fresh reservation without touching newer state", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const first = await harness.newCoordinator.reserveAsNewDevice();
+      const pin = await harness.newStore.readPairingPin(harness.newScope);
+      pin.expiresAt = Date.now() - 1;
+      await harness.newStore.writePairingPin(harness.newScope, pin);
+      harness.worker.pairings.get(first.pairingId).expires_at = Date.now() - 1;
+      const second = await harness.newCoordinator.reserveAsNewDevice();
+      return {
+        second,
+        oldPin: await harness.newStore.readPairingPin(harness.newScope),
+        oldGrant: await harness.newStore.readGrant(
+          harness.newScope,
+          first.pairingId,
+        ),
+      };
+    }),
+  );
+  assert.notEqual(result.second.pairingId, undefined);
+  assert.equal(result.oldPin.pairingId, result.second.pairingId);
+  assert.equal(result.oldGrant, null);
+});
+
+test("a lost approval response resumes from the persisted exact request after a reload", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const ceremony = await globalThis.enrollmentTest.runCeremony(harness);
+      await harness.newCoordinator.confirmCompared(ceremony.pairingId);
+      await harness.trustedCoordinator.confirmCompared(ceremony.pairingId);
+      let release;
+      harness.worker.approveGate = new Promise((releaseGate) => {
+        release = releaseGate;
+      });
+      const first = harness.trustedCoordinator
+        .approveAsTrusted(ceremony.pairingId)
+        .then(
+          () => null,
+          (error) => error.code,
+        );
+      await new Promise((done) => setTimeout(done, 50));
+      harness.trustedCoordinator.clear();
+      release();
+      const firstCode = await first;
+      const pending = await harness.trustedStore.readApproval(
+        harness.trustedScope,
+        ceremony.pairingId,
+      );
+      const cold = globalThis.enrollmentTest.createEnrollmentCoordinator({
+        scope: harness.trustedScope,
+        deviceStore: {
+          readDeviceKeyMaterial: async () => ({
+            deviceId: harness.trusted.deviceId,
+            publicKey: harness.trusted.publicKey,
+            devicePrivateKey: harness.trusted.devicePrivateKey,
+          }),
+        },
+        transport: globalThis.enrollmentTest.createPairingHttpTransport({
+          fetch: (url, init) => harness.worker.fetch(url, init),
+          baseUrl: location.origin,
+          getCsrfToken: () => "csrf",
+          getDeviceCredential: () => harness.trustedCredential,
+        }),
+        keyState: {
+          async get() {
+            return { key_state: harness.worker.keyState };
+          },
+        },
+        store: harness.trustedStore,
+      });
+      const resumed = await cold.approveAsTrusted(ceremony.pairingId);
+      return {
+        firstCode,
+        pending,
+        resumed,
+        approvalCalls: harness.worker.approvalCalls,
+        snapshotCount: harness.worker.snapshots.size,
+        after: await harness.trustedStore.readApproval(
+          harness.trustedScope,
+          ceremony.pairingId,
+        ),
+      };
+    }),
+  );
+  assert.equal(result.firstCode, "aborted");
+  assert.notEqual(result.pending, null);
+  assert.equal(result.resumed.status, "read_back");
+  assert.equal(result.approvalCalls, 2);
+  assert.equal(result.snapshotCount, 1);
+  assert.equal(result.after, null);
+});
+
+test("a sealed prefix beyond 256 pages is fully scanned before activation", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const cutoff = 25_700;
+      const changeIds = Array.from({ length: cutoff }, (_, index) =>
+        (index + 1).toString(16).padStart(64, "0"),
+      );
+      const digest = await globalThis.enrollmentTest.sealedPrefixDigest(
+        crypto,
+        {
+          documentId: harness.newScope.documentId,
+          cutoff,
+          changeIds,
+        },
+      );
+      harness.worker.changes = changeIds.map((changeId, index) => ({
+        document_id: harness.newScope.documentId,
+        change_id: changeId,
+        server_sequence: index + 1,
+        crypto_algorithm: "none",
+        key_version: 0,
+        payload: "",
+        nonce: null,
+      }));
+      harness.worker.keyState = {
+        ...harness.worker.keyState,
+        plaintext_cutoff_seq: cutoff,
+        plaintext_prefix_digest: digest,
+      };
+      harness.worker.confirmations[0] =
+        await globalThis.enrollmentTest.sealConfirmation(crypto, {
+          confirmationKey: harness.one.epoch.confirmationKey,
+          record: {
+            ...harness.one.epoch.confirmation,
+            plaintext_cutoff_seq: cutoff,
+            plaintext_prefix_digest: digest,
+          },
+        });
+      const ceremony = await globalThis.enrollmentTest.approveCeremony(harness);
+      await harness.newCoordinator.downloadGrant(ceremony.pairingId);
+      const activated = await harness.newCoordinator.activate(
+        ceremony.pairingId,
+      );
+      return {
+        activated,
+        hasEpoch: (await harness.newStore.readEpoch(harness.newScope)) !== null,
+      };
+    }),
+  );
+  assert.equal(result.activated.state, "active");
+  assert.equal(result.hasEpoch, true);
 });

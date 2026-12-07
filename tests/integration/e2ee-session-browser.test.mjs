@@ -1117,6 +1117,51 @@ test("reports pending, revoked, and unconfirmed states distinctly", async () => 
   });
 });
 
+test("recognizes enrollment after a sealed plaintext prefix and an encrypted suffix", async () => {
+  await withPage(async (page) => {
+    const result = await page.evaluate(async () => {
+      const { deviceStore, scope } = await harness.prepareDevice();
+      const worker = harness.createFakeWorker();
+      const changeId = (5).toString(16).padStart(64, "0");
+      worker.state.rows.push({
+        document_id: scope.documentId,
+        change_id: changeId,
+        envelope_version: 1,
+        payload_encoding: "base64",
+        crypto_algorithm: "AES-256-GCM",
+        key_version: 1,
+        nonce: btoa(String.fromCharCode(...new Uint8Array(12).fill(9))),
+        aad: {
+          api_version: 1,
+          document_id: scope.documentId,
+          change_id: changeId,
+          envelope_version: 1,
+          key_version: 1,
+        },
+        payload: btoa(String.fromCharCode(...new Uint8Array(17).fill(7))),
+        server_sequence: worker.state.rows.length + 1,
+      });
+      const session = harness.createE2eeSession({
+        scope,
+        deviceStore,
+        keyState: worker.keyState,
+        transport: worker.transport,
+        deviceState: async () => "pending",
+      });
+      let code = null;
+      try {
+        await session.prepare({ syncTransport: worker.transport });
+        code = "no_error";
+      } catch (error) {
+        code = error.code;
+      }
+      return { code, initCalls: worker.state.initCalls.length };
+    });
+    assert.equal(result.code, "device_pending");
+    assert.equal(result.initCalls, 0);
+  });
+});
+
 test("persists a nonce_reuse stop so a reloaded device refuses the epoch", async () => {
   await withPage(async (page) => {
     const result = await page.evaluate(async () => {

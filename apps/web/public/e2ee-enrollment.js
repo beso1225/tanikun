@@ -64,7 +64,7 @@ const PAIRING_LOCK_PREFIX = "tanikun-e2ee-pairing:";
 const ENROLLMENT_PAGE_LIMIT = E2EE_LIMITS.maxEpochPage;
 
 export const ENROLLMENT_EXPIRY_MS = E2EE_LIMITS.pairingLifetimeMs;
-export const ENROLLMENT_MAX_PAGES = 256;
+export const ENROLLMENT_GRANT_MAX_PAGES = 256;
 
 const fail = (code, options) => {
   throw new E2eeSessionError(code, options);
@@ -500,6 +500,7 @@ async function wrapDekForDevice(
 // `retained_epoch_missing` rather than enrolling a partial set.
 export async function buildApprovalGrant({
   crypto: cryptoProvider,
+  scope,
   documentId,
   pairingId,
   round,
@@ -551,9 +552,22 @@ export async function buildApprovalGrant({
   );
   const epochs = [];
   for (let keyVersion = 1; keyVersion <= baseVersion; keyVersion += 1) {
-    let stored = await grants.readWrap(keyVersion);
-    const wrap = stored?.wrap ?? ownWraps.get(keyVersion) ?? null;
+    const stored = await grants.readWrap(scope, keyVersion);
+    const cached = stored?.wrap ?? null;
+    const wrap = cached ?? ownWraps.get(keyVersion) ?? null;
     if (!wrap) fail("retained_epoch_missing");
+    try {
+      validateKeyEnvelope(wrap);
+    } catch {
+      fail("retained_epoch_missing");
+    }
+    if (
+      wrap.document_id !== scope.documentId ||
+      wrap.key_version !== keyVersion ||
+      wrap.device_id !== trustedDevice.deviceId ||
+      wrap.recipient_device_id !== trustedDevice.deviceId
+    )
+      fail("retained_epoch_missing");
     let recovered;
     try {
       recovered = await unwrapEpochDek(cryptoProvider, {
@@ -615,6 +629,7 @@ export async function buildApprovalGrant({
       toKeys: keys,
       expectedFrom: keyVersion - 1,
       expectedTo: keyVersion,
+      expectedRosterFrom: epochRows.get(keyVersion - 1)?.roster_hash,
       toDekBytes: keys.dekBytes,
     });
   }
@@ -839,6 +854,7 @@ async function verifyTransition(
     expectedFrom,
     expectedTo,
     expectedRotationId,
+    expectedRosterFrom,
     toDekBytes,
   },
 ) {
@@ -852,7 +868,9 @@ async function verifyTransition(
     transition.from_key_version !== expectedFrom ||
     transition.to_key_version !== expectedTo ||
     (expectedRotationId !== undefined &&
-      transition.rotation_id !== expectedRotationId)
+      transition.rotation_id !== expectedRotationId) ||
+    (expectedRosterFrom !== undefined &&
+      transition.roster_hash_from !== expectedRosterFrom)
   )
     fail("transition_unverified");
   const preimage = encodeEpochTransition({
@@ -893,32 +911,60 @@ async function verifyTransition(
   return transition;
 }
 
+const ENROLLMENT_SCAN_PAGE = 100;
+
+function scanPageLimit(highWater) {
+  // The first page's cursor is the server high-water for this read-only scan.
+  // Allow the exact number of pages plus a small allowance for a concurrent
+  // growth of the high-water; a scan beyond that is not a complete proof.
+  return Math.max(2, Math.ceil((highWater ?? 0) / ENROLLMENT_SCAN_PAGE) + 2);
+}
+
 async function collectPrefix({ syncTransport, documentId, cutoff }, signal) {
   if (cutoff === 0) return [];
   const changeIds = [];
   let cursor = 0;
-  for (let page = 0; page < ENROLLMENT_MAX_PAGES; page += 1) {
+  let highWater = null;
+  let pages = 0;
+  while (changeIds.length < cutoff) {
     const result = await syncTransport.pull(documentId, {
       after: cursor,
-      limit: 100,
+      limit: ENROLLMENT_SCAN_PAGE,
       signal,
     });
     if (!isRecord(result) || !Array.isArray(result.changes))
       fail("malformed_response");
-    const next = Number.isSafeInteger(result.next_cursor)
-      ? result.next_cursor
-      : cursor;
+    if (
+      !Number.isSafeInteger(result.cursor) ||
+      !Number.isSafeInteger(result.next_cursor)
+    )
+      fail("malformed_response");
+    if (highWater === null) {
+      highWater = result.cursor;
+      if (highWater < cutoff) fail("plaintext_prefix_mismatch");
+    }
+    if (result.cursor < highWater) fail("plaintext_prefix_mismatch");
+    highWater = Math.max(highWater, result.cursor);
+    if (result.next_cursor < cursor) fail("plaintext_prefix_mismatch");
+    if (result.next_cursor === cursor && result.has_more === true)
+      fail("plaintext_prefix_mismatch");
     for (const change of result.changes) {
       const sequence = change.server_sequence;
       if (!Number.isSafeInteger(sequence)) fail("malformed_response");
-      if (sequence > cutoff) continue;
+      if (sequence > cutoff) {
+        if (change.crypto_algorithm === "none")
+          fail("plaintext_prefix_mismatch");
+        continue;
+      }
       if (sequence !== changeIds.length + 1) fail("plaintext_prefix_mismatch");
       if (change.crypto_algorithm !== "none") fail("plaintext_prefix_mismatch");
       changeIds.push(change.change_id);
     }
-    cursor = next;
-    if (changeIds.length === cutoff) return changeIds;
-    if (result.has_more !== true) break;
+    cursor = result.next_cursor;
+    pages += 1;
+    if (changeIds.length === cutoff) break;
+    if (result.has_more !== true) fail("plaintext_prefix_mismatch");
+    if (pages >= scanPageLimit(highWater)) fail("plaintext_prefix_mismatch");
   }
   if (changeIds.length !== cutoff) fail("plaintext_prefix_mismatch");
   return changeIds;
@@ -930,25 +976,45 @@ async function sampleRetainedChanges(
 ) {
   const lowest = new Map();
   let cursor = 0;
-  for (let page = 0; page < ENROLLMENT_MAX_PAGES; page += 1) {
+  let highWater = null;
+  let expected = 1;
+  let pages = 0;
+  for (;;) {
     const result = await syncTransport.pull(documentId, {
       after: cursor,
-      limit: 100,
+      limit: ENROLLMENT_SCAN_PAGE,
       signal,
     });
     if (!isRecord(result) || !Array.isArray(result.changes))
       fail("malformed_response");
+    if (
+      !Number.isSafeInteger(result.cursor) ||
+      !Number.isSafeInteger(result.next_cursor)
+    )
+      fail("malformed_response");
+    if (highWater === null) highWater = result.cursor;
+    if (result.cursor < highWater) fail("decrypt_failed");
+    highWater = Math.max(highWater, result.cursor);
+    if (result.next_cursor < cursor) fail("decrypt_failed");
+    if (result.next_cursor === cursor && result.has_more === true)
+      fail("decrypt_failed");
     for (const change of result.changes) {
-      if (change.crypto_algorithm !== "AES-256-GCM") continue;
-      if (!lowest.has(change.key_version))
+      if (change.server_sequence !== expected) fail("decrypt_failed");
+      expected += 1;
+      if (
+        change.crypto_algorithm === "AES-256-GCM" &&
+        !lowest.has(change.key_version)
+      )
         lowest.set(change.key_version, change);
     }
-    const next = Number.isSafeInteger(result.next_cursor)
-      ? result.next_cursor
-      : cursor;
-    if (next <= cursor || result.has_more !== true) break;
-    cursor = next;
+    cursor = result.next_cursor;
+    pages += 1;
+    if (result.has_more !== true) break;
+    if (pages >= scanPageLimit(highWater)) fail("decrypt_failed");
   }
+  if (expected - 1 !== highWater) fail("decrypt_failed");
+  const automerge = globalThis.Automerge;
+  if (typeof automerge?.decodeChange !== "function") fail("decrypt_failed");
   for (const [keyVersion, change] of lowest) {
     if (!epochs.includes(keyVersion)) continue;
     const keys = keysByVersion.get(keyVersion);
@@ -963,22 +1029,41 @@ async function sampleRetainedChanges(
     } catch {
       fail("decrypt_failed");
     }
-    const hexOf = async (bytes) => {
-      const hash = await sha256(cryptoProvider, bytes);
-      let encoded = "";
-      for (const byte of hash) encoded += byte.toString(16).padStart(2, "0");
-      return encoded;
-    };
-    // An Automerge change id is the SHA-256 of the change chunk after its
-    // 8-byte magic and checksum header, while a canonical plaintext fixture is
-    // hashed whole. Accepting both is still a hash-preimage check on the exact
-    // decrypted bytes.
-    const wholeHash = await hexOf(plaintext);
-    const chunkHash =
-      plaintext.length > 8 ? await hexOf(plaintext.subarray(8)) : null;
-    if (change.change_id !== wholeHash && change.change_id !== chunkHash)
+    let decoded;
+    try {
+      decoded = automerge.decodeChange(plaintext);
+    } catch {
       fail("decrypt_failed");
+    }
+    if (!decoded || decoded.hash !== change.change_id) fail("decrypt_failed");
   }
+}
+
+function sameEnvelope(left, right) {
+  return (
+    left.document_id === right.document_id &&
+    left.key_version === right.key_version &&
+    left.device_id === right.device_id &&
+    left.wrap_algorithm === right.wrap_algorithm &&
+    left.suite === right.suite &&
+    left.context === right.context &&
+    left.sender_device_id === right.sender_device_id &&
+    left.sender_public_key?.crv === right.sender_public_key.crv &&
+    left.sender_public_key?.x === right.sender_public_key.x &&
+    left.sender_public_key?.y === right.sender_public_key.y &&
+    left.recipient_device_id === right.recipient_device_id &&
+    left.recipient_public_key?.crv === right.recipient_public_key.crv &&
+    left.recipient_public_key?.x === right.recipient_public_key.x &&
+    left.recipient_public_key?.y === right.recipient_public_key.y &&
+    left.ephemeral_public_key?.crv === right.ephemeral_public_key.crv &&
+    left.ephemeral_public_key?.x === right.ephemeral_public_key.x &&
+    left.ephemeral_public_key?.y === right.ephemeral_public_key.y &&
+    left.hkdf_salt === right.hkdf_salt &&
+    left.nonce === right.nonce &&
+    left.wrapped_key === right.wrapped_key &&
+    left.pairing_id === right.pairing_id &&
+    left.sas_transcript_binding === right.sas_transcript_binding
+  );
 }
 
 async function verifyGrantProof({
@@ -1000,22 +1085,15 @@ async function verifyGrantProof({
   } catch {
     fail("grant_unverified");
   }
-  const secrets = await pairingSecrets(cryptoProvider, {
-    documentId,
-    pairingId,
-    devicePrivateKey: device.devicePrivateKey,
-    peerPublicKey: manifest.trusted_public_key,
-  });
-  const macValid = await hmacVerify(
-    cryptoProvider,
-    secrets.grantKey,
-    decodeBase64Url(grant.mac, 32, "grant.mac"),
-    encodeGrantManifest(manifest),
-  );
-  if (!macValid) fail("grant_unverified");
+  if (
+    !pins?.newDevice ||
+    !pins?.trustedDevice ||
+    !isRecord(pins.trustedDevice.publicKey)
+  )
+    fail("grant_unverified");
 
-  // Step 1 and 2: the header must match the pinned ceremony and the manifest's
-  // own base fields.
+  // Step 1 and 2: the header must match the pinned ceremony before the
+  // manifest's own trusted-key field is allowed to influence any derivation.
   if (
     manifest.document_id !== documentId ||
     manifest.pairing_id !== pairingId ||
@@ -1030,6 +1108,23 @@ async function verifyGrantProof({
     manifest.sas_transcript_binding !== pins.transcriptBinding
   )
     fail("grant_unverified");
+
+  // The grant key comes from the locally pinned trusted static key, not the
+  // relay-supplied manifest field that was just compared with it.
+  const secrets = await pairingSecrets(cryptoProvider, {
+    documentId,
+    pairingId,
+    devicePrivateKey: device.devicePrivateKey,
+    peerPublicKey: pins.trustedDevice.publicKey,
+  });
+  const macValid = await hmacVerify(
+    cryptoProvider,
+    secrets.grantKey,
+    decodeBase64Url(grant.mac, 32, "grant.mac"),
+    encodeGrantManifest(manifest),
+  );
+  if (!macValid) fail("grant_unverified");
+
   const baseVersion = manifest.base_key_version;
   if (
     manifest.base_key_version !== keyMaterial.base.key_version ||
@@ -1039,37 +1134,67 @@ async function verifyGrantProof({
   )
     fail("grant_unverified");
 
-  // Step 3: every wrap is ours, bound to this document, epoch, pairing, and SAS
-  // value, and unwraps into a provisional handle. Nothing may append yet.
+  // Step 3: rebuild every full envelope from the MAC-authenticated manifest
+  // header and ordered wrap entries. A redundant wire array is only accepted
+  // when it is byte-for-byte equivalent; it is never the source of an unwrap.
   if (manifest.wraps.length !== baseVersion) fail("grant_unverified");
-  const wraps = new Map();
-  for (const entry of keyMaterial.wraps) {
-    if (!wraps.has(entry.key_version)) wraps.set(entry.key_version, entry);
-  }
-  if (wraps.size !== baseVersion) fail("grant_unverified");
-  const keysByVersion = new Map();
-  const dekByVersion = new Map();
-  for (let keyVersion = 1; keyVersion <= baseVersion; keyVersion += 1) {
-    const wrap = wraps.get(keyVersion);
-    if (!wrap) fail("grant_unverified");
+  const authenticatedWraps = new Map();
+  for (let index = 0; index < manifest.wraps.length; index += 1) {
+    const entry = manifest.wraps[index];
+    if (entry.key_version !== index + 1) fail("grant_unverified");
+    const wrap = {
+      document_id: documentId,
+      key_version: entry.key_version,
+      device_id: device.deviceId,
+      wrap_algorithm: "AES-256-GCM",
+      suite: "P-256/HKDF-SHA-256/AES-256-GCM",
+      context: "enrollment",
+      sender_device_id: manifest.trusted_device_id,
+      sender_public_key: manifest.trusted_public_key,
+      recipient_device_id: device.deviceId,
+      recipient_public_key: manifest.new_public_key,
+      ephemeral_public_key: entry.ephemeral_public_key,
+      hkdf_salt: entry.hkdf_salt,
+      nonce: entry.nonce,
+      wrapped_key: entry.wrapped_key,
+      pairing_id: pairingId,
+      sas_transcript_binding: manifest.sas_transcript_binding,
+    };
     try {
       validateKeyEnvelope(wrap);
     } catch {
       fail("grant_unverified");
     }
     if (
-      wrap.document_id !== documentId ||
-      wrap.key_version !== keyVersion ||
-      wrap.device_id !== device.deviceId ||
-      wrap.context !== "enrollment" ||
-      wrap.sender_device_id !== manifest.trusted_device_id ||
-      wrap.recipient_device_id !== device.deviceId ||
       wrap.recipient_public_key.x !== device.publicKey.x ||
       wrap.recipient_public_key.y !== device.publicKey.y ||
-      wrap.pairing_id !== pairingId ||
-      wrap.sas_transcript_binding !== manifest.sas_transcript_binding
+      wrap.sender_public_key.x !== pins.trustedDevice.publicKey.x ||
+      wrap.sender_public_key.y !== pins.trustedDevice.publicKey.y
     )
       fail("grant_unverified");
+    authenticatedWraps.set(entry.key_version, wrap);
+  }
+  if (keyMaterial.wraps !== undefined) {
+    if (!Array.isArray(keyMaterial.wraps)) fail("grant_unverified");
+    const supplied = new Map();
+    for (const candidate of keyMaterial.wraps) {
+      if (!isRecord(candidate) || !Number.isSafeInteger(candidate.key_version))
+        fail("grant_unverified");
+      if (supplied.has(candidate.key_version)) fail("grant_unverified");
+      supplied.set(candidate.key_version, candidate);
+    }
+    if (supplied.size !== baseVersion) fail("grant_unverified");
+    for (const [keyVersion, candidate] of supplied) {
+      const expected = authenticatedWraps.get(keyVersion);
+      if (!expected || !sameEnvelope(candidate, expected))
+        fail("grant_unverified");
+    }
+  }
+  const keysByVersion = new Map();
+  const dekByVersion = new Map();
+  for (let keyVersion = 1; keyVersion <= baseVersion; keyVersion += 1) {
+    const wrap = authenticatedWraps.get(keyVersion);
+    if (!wrap) fail("grant_unverified");
     let recovered;
     try {
       recovered = await unwrapEpochDek(cryptoProvider, {
@@ -1241,10 +1366,18 @@ async function verifyGrantProof({
         toKeys: keys,
         expectedFrom: keyVersion - 1,
         expectedTo: keyVersion,
+        expectedRosterFrom: historical.get(keyVersion - 1)?.roster_hash,
         toDekBytes: dekByVersion.get(keyVersion),
       });
     }
   }
+
+  if (
+    baseVersion > 1 &&
+    manifest.base_transition.roster_hash_from !==
+      historical.get(baseVersion - 1)?.roster_hash
+  )
+    fail("transition_unverified");
 
   // Step 8: the sealed prefix from the authenticated base values.
   const prefix = await collectPrefix(
@@ -1291,7 +1424,7 @@ async function verifyGrantProof({
     keyVersion: baseVersion,
     keys: keysByVersion.get(baseVersion),
     keysByVersion,
-    wraps,
+    wraps: authenticatedWraps,
     rosterHash: manifest.proposed_roster_hash,
     cutoff,
     digest,
@@ -1303,6 +1436,12 @@ async function verifyGrantProof({
 // ---------------------------------------------------------------------------
 // Coordinator
 // ---------------------------------------------------------------------------
+
+function samePublicKey(left, right) {
+  return (
+    left?.crv === right?.crv && left?.x === right?.x && left?.y === right?.y
+  );
+}
 
 export function createEnrollmentCoordinator({
   scope: scopeInput,
@@ -1316,6 +1455,7 @@ export function createEnrollmentCoordinator({
   fence = null,
   requestRecentAuth = null,
   locks = globalThis.navigator?.locks,
+  authLock = "tanikun-auth-v1",
   now = Date.now,
   store: providedStore = null,
 } = {}) {
@@ -1328,14 +1468,36 @@ export function createEnrollmentCoordinator({
     createE2eeStore({ indexedDB, crypto: cryptoProvider, now });
   let active = null;
   let generation = 0;
+  const readyPromise = sweepExpired();
+  const expiryTimer =
+    typeof globalThis.setInterval === "function"
+      ? globalThis.setInterval(() => {
+          void sweepExpired();
+        }, 30_000)
+      : null;
+
+  async function sweepExpired() {
+    const pin = await readPin();
+    if (pin && pin.expiresAt <= now()) {
+      await clearCeremony(pin.pairingId, pin.round);
+      return;
+    }
+    if (pin) {
+      const draft = await grants.readGrant(scope, pin.pairingId);
+      if (draft && draft.expiresAt <= now())
+        await clearCeremony(pin.pairingId, pin.round);
+    }
+  }
 
   async function recheck() {
     if (verifySession) await verifySession();
     if (fence) await fence();
   }
 
-  async function withPairingLock(suffix, operation) {
+  async function withDeviceLock(operation) {
+    const material = await deviceMaterial();
     const run = async () => {
+      await readyPromise;
       const current = generation;
       await recheck();
       if (current !== generation) fail("aborted");
@@ -1343,10 +1505,21 @@ export function createEnrollmentCoordinator({
     };
     if (locks?.request)
       return locks.request(
-        lockName(PAIRING_LOCK_PREFIX, scope, suffix),
+        lockName(PAIRING_LOCK_PREFIX, scope, `:${material.deviceId}`),
         { mode: "exclusive" },
         run,
       );
+    return run();
+  }
+
+  async function withDurableFence(currentGeneration, operation) {
+    const run = async () => {
+      if (fence) await fence();
+      if (currentGeneration !== generation) fail("aborted");
+      return operation();
+    };
+    if (locks?.request)
+      return locks.request(authLock, { mode: "exclusive" }, run);
     return run();
   }
 
@@ -1360,15 +1533,21 @@ export function createEnrollmentCoordinator({
     return grants.readPairingPin(scope);
   }
 
-  async function clearCeremony(pairingId) {
+  async function clearCeremony(pairingId, round = null) {
+    const pin = await readPin();
+    if (pin && pin.pairingId !== pairingId) return;
+    if (pin && round !== null && pin.round !== round) return;
     await grants.clearPairingPin(scope);
-    if (pairingId) await grants.clearGrant(scope, pairingId);
+    if (pairingId) {
+      await grants.clearGrant(scope, pairingId);
+      await grants.clearApproval(scope, pairingId);
+    }
   }
 
-  function assertLivePin(pin) {
+  async function assertLivePin(pin) {
     if (!pin) fail("pairing_expired");
     if (pin.expiresAt <= now()) {
-      void clearCeremony(pin.pairingId);
+      await clearCeremony(pin.pairingId, pin.round);
       fail("pairing_expired");
     }
   }
@@ -1392,6 +1571,53 @@ export function createEnrollmentCoordinator({
     if (status.pairing.round !== pin.round)
       return { reset: null, status, stale: true };
     return { reset: null, status };
+  }
+
+  // Every status response is compared with the pinned tuple before any reveal
+  // or display value is trusted. The peer device identifier is re-derived from
+  // the advertised key for both roles.
+  async function statusMatchesPins(pin, response, device) {
+    const status = response?.pairing;
+    if (
+      !isRecord(status) ||
+      status.document_id !== scope.documentId ||
+      status.round !== pin.round ||
+      status.new_device_id !== pin.newDevice.deviceId
+    )
+      return false;
+    const newKey = response.new_device?.public_key;
+    if (!isRecord(newKey) || !samePublicKey(newKey, pin.newDevice.publicKey))
+      return false;
+    if ((await deriveDeviceId(cryptoProvider, newKey)) !== status.new_device_id)
+      return false;
+    if (
+      status.new_commitment !== null &&
+      status.new_commitment !== pin.newDevice.commitment
+    )
+      return false;
+    if (pin.role === "trusted") {
+      if (
+        status.trusted_device_id !== pin.trustedDevice.deviceId ||
+        status.trusted_commitment !== pin.trustedDevice.commitment
+      )
+        return false;
+      const ownKey = response.trusted_device?.public_key;
+      return isRecord(ownKey) && samePublicKey(ownKey, device.publicKey);
+    }
+    if (status.trusted_device_id === null) return true;
+    const trustedKey = response.trusted_device?.public_key;
+    if (
+      !isRecord(trustedKey) ||
+      (await deriveDeviceId(cryptoProvider, trustedKey)) !==
+        status.trusted_device_id
+    )
+      return false;
+    if (!pin.trustedDevice) return true;
+    return (
+      status.trusted_device_id === pin.trustedDevice.deviceId &&
+      samePublicKey(trustedKey, pin.trustedDevice.publicKey) &&
+      status.trusted_commitment === pin.trustedDevice.commitment
+    );
   }
 
   async function burnSasMismatch(pairingId, pin) {
@@ -1434,6 +1660,44 @@ export function createEnrollmentCoordinator({
     return expected;
   }
 
+  async function burnGrantFailure(pairingId, pin, reason = "grant_unverified") {
+    try {
+      if (pin)
+        await transport.cancel(scope.documentId, pairingId, {
+          expected_round: pin.round,
+          reason,
+        });
+    } catch {
+      // The pairing may already be terminal; local state still goes.
+    }
+    await clearCeremony(pairingId, pin?.round);
+  }
+
+  async function settleApprovalError(error, pin) {
+    const ambiguous =
+      error?.status === 0 ||
+      error?.status >= 500 ||
+      error?.code === "timeout" ||
+      error?.code === "network" ||
+      error?.code === "malformed_response" ||
+      error?.code === "rate_limited" ||
+      error?.code === "unauthorized" ||
+      error?.code === "recent_auth_required" ||
+      error?.code === "device_session_invalid";
+    if (ambiguous) return error;
+    if (error?.code === "key_state_conflict") {
+      await burnGrantFailure(pin.pairingId, pin, "user_cancel");
+    } else if (
+      error?.code === "pairing_expired" ||
+      error?.code === "pairing_replayed"
+    ) {
+      await clearCeremony(pin.pairingId, pin.round);
+    } else {
+      await burnGrantFailure(pin.pairingId, pin, "grant_unverified");
+    }
+    return error;
+  }
+
   async function revealOwn({ pin, device, peer }) {
     const secrets = await pairingSecrets(cryptoProvider, {
       documentId: scope.documentId,
@@ -1464,7 +1728,7 @@ export function createEnrollmentCoordinator({
     async reserveAsNewDevice(signal) {
       if (signal?.aborted) fail("aborted");
       const device = await deviceMaterial();
-      return withPairingLock(`reserve:${device.deviceId}`, async () => {
+      return withDeviceLock(async () => {
         const existing = await readPin();
         if (existing) {
           if (existing.expiresAt > now()) fail("pairing_replayed");
@@ -1533,7 +1797,7 @@ export function createEnrollmentCoordinator({
     // commitments; the previous round's gate can never unlock the new one.
     async continueRoundAsNewDevice(pairingId) {
       const device = await deviceMaterial();
-      return withPairingLock(pairingId, async () => {
+      return withDeviceLock(async () => {
         const response = await pairingStatus(pairingId);
         const status = response.pairing;
         if (status.state === "failed_attempts") fail("attempts_exceeded");
@@ -1583,16 +1847,22 @@ export function createEnrollmentCoordinator({
 
     async joinAsTrustedDevice(pairingId, { rejectId = null } = {}) {
       const device = await deviceMaterial();
-      return withPairingLock(pairingId, async () => {
+      return withDeviceLock(async () => {
         const response = await pairingStatus(pairingId);
         const status = response.pairing;
-        const newDevicePublicKey = response.new_device?.public_key;
-        if (!isRecord(newDevicePublicKey))
+        if (status.document_id !== scope.documentId)
           await burnSasMismatch(pairingId, { round: status.round });
-        if (
-          (await deriveDeviceId(cryptoProvider, newDevicePublicKey)) !==
-          status.new_device_id
-        )
+        const newDevicePublicKey = response.new_device?.public_key;
+        let validNewDevice = false;
+        try {
+          validNewDevice =
+            isRecord(newDevicePublicKey) &&
+            (await deriveDeviceId(cryptoProvider, newDevicePublicKey)) ===
+              status.new_device_id;
+        } catch {
+          validNewDevice = false;
+        }
+        if (!validNewDevice)
           await burnSasMismatch(pairingId, { round: status.round });
         if (status.new_commitment === null) fail("malformed_request");
         if (
@@ -1670,11 +1940,21 @@ export function createEnrollmentCoordinator({
         }
         await grants.writePairingPin(scope, pin);
         const after = await pairingStatus(pairingId);
+        let matches = false;
+        try {
+          matches = await statusMatchesPins(pin, after, device);
+        } catch {
+          matches = false;
+        }
+        if (!matches) await burnSasMismatch(pairingId, pin);
         if (
           after.pairing.state === "trusted_committed" &&
           after.pairing.new_nonce !== null &&
           after.pairing.new_reveal_mac !== null
         ) {
+          // The local transcript uses this device's own committed nonce; only
+          // the peer value comes from the relay.
+          pin.trustedDevice.confirmNonce = pin.ownNonce;
           pin.newDevice.confirmNonce = after.pairing.new_nonce;
           const secrets = await pairingSecrets(cryptoProvider, {
             documentId: scope.documentId,
@@ -1702,13 +1982,13 @@ export function createEnrollmentCoordinator({
 
     async readSas(pairingId) {
       const device = await deviceMaterial();
-      return withPairingLock(pairingId, async () => {
+      return withDeviceLock(async () => {
         let pin = await readPin();
         if (!pin || pin.pairingId !== pairingId) {
           pin = null;
           fail("pairing_expired");
         }
-        assertLivePin(pin);
+        await assertLivePin(pin);
         const observed = await resolveRound(pairingId, pin);
         if (observed.reset) return { kind: "reset", reset: observed.reset };
         if (observed.stale) fail("pairing_round_stale");
@@ -1724,6 +2004,13 @@ export function createEnrollmentCoordinator({
           if (status.state === "expired") fail("pairing_expired");
           fail("pairing_replayed");
         }
+        let matches = false;
+        try {
+          matches = await statusMatchesPins(pin, observed.status, device);
+        } catch {
+          matches = false;
+        }
+        if (!matches) await burnSasMismatch(pairingId, pin);
         if (
           pin.role === "new" &&
           status.trusted_commitment !== null &&
@@ -1778,8 +2065,13 @@ export function createEnrollmentCoordinator({
           status.trusted_reveal_mac === null
         )
           return { kind: "waiting" };
-        pin.newDevice.confirmNonce = status.new_nonce;
-        pin.trustedDevice.confirmNonce = status.trusted_nonce;
+        if (pin.role === "new") {
+          pin.newDevice.confirmNonce = pin.ownNonce;
+          pin.trustedDevice.confirmNonce = status.trusted_nonce;
+        } else {
+          pin.trustedDevice.confirmNonce = pin.ownNonce;
+          pin.newDevice.confirmNonce = status.new_nonce;
+        }
         const peer = pin.role === "new" ? pin.trustedDevice : pin.newDevice;
         try {
           await verifyPeerCommitment(
@@ -1796,30 +2088,36 @@ export function createEnrollmentCoordinator({
         } catch {
           await burnSasMismatch(pairingId, pin);
         }
-        const secrets = await pairingSecrets(cryptoProvider, {
-          documentId: scope.documentId,
-          pairingId,
-          devicePrivateKey: device.devicePrivateKey,
-          peerPublicKey: peer.publicKey,
-        });
+        let secrets;
+        let peerValid = false;
         const peerRole = pin.role === "new" ? "trusted" : "new";
         const peerMac =
           peerRole === "new"
             ? status.new_reveal_mac
             : status.trusted_reveal_mac;
-        const peerValid = await hmacVerify(
-          cryptoProvider,
-          secrets.sasKey,
-          decodeBase64Url(peerMac, 32, "reveal_mac"),
-          encodeSasReveal({
-            document_id: scope.documentId,
-            pairing_id: pairingId,
-            role: peerRole,
-            device_id: peer.deviceId,
-            nonce: peer.confirmNonce,
-          }),
-        );
-        if (!peerValid) await burnSasMismatch(pairingId, pin);
+        try {
+          secrets = await pairingSecrets(cryptoProvider, {
+            documentId: scope.documentId,
+            pairingId,
+            devicePrivateKey: device.devicePrivateKey,
+            peerPublicKey: peer.publicKey,
+          });
+          peerValid = await hmacVerify(
+            cryptoProvider,
+            secrets.sasKey,
+            decodeBase64Url(peerMac, 32, "reveal_mac"),
+            encodeSasReveal({
+              document_id: scope.documentId,
+              pairing_id: pairingId,
+              role: peerRole,
+              device_id: peer.deviceId,
+              nonce: peer.confirmNonce,
+            }),
+          );
+        } catch {
+          peerValid = false;
+        }
+        if (!peerValid || !secrets) await burnSasMismatch(pairingId, pin);
         const transcript = transcriptRecord({
           documentId: scope.documentId,
           pairingId,
@@ -1855,11 +2153,20 @@ export function createEnrollmentCoordinator({
     },
 
     async confirmCompared(pairingId) {
-      return withPairingLock(pairingId, async () => {
+      const device = await deviceMaterial();
+      return withDeviceLock(async () => {
         const pin = await readPin();
         if (!pin || pin.pairingId !== pairingId) fail("pairing_expired");
-        assertLivePin(pin);
+        await assertLivePin(pin);
         if (!pin.transcriptBinding) fail("malformed_request");
+        const response = await pairingStatus(pairingId);
+        let matches = false;
+        try {
+          matches = await statusMatchesPins(pin, response, device);
+        } catch {
+          matches = false;
+        }
+        if (!matches) await burnSasMismatch(pairingId, pin);
         pin.localConfirmed = true;
         pin.consent = {
           pairing_id: pairingId,
@@ -1877,9 +2184,10 @@ export function createEnrollmentCoordinator({
     },
 
     async observeReset(pairingId) {
-      return withPairingLock(pairingId, async () => {
+      return withDeviceLock(async () => {
         const pin = await readPin();
         if (!pin || pin.pairingId !== pairingId) return { reset: null };
+        await assertLivePin(pin);
         const observed = await resolveRound(pairingId, pin);
         const state = observed.status?.pairing?.state;
         if (
@@ -1898,11 +2206,11 @@ export function createEnrollmentCoordinator({
 
     async rejectAsTrusted(pairingId, { rejectId = null } = {}) {
       const device = await deviceMaterial();
-      return withPairingLock(pairingId, async () => {
+      return withDeviceLock(async () => {
         const pin = await readPin();
         if (!pin || pin.pairingId !== pairingId || pin.role !== "trusted")
           fail("pairing_expired");
-        assertLivePin(pin);
+        await assertLivePin(pin);
         const id = rejectId ?? encodeBase64Url(randomBytes(cryptoProvider, 16));
         const response = await transport.reject(scope.documentId, pairingId, {
           expected_round: pin.round,
@@ -1918,7 +2226,7 @@ export function createEnrollmentCoordinator({
     },
 
     async cancel(pairingId, reason = "user_cancel") {
-      return withPairingLock(pairingId, async () => {
+      return withDeviceLock(async () => {
         const pin = await readPin();
         if (!pin || pin.pairingId !== pairingId) fail("pairing_expired");
         const response = await transport.cancel(scope.documentId, pairingId, {
@@ -1931,10 +2239,10 @@ export function createEnrollmentCoordinator({
     },
 
     async downloadGrant(pairingId) {
-      return withPairingLock(pairingId, async () => {
+      return withDeviceLock(async () => {
         let pin = await readPin();
         if (!pin || pin.pairingId !== pairingId) fail("pairing_expired");
-        assertLivePin(pin);
+        await assertLivePin(pin);
         if (pin.role !== "new") fail("malformed_request");
         const collected = {
           epochs: [],
@@ -1946,15 +2254,15 @@ export function createEnrollmentCoordinator({
         let base = null;
         let wraps = null;
         let after = 0;
-        for (let page = 0; page < ENROLLMENT_MAX_PAGES; page += 1) {
+        for (let page = 0; page < ENROLLMENT_GRANT_MAX_PAGES; page += 1) {
           const body = await transport.keyMaterial(
             scope.documentId,
             pairingId,
             `?after=${after}&limit=${ENROLLMENT_PAGE_LIMIT}`,
           );
-          if (!isRecord(body) || !isRecord(body.grant))
-            fail("malformed_response");
+          if (!isRecord(body)) fail("malformed_response");
           if (grant === null) {
+            if (!isRecord(body.grant)) fail("malformed_response");
             grant = body.grant;
             base = body.base;
             wraps = Array.isArray(body.wraps) ? body.wraps : null;
@@ -1987,7 +2295,10 @@ export function createEnrollmentCoordinator({
           decodeBase64Url(grant.mac, 32, "grant.mac"),
           encodeGrantManifest(grant.manifest),
         );
-        if (!valid) fail("grant_unverified");
+        if (!valid) {
+          await burnGrantFailure(pairingId, pin, "grant_unverified");
+          fail("grant_unverified");
+        }
         const draft = {
           version: RECORD_VERSION,
           pairingId,
@@ -2009,71 +2320,117 @@ export function createEnrollmentCoordinator({
 
     async approveAsTrusted(pairingId, signal) {
       const device = await deviceMaterial();
-      return withPairingLock(pairingId, async (currentGeneration) => {
+      return withDeviceLock(async (currentGeneration) => {
         const pin = await readPin();
         if (!pin || pin.pairingId !== pairingId || pin.role !== "trusted")
           fail("pairing_expired");
-        assertLivePin(pin);
+        await assertLivePin(pin);
         if (!pin.localConfirmed || !pin.transcriptBinding)
           fail("malformed_request");
         if (!keyState) fail("invalid_key_state_transport");
         const observed = await resolveRound(pairingId, pin);
         if (observed.reset) fail("pairing_round_stale");
         if (observed.stale) fail("pairing_round_stale");
-        if (observed.status.pairing.state !== "revealed")
+        const state = observed.status.pairing.state;
+        if (state !== "revealed" && state !== "approved")
           fail("malformed_request");
         await recheck();
         if (currentGeneration !== generation) fail("aborted");
-        const response = await keyState.get(scope.documentId, { signal });
+
+        // Reuse the exact request across a lost response and across reload. It
+        // is persisted before the first POST and cleared only on a confirmed
+        // terminal outcome.
+        let pending = await grants.readApproval(scope, pairingId);
+        if (pending && pending.round !== pin.round) pending = null;
+        let request;
+        if (pending) {
+          request = {
+            grantId: pending.grantId,
+            grant: { manifest: pending.manifest, mac: pending.mac },
+          };
+        } else {
+          const response = await keyState.get(scope.documentId, { signal });
+          await recheck();
+          if (currentGeneration !== generation) fail("aborted");
+          if (!isRecord(response?.key_state)) fail("malformed_response");
+          try {
+            validateKeyState(response.key_state);
+          } catch {
+            fail("malformed_response");
+          }
+          if (response.key_state.write_paused) fail("write_paused");
+          const built = await buildApprovalGrant({
+            crypto: cryptoProvider,
+            scope,
+            documentId: scope.documentId,
+            pairingId,
+            round: pin.round,
+            sasBinding: pin.transcriptBinding,
+            trustedDevice: device,
+            newDevice: pin.newDevice,
+            keyState: response,
+            grants,
+          });
+          request = { grantId: built.grantId, grant: built.grant };
+          pending = {
+            version: RECORD_VERSION,
+            pairingId,
+            round: pin.round,
+            grantId: built.grantId,
+            manifest: built.grant.manifest,
+            mac: built.grant.mac,
+            createdAt: now(),
+          };
+          await grants.writeApproval(scope, pairingId, pending);
+        }
+
+        const beforePost = async () => {
+          await recheck();
+          if (currentGeneration !== generation) fail("aborted");
+          if (pin.expiresAt <= now()) {
+            await burnGrantFailure(pairingId, pin, "user_cancel");
+            fail("pairing_expired");
+          }
+        };
+        let result;
+        let steppedUp = false;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          await beforePost();
+          try {
+            result = await transport.approve(scope.documentId, pairingId, {
+              expected_round: pin.round,
+              grant_id: request.grantId,
+              grant: request.grant,
+            });
+            break;
+          } catch (error) {
+            if (
+              error?.code === "recent_auth_required" &&
+              typeof requestRecentAuth === "function" &&
+              !steppedUp
+            ) {
+              steppedUp = true;
+              await requestRecentAuth();
+              continue;
+            }
+            const ambiguous =
+              error?.status === 0 ||
+              error?.status >= 500 ||
+              error?.code === "timeout" ||
+              error?.code === "network" ||
+              error?.code === "malformed_response";
+            if (ambiguous && attempt < 2) continue;
+            throw await settleApprovalError(error, pin);
+          }
+        }
+        if (!result) fail("malformed_response");
         await recheck();
         if (currentGeneration !== generation) fail("aborted");
-        if (!isRecord(response?.key_state)) fail("malformed_response");
-        try {
-          validateKeyState(response.key_state);
-        } catch {
-          fail("malformed_response");
-        }
-        if (response.key_state.write_paused) fail("write_paused");
-        const grant = await buildApprovalGrant({
-          crypto: cryptoProvider,
-          documentId: scope.documentId,
-          pairingId,
-          round: pin.round,
-          sasBinding: pin.transcriptBinding,
-          trustedDevice: device,
-          newDevice: pin.newDevice,
-          keyState: response,
-          grants,
-          now,
-        });
-        let result;
-        try {
-          result = await transport.approve(scope.documentId, pairingId, {
-            expected_round: pin.round,
-            grant_id: grant.grantId,
-            grant: grant.grant,
-          });
-        } catch (error) {
-          // The route owns the recent-auth window. A caller that can step up
-          // performs the ceremony once and retries the identical approval; the
-          // share is debited only by the successful attempt.
-          if (
-            error?.code !== "recent_auth_required" ||
-            typeof requestRecentAuth !== "function"
-          )
-            throw error;
-          await requestRecentAuth();
-          await recheck();
-          result = await transport.approve(scope.documentId, pairingId, {
-            expected_round: pin.round,
-            grant_id: grant.grantId,
-            grant: grant.grant,
-          });
-        }
-        await clearCeremony(pairingId);
+        await grants.clearApproval(scope, pairingId);
+        await clearCeremony(pairingId, pin.round);
         return {
           status: result.status,
-          grantId: grant.grantId,
+          grantId: request.grantId,
           pairingId,
           round: pin.round,
         };
@@ -2082,10 +2439,10 @@ export function createEnrollmentCoordinator({
 
     async activate(pairingId, signal) {
       const device = await deviceMaterial();
-      return withPairingLock(pairingId, async () => {
+      return withDeviceLock(async (currentGeneration) => {
         const pin = await readPin();
         if (!pin || pin.pairingId !== pairingId) fail("pairing_expired");
-        assertLivePin(pin);
+        await assertLivePin(pin);
         if (pin.role !== "new") fail("malformed_request");
         const draft = await grants.readGrant(scope, pairingId);
         if (!draft) fail("malformed_request");
@@ -2129,12 +2486,18 @@ export function createEnrollmentCoordinator({
             "decrypt_failed",
             "plaintext_prefix_mismatch",
           ]);
-          if (definitive.has(error?.code)) await clearCeremony(pairingId);
+          if (definitive.has(error?.code))
+            await burnGrantFailure(pairingId, pin, "grant_unverified");
           throw error;
         }
-        await recheck();
         let response;
         for (let attempt = 0; attempt < 2; attempt += 1) {
+          await recheck();
+          if (currentGeneration !== generation) fail("aborted");
+          if (pin.expiresAt <= now()) {
+            await burnGrantFailure(pairingId, pin, "user_cancel");
+            fail("pairing_expired");
+          }
           try {
             response = await transport.activate(scope.documentId, pairingId, {
               expected_round: pin.round,
@@ -2153,38 +2516,43 @@ export function createEnrollmentCoordinator({
               error?.code === "network" ||
               error?.code === "malformed_response";
             if (attempt === 0 && retryable) continue;
-            if (
-              error?.code === "key_state_conflict" ||
+            if (error?.code === "key_state_conflict") {
+              await burnGrantFailure(pairingId, pin, "user_cancel");
+            } else if (
               error?.code === "pairing_expired" ||
               error?.code === "pairing_replayed"
             ) {
-              await clearCeremony(pairingId);
+              await clearCeremony(pairingId, pin.round);
             }
             throw error;
           }
         }
+        await recheck();
+        if (currentGeneration !== generation) fail("aborted");
         if (!isRecord(response?.key_state)) fail("malformed_response");
         try {
           validateKeyState(response.key_state);
         } catch {
           fail("malformed_response");
         }
-        await grants.persistEpoch(
-          scope,
-          {
-            keyVersion: proof.keyVersion,
-            documentHandle: proof.keys.documentHandle,
-            membershipKey: proof.keys.membershipKey,
-            confirmationKey: proof.keys.confirmationKey,
-            rosterHash: proof.rosterHash,
-            cutoff: proof.cutoff,
-            digest: proof.digest,
-          },
-          { createClaim: true },
-        );
-        for (const [keyVersion, wrap] of proof.wraps)
-          await grants.writeWrap(scope, keyVersion, wrap);
-        await clearCeremony(pairingId);
+        await withDurableFence(currentGeneration, async () => {
+          await grants.persistEpoch(
+            scope,
+            {
+              keyVersion: proof.keyVersion,
+              documentHandle: proof.keys.documentHandle,
+              membershipKey: proof.keys.membershipKey,
+              confirmationKey: proof.keys.confirmationKey,
+              rosterHash: proof.rosterHash,
+              cutoff: proof.cutoff,
+              digest: proof.digest,
+            },
+            { createClaim: true },
+          );
+          for (const [keyVersion, wrap] of proof.wraps)
+            await grants.writeWrap(scope, keyVersion, wrap);
+        });
+        await clearCeremony(pairingId, pin.round);
         active = { pairingId, role: "new", keyVersion: proof.keyVersion };
         return {
           state: "active",
@@ -2195,6 +2563,11 @@ export function createEnrollmentCoordinator({
       });
     },
 
+    async ready() {
+      await readyPromise;
+      return active ? { ...active } : null;
+    },
+
     state() {
       return active ? { ...active } : null;
     },
@@ -2202,6 +2575,7 @@ export function createEnrollmentCoordinator({
     clear() {
       generation += 1;
       active = null;
+      if (expiryTimer !== null) globalThis.clearInterval(expiryTimer);
     },
   };
 }

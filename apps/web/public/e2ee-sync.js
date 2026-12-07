@@ -60,6 +60,7 @@ const PREFIX_RECORD = "tanikun-e2ee-prefix-v1";
 const INIT_RECORD = "tanikun-e2ee-init-v1";
 const PAIRING_RECORD = "tanikun-e2ee-pairing-v1";
 const GRANT_RECORD = "tanikun-e2ee-grant-v1";
+const APPROVAL_RECORD = "tanikun-e2ee-approval-v1";
 const HANDLE = /^[A-Za-z0-9_-]{43}$/u;
 const DOCUMENT_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -380,6 +381,14 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     });
   }
 
+  async function clearWrap(scope, keyVersion) {
+    await write(
+      "wraps",
+      keyName(WRAP_RECORD, scope, String(keyVersion)),
+      undefined,
+    );
+  }
+
   // The epoch handle and its share claim are created exactly once, in one
   // transaction. A missing counter beside an existing claim is a lost counter,
   // never a fresh epoch.
@@ -529,6 +538,24 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     await write("grants", keyName(GRANT_RECORD, scope, pairingId), undefined);
   }
 
+  async function readApproval(scope, pairingId) {
+    return (
+      (await read("grants", keyName(APPROVAL_RECORD, scope, pairingId))) ?? null
+    );
+  }
+
+  async function writeApproval(scope, pairingId, record) {
+    await write("grants", keyName(APPROVAL_RECORD, scope, pairingId), record);
+  }
+
+  async function clearApproval(scope, pairingId) {
+    await write(
+      "grants",
+      keyName(APPROVAL_RECORD, scope, pairingId),
+      undefined,
+    );
+  }
+
   async function clearAll(scope) {
     const database = await open();
     const transaction = database.transaction(
@@ -551,6 +578,7 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     updateEpoch,
     readWrap,
     writeWrap,
+    clearWrap,
     readCounter,
     takeNonce,
     markCompromised,
@@ -565,6 +593,9 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     readGrant,
     writeGrant,
     clearGrant,
+    readApproval,
+    writeApproval,
+    clearApproval,
     clearAll,
     close() {
       opening?.then((database) => database.close()).catch(() => {});
@@ -1934,21 +1965,38 @@ export function createE2eeSession({
   // question authoritatively.
   async function initializePending({ syncTransport, signal }) {
     try {
-      const peek = await syncTransport.pull(scope.documentId, {
-        after: 0,
-        limit: 1,
-        signal,
-      });
-      if (
-        isRecord(peek) &&
-        Array.isArray(peek.changes) &&
-        peek.changes.some(
-          (change) =>
-            change?.crypto_algorithm !== undefined &&
-            change.crypto_algorithm !== "none",
+      let cursor = 0;
+      let highWater = null;
+      let pages = 0;
+      for (;;) {
+        const peek = await syncTransport.pull(scope.documentId, {
+          after: cursor,
+          limit: 100,
+          signal,
+        });
+        if (!isRecord(peek) || !Array.isArray(peek.changes)) break;
+        if (
+          peek.changes.some(
+            (change) =>
+              change?.crypto_algorithm !== undefined &&
+              change.crypto_algorithm !== "none",
+          )
         )
-      )
-        fail("device_pending");
+          fail("device_pending");
+        if (peek.has_more !== true) break;
+        if (
+          !Number.isSafeInteger(peek.cursor) ||
+          !Number.isSafeInteger(peek.next_cursor) ||
+          peek.next_cursor <= cursor
+        )
+          break;
+        if (highWater === null) highWater = peek.cursor;
+        if (peek.cursor < highWater) break;
+        highWater = Math.max(highWater, peek.cursor);
+        cursor = peek.next_cursor;
+        pages += 1;
+        if (pages >= Math.ceil(highWater / 100) + 2) break;
+      }
     } catch (error) {
       if (error?.code === "device_pending") throw error;
       // A transient or malformed peek is not the decision. Initialization's
