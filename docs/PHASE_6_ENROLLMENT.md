@@ -385,6 +385,15 @@ Round 5 had no blocking findings. The two consolidated hardening items were:
   enrollment coordinators, so a retained stale reference rejects new work while
   the replacement coordinator remains usable.
 
+## Round 6 review revisions
+
+The final review found one stale-round cancellation issue. A stale round is no
+longer treated as a confirmed terminal cancellation: the foreground cancel path
+resolves the current live round (or uses the verified reset marker), issues a
+new round-bound `user_cancel`, and reports success only after a terminal server
+state. Non-terminal and malformed cancel responses retain the durable retry
+record; cryptographic burn failures remain tied to the round that failed.
+
 ## Local verification (2026-12-07)
 
 | Command                                                                            | Result                    |
@@ -392,7 +401,7 @@ Round 5 had no blocking findings. The two consolidated hardening items were:
 | `just fmt` and `just lint`                                                         | passed, 0 errors/warnings |
 | `just test`                                                                        | 186 passed                |
 | `just test-d1`                                                                     | 562 passed                |
-| `just test-browser`                                                                | 206 passed                |
+| `just test-browser`                                                                | 208 passed                |
 | `just test-sync`                                                                   | 49 passed, 1 skipped      |
 | `just test-session-proof`                                                          | 18 passed, 3 skipped      |
 | `nix build path:.#web path:.#api path:.#release`                                   | three outputs built       |

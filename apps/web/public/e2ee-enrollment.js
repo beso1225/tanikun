@@ -1458,7 +1458,6 @@ function isTerminalServerState(error) {
   return new Set([
     "pairing_expired",
     "pairing_replayed",
-    "pairing_round_stale",
     "attempts_exceeded",
     "not_found",
     "device_revoked",
@@ -1813,6 +1812,9 @@ export function createEnrollmentCoordinator({
       });
       return true;
     } catch (error) {
+      // A burn is tied to the round that failed. A stale result means that
+      // round is already gone, so do not retarget a newer live round.
+      if (error?.code === "pairing_round_stale") return true;
       if (isTerminalServerState(error)) return true;
       return false;
     }
@@ -1854,13 +1856,55 @@ export function createEnrollmentCoordinator({
     }
   }
 
+  async function resolveCancelTarget(pairingId) {
+    const pin = await readPin();
+    if (pin && pin.pairingId === pairingId) {
+      const observed = await resolveRound(pairingId, pin);
+      if (observed.resetMismatch || observed.stale) fail("pairing_round_stale");
+      if (observed.mismatch) await burnSasMismatch(pairingId, pin);
+      if (!observed.reset) return pin.round;
+    }
+    const reset = await grants.readReset(scope);
+    if (reset && reset.pairingId === pairingId) return reset.toRound;
+    return null;
+  }
+
+  async function retryStaleCancel(record) {
+    const response = await pairingStatus(record.pairingId);
+    const status = response.pairing;
+    if (
+      status.document_id !== scope.documentId ||
+      status.pairing_id !== record.pairingId
+    )
+      return { confirmed: false, error: { code: "pairing_round_stale" } };
+    if (isTerminalCancelState(status.state)) {
+      await grants.clearCancel(scope);
+      await clearResetFor({ ...record, round: status.round });
+      return { confirmed: true, response: { status: status.state } };
+    }
+    if (!Number.isSafeInteger(status.round))
+      return { confirmed: false, error: { code: "malformed_response" } };
+    const next = await recordCancelIntent(
+      record.pairingId,
+      { pairingId: record.pairingId, round: status.round },
+      record.reason,
+    );
+    return attemptCancel(next);
+  }
+
   async function flushCancel() {
     const record = await grants.readCancel(scope);
     if (!record) return true;
-    const outcome = await attemptCancel(record);
-    if (!outcome.confirmed && !isRetryableTransportFailure(outcome.error)) {
-      await grants.clearCancel(scope);
-      return true;
+    let outcome = await attemptCancel(record);
+    if (!outcome.confirmed && outcome.error?.code === "pairing_round_stale") {
+      if (record.reason === "user_cancel")
+        outcome = await retryStaleCancel(record);
+      else {
+        // A cryptographic burn belongs to the round that failed; never
+        // retarget it at a newer live round.
+        await grants.clearCancel(scope);
+        return true;
+      }
     }
     return outcome.confirmed;
   }
@@ -2576,22 +2620,25 @@ export function createEnrollmentCoordinator({
 
     async cancel(pairingId, reason = "user_cancel") {
       return withDeviceLock(async () => {
-        const pin = await readPin();
-        const reset = await grants.readReset(scope);
-        const target =
-          pin && pin.pairingId === pairingId
-            ? { pairingId, round: pin.round }
-            : reset && reset.pairingId === pairingId
-              ? { pairingId, round: reset.toRound }
-              : null;
-        if (!target) {
+        const targetRound = await resolveCancelTarget(pairingId);
+        if (targetRound === null) {
           if (!(await flushCancel())) fail("temporarily_unavailable");
           return { status: "canceled" };
         }
-        const record = await recordCancelIntent(pairingId, target, reason);
-        const outcome = await attemptCancel(record);
+        const record = await recordCancelIntent(
+          pairingId,
+          { pairingId, round: targetRound },
+          reason,
+        );
+        let outcome = await attemptCancel(record);
+        if (
+          !outcome.confirmed &&
+          outcome.error?.code === "pairing_round_stale" &&
+          reason === "user_cancel"
+        )
+          outcome = await retryStaleCancel(record);
         if (!outcome.confirmed) fail("temporarily_unavailable");
-        await clearCeremony(pairingId, target.round);
+        await clearCeremony(pairingId, targetRound);
         return outcome.response ?? { status: "canceled" };
       });
     },
