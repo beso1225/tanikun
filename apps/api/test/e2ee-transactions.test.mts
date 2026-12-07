@@ -152,6 +152,7 @@ async function seedSession({
   owner = ownerId,
   expiresAt = NOW + 43_200_000,
   idleExpiresAt = NOW + 1_800_000,
+  recentAuthAt = NOW,
 } = {}) {
   await insertRow("sessions", {
     digest,
@@ -161,7 +162,7 @@ async function seedSession({
     last_seen_at: NOW,
     expires_at: expiresAt,
     idle_expires_at: idleExpiresAt,
-    recent_auth_at: null,
+    recent_auth_at: recentAuthAt,
     revoked_at: revokedAt,
     revoke_reason: revokedAt === null ? null : "logout",
   });
@@ -358,6 +359,8 @@ function approve(repository, fixture, { pairing = pairingId, round = 1 } = {}) {
     pairingId: pairing,
     expectedRound: round,
     deviceId: deviceA.device_id,
+    sessionDigest,
+    credentialDigest: bytes(9, 32),
     grantId: fixture.grantId,
     grant: fixture.grant,
   });
@@ -588,6 +591,8 @@ async function enrollDevice({
     pairingId: pairing,
     expectedRound: 1,
     deviceId: deviceA.device_id,
+    sessionDigest,
+    credentialDigest: bytes(9, 32),
     grantId: fixture.grantId,
     grant: fixture.grant,
   });
@@ -1015,6 +1020,73 @@ describe("pairing state machine", () => {
     expect((await epochByVersion(1)).share_count).toBe(2);
     expect(await countRows("device_memberships")).toBe(2);
     expect(await countRows("device_key_envelopes")).toBe(2);
+  });
+
+  it("purges expired pairings and snapshots opportunistically without reclaiming shares", async () => {
+    await seedEpochOne();
+    await createDevice({ device: deviceC });
+    const { repository } = await context();
+    const expiredAt = NOW - 700_000;
+    await insertRow("pairings", {
+      pairing_id: pairingIdTwo,
+      document_id: documentId,
+      owner_id: ownerId,
+      new_device_id: deviceC.device_id,
+      trusted_device_id: deviceA.device_id,
+      state: "approved",
+      round: 1,
+      attempts: 0,
+      created_at: expiredAt - 600_000,
+      updated_at: expiredAt - 600_000,
+      expires_at: expiredAt,
+      cancel_reason: null,
+      terminal_reject_id: null,
+    });
+    await insertRow("pairing_grant_snapshots", {
+      grant_id: b64url(bytes(0x11, 16)),
+      pairing_id: pairingIdTwo,
+      document_id: documentId,
+      owner_id: ownerId,
+      base_key_version: 1,
+      base_rotation_id: "",
+      base_roster_hash: bytes(0x11, 32),
+      proposed_roster_hash: bytes(0x22, 32),
+      manifest: encodeGrantManifest(
+        contractFixture.vectors.grant_manifest.record,
+      ),
+      manifest_mac: bytes(0x33, 32),
+      proposed_roster: encodeRoster({
+        document_id: documentId,
+        key_version: 1,
+        members: [
+          {
+            device_id: deviceA.device_id,
+            public_key: deviceA.public_key,
+            mac: mac(0x44),
+          },
+        ],
+      }),
+      created_at: expiredAt - 600_000,
+      expires_at: expiredAt + 600_000,
+    });
+    await reserve(repository, pairingIdThree, deviceB);
+    expect(
+      (
+        await rows(
+          "SELECT 1 AS found FROM pairings WHERE pairing_id = ?1",
+          pairingIdTwo,
+        )
+      ).length,
+    ).toBe(0);
+    expect(
+      (
+        await rows(
+          "SELECT 1 AS found FROM pairing_grant_snapshots WHERE pairing_id = ?1",
+          pairingIdTwo,
+        )
+      ).length,
+    ).toBe(0);
+    expect((await epochByVersion(1)).share_count).toBe(1);
   });
 
   it("checks server-time expiry at commit, reveal, reject, and cancel", async () => {
@@ -1730,6 +1802,44 @@ describe("approval staging", () => {
     );
     expect(different).toMatchObject({ code: "key_state_conflict" });
     expect((await epochByVersion(1)).share_count).toBe(2);
+  });
+
+  it("rechecks session, recent auth, and the approver credential in the approval batch", async () => {
+    for (const scenario of ["session", "recent", "credential"]) {
+      await resetDatabase();
+      await seedEpochOne();
+      const { repository } = await context();
+      await revealedPairing(repository);
+      const fixture = await grantFixture();
+      let expected;
+      if (scenario === "session") {
+        expected = "unauthorized";
+        await env.DB.prepare(
+          "UPDATE sessions SET revoked_at = ?2, revoke_reason = 'logout' WHERE digest = ?1",
+        )
+          .bind(sessionDigest, NOW)
+          .run();
+      } else if (scenario === "recent") {
+        expected = "recent_auth_required";
+        await env.DB.prepare(
+          "UPDATE sessions SET recent_auth_at = ?2 WHERE digest = ?1",
+        )
+          .bind(sessionDigest, NOW - 300_001)
+          .run();
+      } else {
+        expected = "device_session_invalid";
+        await env.DB.prepare(
+          "UPDATE devices SET credential_digest = ?2 WHERE device_id = ?1",
+        )
+          .bind(deviceA.device_id, bytes(0xee, 32))
+          .run();
+      }
+      const failure = await captureError(() => approve(repository, fixture));
+      expect(failure).toMatchObject({ code: expected });
+      expect(await countRows("pairing_grant_snapshots")).toBe(0);
+      expect((await epochByVersion(1)).share_count).toBe(1);
+      expect((await pairingState()).state).toBe("revealed");
+    }
   });
 
   it("rejects a stale base and a manifest that disagrees with the pairing", async () => {
@@ -3797,6 +3907,8 @@ describe("round 2 regressions", () => {
       pairingId: pairingIdTwo,
       expectedRound: 1,
       deviceId: deviceA.device_id,
+      sessionDigest,
+      credentialDigest: bytes(9, 32),
       grantId: fixture.grantId,
       grant: fixture.grant,
     });
@@ -4943,6 +5055,8 @@ describe("round 3 regressions", () => {
       pairingId,
       expectedRound: 1,
       deviceId: deviceA.device_id,
+      sessionDigest: Array.from(sessionDigest),
+      credentialDigest: Array.from(bytes(9, 32)),
       grantId: fixture.grantId,
       grant: fixture.grant,
     };

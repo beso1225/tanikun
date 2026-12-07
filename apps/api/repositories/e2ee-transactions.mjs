@@ -59,6 +59,7 @@ import {
   E2EE_RATE_LIMIT_POLICIES,
   E2EE_ROTATION_SPACING_MS,
 } from "../rate-limits/policy.mjs";
+import { AUTH_STORAGE_LIMITS } from "./auth-data.mjs";
 import {
   E2EE_STORAGE_LIMITS,
   bytesToBase64Url,
@@ -724,6 +725,10 @@ function activationGuardSql(clock) {
   return `UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND (active_key_version <> ?2 OR rotation_id <> ?3 OR roster_hash <> ?4 OR write_paused = 1 OR NOT EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL) OR NOT EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?5 AND t.owner_id = ?6 AND t.state = 'active') OR NOT EXISTS (SELECT 1 FROM devices n WHERE n.device_id = ?7 AND n.owner_id = ?6 AND n.state = 'pending') OR NOT EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?8 AND s.user_id = ?6 AND s.revoked_at IS NULL AND s.expires_at > ${clock(13)} AND s.idle_expires_at > ${clock(13)}) OR NOT EXISTS (SELECT 1 FROM pairing_grant_snapshots g WHERE g.pairing_id = ?10 AND g.grant_id = ?11 AND g.manifest_mac = ?12 AND g.expires_at > ${clock(13)}))`;
 }
 
+function approvalAuthorityGuardSql(clockIndex) {
+  return `UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND (NOT EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?2 AND s.user_id = ?3 AND s.revoked_at IS NULL AND s.expires_at > ${clockSql(clockIndex)} AND s.idle_expires_at > ${clockSql(clockIndex)} AND s.recent_auth_at IS NOT NULL AND s.recent_auth_at > ${clockSql(clockIndex)} - ?4) OR NOT EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?5 AND t.owner_id = ?3 AND t.state = 'active' AND t.credential_digest = ?6 AND t.credential_expires_at > ${clockSql(clockIndex)}))`;
+}
+
 export function createE2eeTransactionRepository(db, options = {}) {
   const { now = Date.now, rateLimit } = options;
   const testClock = typeof options.now === "function";
@@ -872,10 +877,45 @@ export function createE2eeTransactionRepository(db, options = {}) {
 
   function sessionRow(ownerId, sessionDigest) {
     return read(
-      "SELECT digest, user_id, expires_at, idle_expires_at, revoked_at FROM sessions WHERE digest = ?1 AND user_id = ?2",
+      "SELECT digest, user_id, expires_at, idle_expires_at, recent_auth_at, revoked_at FROM sessions WHERE digest = ?1 AND user_id = ?2",
       sessionDigest,
       ownerId,
     );
+  }
+
+  // The approval batch's authority predicate. The route's admission is the
+  // first check; this one runs in the same D1 batch as the snapshot insert and
+  // share debit, so a revoked session, expired recent-auth window, or rotated
+  // device credential cannot publish a grant after admission.
+  async function approvalAuthorityError({
+    ownerId,
+    sessionDigest,
+    credentialDigest,
+    deviceId,
+    current,
+  }) {
+    const session = await sessionRow(ownerId, sessionDigest);
+    if (
+      !session ||
+      session.user_id !== ownerId ||
+      session.revoked_at !== null ||
+      session.expires_at <= current ||
+      session.idle_expires_at <= current
+    )
+      return new SyncError("unauthorized");
+    if (
+      session.recent_auth_at === null ||
+      session.recent_auth_at <= current - AUTH_STORAGE_LIMITS.recentAuthWindowMs
+    )
+      return new SyncError("recent_auth_required");
+    const device = await deviceRow(ownerId, deviceId);
+    if (
+      !device ||
+      !sameBytes(device.credential_digest, credentialDigest) ||
+      device.credential_expires_at <= current
+    )
+      return new SyncError("device_session_invalid");
+    return null;
   }
 
   function ledgerRow(documentId, kind, operationId) {
@@ -2040,6 +2080,17 @@ export function createE2eeTransactionRepository(db, options = {}) {
       trustedDeviceId = null,
     }) {
       await ownedDocument(ownerId, documentId);
+      // Opportunistic, bounded cleanup of pairings and snapshots whose
+      // read-back window closed. Share counts are a separate ledger and are
+      // never reclaimed, so this cannot refund a spent enrollment share.
+      try {
+        await sideRecords.cleanupExpired({
+          limit: E2EE_STORAGE_LIMITS.cleanupBatch,
+        });
+      } catch {
+        // Cleanup is opportunistic; reservation correctness does not depend on
+        // it and a storage failure is handled by the reservation's own writes.
+      }
       requirePairingId(pairingId);
       requireDeviceId(newDeviceId);
       const device = await deviceRow(ownerId, newDeviceId);
@@ -2657,10 +2708,17 @@ export function createE2eeTransactionRepository(db, options = {}) {
       pairingId,
       expectedRound,
       deviceId,
+      sessionDigest,
+      credentialDigest,
       grantId,
       grant,
     }) {
       const current = currentTime();
+      const sessionBytes = requireDigestBytes(sessionDigest, "session_digest");
+      const credentialBytes = requireDigestBytes(
+        credentialDigest,
+        "credential_digest",
+      );
       const row = await admission({
         ownerId,
         documentId,
@@ -2676,6 +2734,14 @@ export function createE2eeTransactionRepository(db, options = {}) {
       if (!approver) throw new SyncError("not_found");
       if (approver.state === "revoked") throw new SyncError("device_revoked");
       if (approver.state !== "active") throw new SyncError("device_pending");
+      const lostAuthority = await approvalAuthorityError({
+        ownerId,
+        sessionDigest: sessionBytes,
+        credentialDigest: credentialBytes,
+        deviceId,
+        current,
+      });
+      if (lostAuthority) throw lostAuthority;
       const newDevice = await deviceRow(ownerId, row.new_device_id);
       if (!newDevice) throw new SyncError("not_found");
       if (newDevice.state === "revoked") throw new SyncError("device_revoked");
@@ -2779,6 +2845,17 @@ export function createE2eeTransactionRepository(db, options = {}) {
       try {
         results = await db.batch([
           db
+            .prepare(approvalAuthorityGuardSql(7))
+            .bind(
+              documentId,
+              sessionBytes,
+              ownerId,
+              AUTH_STORAGE_LIMITS.recentAuthWindowMs,
+              deviceId,
+              credentialBytes,
+              writeClock.offset,
+            ),
+          db
             .prepare(
               `INSERT INTO pairing_grant_snapshots (grant_id, pairing_id, document_id, owner_id, base_key_version, base_rotation_id, base_roster_hash, proposed_roster_hash, manifest, manifest_mac, proposed_roster, created_at, expires_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 WHERE EXISTS (SELECT 1 FROM pairings p WHERE p.pairing_id = ?2 AND p.document_id = ?3 AND p.owner_id = ?4 AND p.state = 'revealed' AND p.round = ?14 AND p.expires_at > ${clockSql(22)} AND p.trusted_device_id = ?15 AND p.new_nonce IS NOT NULL AND p.new_reveal_mac IS NOT NULL AND p.trusted_nonce IS NOT NULL AND p.trusted_reveal_mac IS NOT NULL AND p.attempts = p.round - 1) AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?3 AND d.owner_id = ?4) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?3 AND k.active_key_version = ?5 AND k.rotation_id = ?6 AND k.roster_hash = ?7 AND k.write_paused = 0) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?3 AND e.key_version = ?5 AND e.closed_at IS NULL AND e.share_count < ?17) AND EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?15 AND t.owner_id = ?4 AND t.state = 'active' AND t.public_key_x = ?18 AND t.public_key_y = ?19) AND EXISTS (SELECT 1 FROM devices n WHERE n.device_id = ?16 AND n.owner_id = ?4 AND n.state = 'pending' AND n.public_key_x = ?20 AND n.public_key_y = ?21)`,
             )
@@ -2836,6 +2913,14 @@ export function createE2eeTransactionRepository(db, options = {}) {
           keyStateGuardStatement(documentId),
         ]);
       } catch {
+        const lost = await approvalAuthorityError({
+          ownerId,
+          sessionDigest: sessionBytes,
+          credentialDigest: credentialBytes,
+          deviceId,
+          current,
+        });
+        if (lost) throw lost;
         return diagnoseApprovalFailure({
           ownerId,
           documentId,
@@ -2845,7 +2930,15 @@ export function createE2eeTransactionRepository(db, options = {}) {
           identity,
         });
       }
-      if (results[0].meta.changes !== 1)
+      if (results[1].meta.changes !== 1) {
+        const lost = await approvalAuthorityError({
+          ownerId,
+          sessionDigest: sessionBytes,
+          credentialDigest: credentialBytes,
+          deviceId,
+          current,
+        });
+        if (lost) throw lost;
         return diagnoseApprovalFailure({
           ownerId,
           documentId,
@@ -2854,6 +2947,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
           expectedRound: row.round,
           identity,
         });
+      }
       const stored = await snapshotRow(ownerId, documentId, pairingId);
       const updated = await requirePairingRow(ownerId, documentId, pairingId);
       const nextState = await keyStateRow(documentId);

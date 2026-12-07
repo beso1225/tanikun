@@ -139,6 +139,9 @@ const statusByCode = Object.freeze({
   pairing_round_stale: 409,
   attempts_exceeded: 409,
   device_pending: 409,
+  device_key_conflict: 409,
+  device_limit_exceeded: 409,
+  key_not_initialized: 409,
   write_paused: 409,
   epoch_budget_exhausted: 409,
   request_too_large: 413,
@@ -499,9 +502,7 @@ async function dispatch(request, env, dependencies) {
   };
 
   if (route.kind === "reserve") {
-    const pairingId = requireGeneratedPairingId(
-      dependencies.newPairingId ?? (() => randomBytes(16)),
-    );
+    const pairingId = requirePairingIdBytes(randomBytes(16));
     const result = await repository.reservePairing({
       ownerId: base.ownerId,
       documentId: base.documentId,
@@ -583,6 +584,8 @@ async function dispatch(request, env, dependencies) {
       ...base,
       pairingId: route.pairingId,
       expectedRound: parsed.expectedRound,
+      sessionDigest: admitted.session.digest,
+      credentialDigest,
       grantId: parsed.grantId,
       grant: parsed.grant,
     });
@@ -645,18 +648,22 @@ async function dispatch(request, env, dependencies) {
     });
     const body = {
       pairing: pairingWire(result.pairing),
-      grant: {
-        grant_id: result.grantId,
-        manifest: result.manifest,
-        mac: result.manifestMac,
-      },
-      base: {
-        key_version: result.baseKeyVersion,
-        rotation_id: result.baseRotationId,
-        roster_hash: result.baseRosterHash,
-        proposed_roster_hash: result.proposedRosterHash,
-      },
-      wraps: result.wraps,
+      ...(query.after === 0
+        ? {
+            grant: {
+              grant_id: result.grantId,
+              manifest: result.manifest,
+              mac: result.manifestMac,
+            },
+            base: {
+              key_version: result.baseKeyVersion,
+              rotation_id: result.baseRotationId,
+              roster_hash: result.baseRosterHash,
+              proposed_roster_hash: result.proposedRosterHash,
+            },
+            wraps: result.wraps,
+          }
+        : {}),
       epochs: result.epochs.map(epochWire),
       memberships: result.memberships,
       confirmations: result.confirmations,
@@ -678,8 +685,7 @@ async function dispatch(request, env, dependencies) {
   throw new SyncError("not_found");
 }
 
-function requireGeneratedPairingId(generator) {
-  const value = generator();
+function requirePairingIdBytes(value) {
   if (!(value instanceof Uint8Array) || value.length !== 16)
     throw new SyncError("temporarily_unavailable");
   return bytesToBase64Url(value);

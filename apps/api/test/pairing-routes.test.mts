@@ -489,6 +489,84 @@ async function grantFixture(
   };
 }
 
+// A canonical manifest for an account whose key state does not exist yet. It
+// exists only to drive approval past the canonical validator to the
+// `key_not_initialized` state check.
+async function grantFixtureWithoutKeyState({
+  pairing,
+  round = 1,
+  trusted = deviceA,
+  newDevice = deviceB,
+}) {
+  const baseRosterHash = digestText(0x91);
+  const prefixDigest = digestText(0x92);
+  const baseMembership = membershipFor(trusted, {
+    role: "self",
+    approver_device_id: "",
+    pairing_id: "",
+    mac: macText(0x93),
+  });
+  const baseConfirmation = confirmationFor(trusted, {
+    rosterHash: baseRosterHash,
+    cutoff: 0,
+    prefixDigest,
+    context: "self",
+    mac: macText(0x94),
+  });
+  const newMembership = membershipFor(newDevice, {
+    role: "enrolled",
+    approver_device_id: trusted.device_id,
+    pairing_id: pairing,
+    mac: macText(0x95),
+  });
+  const memberships = [baseMembership, newMembership].toSorted((left, right) =>
+    left.device_id < right.device_id ? -1 : 1,
+  );
+  const proposedRosterHash = await rosterHashOf(1, memberships);
+  const confirmations = memberships.map((record, index) =>
+    confirmationFor(record, {
+      rosterHash: proposedRosterHash,
+      cutoff: 0,
+      prefixDigest,
+      context: "enrollment",
+      mac: macText(0xa0 + index),
+    }),
+  );
+  const manifest = {
+    document_id: DOCUMENT,
+    pairing_id: pairing,
+    round,
+    base_key_version: 1,
+    base_rotation_id: "",
+    base_roster_hash: baseRosterHash,
+    proposed_roster_hash: proposedRosterHash,
+    new_device_id: newDevice.device_id,
+    new_public_key: newDevice.public_key,
+    trusted_device_id: trusted.device_id,
+    trusted_public_key: trusted.public_key,
+    sas_transcript_binding: digestText(0xa2),
+    wraps: [
+      {
+        key_version: 1,
+        ephemeral_public_key: e2eeFixture.identifiers.ephemeral_enrollment,
+        hkdf_salt: digestText(0xa3),
+        nonce: b64url(bytes(12, 0xa4)),
+        wrapped_key: b64url(bytes(48, 0xa5)),
+      },
+    ],
+    memberships,
+    confirmations,
+    base_memberships: [baseMembership],
+    base_confirmations: [baseConfirmation],
+    base_transition: [],
+  };
+  return {
+    grantId: b64url(bytes(16, 0xa6)),
+    grant: { manifest, mac: macText(0xa7) },
+    manifest,
+  };
+}
+
 function approve(account, pairingId, fixture, { round = 1 } = {}) {
   return call(account, {
     method: "POST",
@@ -804,6 +882,7 @@ describe("Phase 6 pairing routes", () => {
       error: { code: "attempts_exceeded" },
     });
     expect((await pairingRow(pairingId)).state).toBe("failed_attempts");
+    expect((await pairingRow(pairingId)).attempts).toBe(3);
 
     const retryThird = await reject(
       alice,
@@ -1321,6 +1400,111 @@ describe("Phase 6 pairing routes", () => {
     );
   });
 
+  it("enforces the account-wide pairing-creation window independently of the per-device window", async () => {
+    const alice = await registerAccount({ idFill: 0x3f });
+    const { trusted } = await seedEpochOne(alice);
+    alice.trustedCredential = trusted.credential;
+    const pending = await seedDevice(alice, deviceB, 0x39);
+    alice.newCredential = pending.credential;
+
+    const limiter = await createAuthRateLimiter({
+      db: env.DB,
+      request: new Request(`${ORIGIN}/`),
+      key: decodeBase64Url(RATE_KEY, 32, "rate_key"),
+      now: () => NOW,
+    });
+    for (
+      let index = 0;
+      index < E2EE_RATE_LIMIT_POLICIES.pairingCreationAccount.limit;
+      index += 1
+    )
+      await limiter.enforce([E2EE_RATE_LIMIT_POLICIES.pairingCreationAccount], {
+        account: alice.userId,
+      });
+    const limited = await reserve(alice, pending.credential);
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toEqual({ error: { code: "rate_limited" } });
+    expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThan(0);
+  });
+
+  it("maps a manifest public-key mismatch to 409 device_key_conflict", async () => {
+    const alice = await registerAccount({ idFill: 0x40 });
+    const { trusted } = await seedEpochOne(alice);
+    alice.trustedCredential = trusted.credential;
+    const pending = await seedDevice(alice, deviceB, 0x3a);
+    alice.newCredential = pending.credential;
+    const pairingId = await revealedPairing(
+      alice,
+      pending.credential,
+      trusted.credential,
+    );
+    const fixture = await grantFixture(alice, { pairing: pairingId });
+    const substituted = JSON.parse(JSON.stringify(fixture.grant));
+    substituted.manifest.new_public_key = deviceC.public_key;
+    const enrolled = substituted.manifest.memberships.find(
+      (record: any) => record.device_id === deviceB.device_id,
+    );
+    enrolled.public_key = deviceC.public_key;
+    const enrolledConfirmation = substituted.manifest.confirmations.find(
+      (record: any) => record.device_id === deviceB.device_id,
+    );
+    enrolledConfirmation.public_key = deviceC.public_key;
+    await refreshRecentAuth(alice);
+    const response = await call(alice, {
+      method: "POST",
+      path: actionPath("approve", pairingId),
+      device: trusted.credential,
+      body: {
+        expected_round: 1,
+        grant_id: fixture.grantId,
+        grant: substituted,
+      },
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: { code: "device_key_conflict" },
+    });
+    expect(
+      (
+        await queryFirst(
+          "SELECT COUNT(*) AS count FROM pairing_grant_snapshots WHERE pairing_id = ?1",
+          pairingId,
+        )
+      ).count,
+    ).toBe(0);
+  });
+
+  it("maps approval before key-state initialization to 409 key_not_initialized", async () => {
+    const alice = await registerAccount({ idFill: 0x41 });
+    await seedAccountDocument(alice);
+    const trusted = await seedDevice(alice, deviceA, 0x3b);
+    alice.trustedCredential = trusted.credential;
+    await activateTrusted(alice);
+    const pending = await seedDevice(alice, deviceB, 0x3c);
+    alice.newCredential = pending.credential;
+    const pairingId = await revealedPairing(
+      alice,
+      pending.credential,
+      trusted.credential,
+    );
+    const fixture = await grantFixtureWithoutKeyState({ pairing: pairingId });
+    await refreshRecentAuth(alice);
+    const response = await call(alice, {
+      method: "POST",
+      path: actionPath("approve", pairingId),
+      device: trusted.credential,
+      body: {
+        expected_round: 1,
+        grant_id: fixture.grantId,
+        grant: fixture.grant,
+      },
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: { code: "key_not_initialized" },
+    });
+  });
+
   it("serves closed historical epochs below the base through bounded grant-bound pages", async () => {
     const alice = await registerAccount({ idFill: 0x3b });
     const { trusted } = await seedEpochOne(alice);
@@ -1368,6 +1552,9 @@ describe("Phase 6 pairing routes", () => {
     const beyondBody = await beyond.json();
     expect(beyondBody.epochs).toEqual([]);
     expect(beyondBody.page.has_more).toBe(false);
+    expect(beyondBody).not.toHaveProperty("grant");
+    expect(beyondBody).not.toHaveProperty("base");
+    expect(beyondBody).not.toHaveProperty("wraps");
 
     const badPage = await keyMaterial(
       alice,
