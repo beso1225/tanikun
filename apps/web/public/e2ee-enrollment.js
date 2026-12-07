@@ -1394,6 +1394,20 @@ export function createEnrollmentCoordinator({
     return { reset: null, status };
   }
 
+  async function burnSasMismatch(pairingId, pin) {
+    try {
+      if (pin)
+        await transport.cancel(scope.documentId, pairingId, {
+          expected_round: pin.round,
+          reason: "sas_mismatch",
+        });
+    } catch {
+      // The pairing may already be terminal; the local pins still go.
+    }
+    await clearCeremony(pairingId);
+    fail("sas_mismatch");
+  }
+
   async function verifyPeerCommitment(pin, peer, revealedNonce) {
     const expected = await commitmentFor(cryptoProvider, {
       document_id: scope.documentId,
@@ -1573,18 +1587,19 @@ export function createEnrollmentCoordinator({
         const response = await pairingStatus(pairingId);
         const status = response.pairing;
         const newDevicePublicKey = response.new_device?.public_key;
-        if (!isRecord(newDevicePublicKey)) fail("sas_mismatch");
+        if (!isRecord(newDevicePublicKey))
+          await burnSasMismatch(pairingId, { round: status.round });
         if (
           (await deriveDeviceId(cryptoProvider, newDevicePublicKey)) !==
           status.new_device_id
         )
-          fail("sas_mismatch");
+          await burnSasMismatch(pairingId, { round: status.round });
         if (status.new_commitment === null) fail("malformed_request");
         if (
           status.trusted_device_id !== null &&
           status.trusted_device_id !== device.deviceId
         )
-          fail("sas_mismatch");
+          await burnSasMismatch(pairingId, { round: status.round });
         const nonce = randomBytes(cryptoProvider, 32);
         const ownNonce = encodeBase64Url(nonce);
         const commitment = await commitmentFor(cryptoProvider, {
@@ -1715,7 +1730,8 @@ export function createEnrollmentCoordinator({
           pin.trustedDevice === null
         ) {
           const trustedPublicKey = observed.status.trusted_device?.public_key;
-          if (!isRecord(trustedPublicKey)) fail("sas_mismatch");
+          if (!isRecord(trustedPublicKey))
+            await burnSasMismatch(pairingId, pin);
           pin.trustedDevice = {
             deviceId: status.trusted_device_id,
             publicKey: trustedPublicKey,
@@ -1740,14 +1756,8 @@ export function createEnrollmentCoordinator({
           if (
             status.trusted_commitment !== null &&
             status.trusted_commitment !== pin.trustedDevice.commitment
-          ) {
-            await transport.cancel(scope.documentId, pairingId, {
-              expected_round: pin.round,
-              reason: "sas_mismatch",
-            });
-            await clearCeremony(pairingId);
-            fail("sas_mismatch");
-          }
+          )
+            await burnSasMismatch(pairingId, pin);
           if (status.state === "trusted_committed" && !pin.ownRevealed)
             await revealOwn({ pin, device, peer: pin.trustedDevice });
         } else {
@@ -1755,7 +1765,7 @@ export function createEnrollmentCoordinator({
             status.new_commitment !== null &&
             status.new_commitment !== pin.newDevice.commitment
           )
-            fail("sas_mismatch");
+            await burnSasMismatch(pairingId, pin);
           if (status.state === "trusted_committed" && !pin.ownRevealed)
             await revealOwn({ pin, device, peer: pin.newDevice });
         }
@@ -1771,17 +1781,21 @@ export function createEnrollmentCoordinator({
         pin.newDevice.confirmNonce = status.new_nonce;
         pin.trustedDevice.confirmNonce = status.trusted_nonce;
         const peer = pin.role === "new" ? pin.trustedDevice : pin.newDevice;
-        await verifyPeerCommitment(
-          pin,
-          {
-            role: pin.role === "new" ? "trusted" : "new",
-            deviceId: peer.deviceId,
-            publicKey: peer.publicKey,
-            commitment: peer.commitment,
-            pinnedTuple: peer.pinnedTuple,
-          },
-          peer.confirmNonce,
-        );
+        try {
+          await verifyPeerCommitment(
+            pin,
+            {
+              role: pin.role === "new" ? "trusted" : "new",
+              deviceId: peer.deviceId,
+              publicKey: peer.publicKey,
+              commitment: peer.commitment,
+              pinnedTuple: peer.pinnedTuple,
+            },
+            peer.confirmNonce,
+          );
+        } catch {
+          await burnSasMismatch(pairingId, pin);
+        }
         const secrets = await pairingSecrets(cryptoProvider, {
           documentId: scope.documentId,
           pairingId,
@@ -1805,7 +1819,7 @@ export function createEnrollmentCoordinator({
             nonce: peer.confirmNonce,
           }),
         );
-        if (!peerValid) fail("sas_mismatch");
+        if (!peerValid) await burnSasMismatch(pairingId, pin);
         const transcript = transcriptRecord({
           documentId: scope.documentId,
           pairingId,
