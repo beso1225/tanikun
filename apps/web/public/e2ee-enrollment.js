@@ -2166,7 +2166,12 @@ export function createEnrollmentCoordinator({
               }),
             });
           } catch (error) {
-            if (isRetryableTransportFailure(error)) throw error;
+            if (
+              isRetryableTransportFailure(error) ||
+              error?.code === "pairing_round_stale" ||
+              error?.code === "pairing_expired"
+            )
+              throw error;
             await burnSasMismatch(pairingId, pin);
           }
           pin.ownRevealed = true;
