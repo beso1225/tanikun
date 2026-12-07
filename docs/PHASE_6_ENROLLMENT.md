@@ -214,6 +214,7 @@ store. These records use the existing `grants` store.
 | `tanikun-e2ee-grant-v1:<scope>:<pairing>`    | Staged grant snapshot, wraps, and closed historical epoch pages; never unwrapped before local confirmation       |
 | `tanikun-e2ee-approval-v1:<scope>:<pairing>` | Exact `{grant_id, manifest, mac}` approval request, persisted before the trusted POST and reused on loss/reload  |
 | `tanikun-e2ee-cancel-v1:<scope>`             | Minimal round-bound cancel retry retained only when the server cancel could not be confirmed                     |
+| `tanikun-e2ee-reset-v1:<scope>`              | Verified reset marker: from/to rounds, both participant tuples, reject id, and observation time                  |
 
 `<scope>` is the existing Phase 6 session scope, the JSON array
 `["tanikun-e2ee-session-v1", account_handle, normalized_api_origin, document_id, profile_id]`.
@@ -229,10 +230,12 @@ After activation the active epoch handle is persisted in
 `tanikun-e2ee-wrap-v1:<scope>:<epoch>`, and the active counter starts at `0` in
 `tanikun-e2ee-counter-v1:<scope>:<epoch>`. The coordinator performs an expiry
 sweep at creation and on a thirty-second timer, both under the same scoped
-per-device Web Lock as ceremony writes; public methods await the creation sweep.
-Reservations call the bounded `cleanupExpired` primitive only after device
-eligibility and both pairing-creation rate buckets pass; the share counter is
-never refunded. A pending exact approval request is cleared after the confirmed
+per-device Web Lock as ceremony writes; passive sweeps are strictly local (they
+never call the session API or flush a pending cancel). Public methods await the
+creation sweep, and a pending cancel is retried only by an authorized foreground
+operation. Reservations call the bounded `cleanupExpired` primitive only after
+device eligibility and both pairing-creation rate buckets pass; the share counter
+is never refunded. A pending exact approval request is cleared after the confirmed
 approval or terminal cleanup.
 
 ## Verification counts
@@ -349,14 +352,35 @@ Round 3 had no blocking findings. The six consolidated hardening items were:
 - A closed coordinator is evicted from the shell cache and recreated with a
   fresh startup sweep and timer; resume/reveal errors remain retryable.
 
+## Round 4 review revisions
+
+Round 4 had no blocking findings. The five consolidated hardening items were:
+
+- A restart reconciles a cancel intent with any surviving pin, grant, or approval
+  record before clearing the intent; newer rounds are preserved. The intent is
+  written before the network request and SAS burns use the same lifecycle.
+- An accepted reset must match the pinned participant identifiers and keys,
+  start at the pinned round, and advance by exactly one round before the reset
+  marker is written or the pin is deleted. Continuation also compares the saved
+  reject id.
+- Approval read-back requires the approver device to still be active in addition
+  to the session, recent-auth, credential, and receipt-deadline checks; a
+  revoked approver returns `device_revoked` with no mutation.
+- Passive startup/timer sweeps are local-only. They may expire and delete local
+  records, but remote cancel retries run only in authorized foreground
+  operations, so an idle tab cannot extend its session.
+- Queued work captures its generation before waiting for the device lock and
+  refuses to run after disposal or a generation change. The reset marker record,
+  passive sweep behavior, and verification counts are documented here.
+
 ## Local verification (2026-12-07)
 
 | Command                                                                            | Result                    |
 | ---------------------------------------------------------------------------------- | ------------------------- |
 | `just fmt` and `just lint`                                                         | passed, 0 errors/warnings |
 | `just test`                                                                        | 186 passed                |
-| `just test-d1`                                                                     | 561 passed                |
-| `just test-browser`                                                                | 199 passed                |
+| `just test-d1`                                                                     | 562 passed                |
+| `just test-browser`                                                                | 204 passed                |
 | `just test-sync`                                                                   | 49 passed, 1 skipped      |
 | `just test-session-proof`                                                          | 18 passed, 3 skipped      |
 | `nix build path:.#web path:.#api path:.#release`                                   | three outputs built       |
