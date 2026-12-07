@@ -1498,6 +1498,7 @@ export function createEnrollmentCoordinator({
     try {
       const material = await deviceMaterial();
       const run = async () => {
+        if (disposed) return;
         await sweepExpiredUnlocked();
       };
       if (locks?.request)
@@ -1521,18 +1522,23 @@ export function createEnrollmentCoordinator({
         }, sweepIntervalMs)
       : null;
 
+  async function expireLocally(pin) {
+    const record = await recordCancelIntent(pin.pairingId, pin, "user_cancel");
+    await reconcileCancel(record);
+  }
+
   async function sweepExpiredUnlocked() {
     const pin = await readPin();
     if (pin && pin.expiresAt <= now()) {
-      await burnGrantFailure(pin.pairingId, pin, "user_cancel");
+      await expireLocally(pin);
       return;
     }
     if (pin) {
       const draft = await grants.readGrant(scope, pin.pairingId);
-      if (draft && draft.expiresAt <= now())
-        await burnGrantFailure(pin.pairingId, pin, "user_cancel");
+      if (draft && draft.expiresAt <= now()) await expireLocally(pin);
     }
-    if (!(await flushCancel())) return;
+    const cancel = await grants.readCancel(scope);
+    if (cancel) await reconcileCancel(cancel);
   }
 
   async function recheck() {
@@ -1542,18 +1548,19 @@ export function createEnrollmentCoordinator({
 
   async function withDeviceLock(operation, { authorize = true } = {}) {
     if (disposed) fail("aborted");
+    const operationGeneration = generation;
     // Await readiness BEFORE requesting the shared lock so the startup sweep
     // can never wait for a method that is itself waiting for the startup sweep.
     await readyPromise;
-    if (disposed) fail("aborted");
+    if (disposed || operationGeneration !== generation) fail("aborted");
     const material = await deviceMaterial();
     const run = async () => {
-      const current = generation;
+      if (disposed || operationGeneration !== generation) fail("aborted");
       if (authorize) {
         await recheck();
-        if (current !== generation) fail("aborted");
+        if (disposed || operationGeneration !== generation) fail("aborted");
       }
-      return operation(current);
+      return operation(operationGeneration);
     };
     if (locks?.request)
       return locks.request(
@@ -1624,9 +1631,32 @@ export function createEnrollmentCoordinator({
       )
         return { reset: null, status, resetMismatch: true };
       if (
-        status.last_reset.from_round >= pin.round &&
-        status.last_reset.to_round > pin.round
+        status.last_reset.from_round === pin.round &&
+        status.last_reset.to_round === status.pairing.round &&
+        status.pairing.round === pin.round + 1
       ) {
+        let validParticipants = false;
+        try {
+          validParticipants =
+            status.pairing.new_device_id === pin.newDevice.deviceId &&
+            isRecord(status.new_device?.public_key) &&
+            samePublicKey(
+              status.new_device.public_key,
+              pin.newDevice.publicKey,
+            ) &&
+            (pin.trustedDevice === null ||
+              (status.pairing.trusted_device_id ===
+                pin.trustedDevice.deviceId &&
+                isRecord(status.trusted_device?.public_key) &&
+                samePublicKey(
+                  status.trusted_device.public_key,
+                  pin.trustedDevice.publicKey,
+                )));
+        } catch {
+          validParticipants = false;
+        }
+        if (!validParticipants)
+          return { reset: null, status, resetMismatch: true };
         await grants.writeReset(scope, {
           version: RECORD_VERSION,
           pairingId,
@@ -1697,18 +1727,41 @@ export function createEnrollmentCoordinator({
   }
 
   async function recordCancelIntent(pairingId, pin, reason) {
-    if (!pin) return;
-    await grants.writeCancel(scope, {
+    if (!pin) return null;
+    const record = {
       version: RECORD_VERSION,
       pairingId,
       round: pin.round,
       reason,
       createdAt: now(),
-    });
+    };
+    await grants.writeCancel(scope, record);
+    return record;
+  }
+
+  async function reconcileCancel(record) {
+    if (!record) return;
+    const pin = await readPin();
+    if (pin && pin.pairingId !== record.pairingId) return;
+    if (pin && pin.round > record.round) return;
+    if (pin && pin.round === record.round) {
+      await clearCeremony(pin.pairingId, pin.round);
+      return;
+    }
+    const reset = await grants.readReset(scope);
+    if (
+      reset &&
+      reset.pairingId === record.pairingId &&
+      reset.toRound > record.round
+    )
+      return;
+    await grants.clearGrant(scope, record.pairingId);
+    await grants.clearApproval(scope, record.pairingId);
   }
 
   async function burnSasMismatch(pairingId, pin) {
-    await recordCancelIntent(pairingId, pin, "sas_mismatch");
+    const record = await recordCancelIntent(pairingId, pin, "sas_mismatch");
+    await reconcileCancel(record);
     await clearCeremony(pairingId, pin?.round);
     const confirmed = await cancelRound(pairingId, pin, "sas_mismatch");
     if (confirmed) await grants.clearCancel(scope);
@@ -1758,6 +1811,7 @@ export function createEnrollmentCoordinator({
   async function flushCancel() {
     const record = await grants.readCancel(scope);
     if (!record) return true;
+    await reconcileCancel(record);
     try {
       await transport.cancel(scope.documentId, record.pairingId, {
         expected_round: record.round,
@@ -1786,7 +1840,8 @@ export function createEnrollmentCoordinator({
     // The durable retry record is written before the first network wait. The
     // pin and staged grant are dropped immediately so neither consent nor a
     // provisional wrap can be used while cancellation is pending.
-    await recordCancelIntent(pairingId, pin, reason);
+    const record = await recordCancelIntent(pairingId, pin, reason);
+    await reconcileCancel(record);
     await clearCeremony(pairingId, pin?.round);
     const confirmed = await cancelRound(pairingId, pin, reason);
     if (confirmed) await grants.clearCancel(scope);
@@ -1972,6 +2027,8 @@ export function createEnrollmentCoordinator({
             response.last_reset !== null &&
             response.last_reset.from_round === expected.fromRound &&
             response.last_reset.to_round === status.round &&
+            (observedReset === null ||
+              response.last_reset.reject_id === observedReset.rejectId) &&
             (expected.trustedDeviceId === null ||
               (status.trusted_device_id === expected.trustedDeviceId &&
                 isRecord(response.trusted_device?.public_key) &&
@@ -2031,6 +2088,7 @@ export function createEnrollmentCoordinator({
     async joinAsTrustedDevice(pairingId, { rejectId = null } = {}) {
       const device = await deviceMaterial();
       return withDeviceLock(async () => {
+        if (!(await flushCancel())) fail("temporarily_unavailable");
         const response = await pairingStatus(pairingId);
         const status = response.pairing;
         if (status.document_id !== scope.documentId)
