@@ -373,6 +373,18 @@ Round 4 had no blocking findings. The five consolidated hardening items were:
   refuses to run after disposal or a generation change. The reset marker record,
   passive sweep behavior, and verification counts are documented here.
 
+## Round 5 review revisions
+
+Round 5 had no blocking findings. The two consolidated hardening items were:
+
+- A verified reset marker is retained on both participants. Cancellation during
+  the interval between a human reset and the next commitment uses the marker's
+  current `to_round`, sends that round-bound cancel through the durable cancel
+  lifecycle, confirms a terminal response, and clears the marker.
+- The shell calls `close()` instead of `clear()` when replacing cached
+  enrollment coordinators, so a retained stale reference rejects new work while
+  the replacement coordinator remains usable.
+
 ## Local verification (2026-12-07)
 
 | Command                                                                            | Result                    |
@@ -380,7 +392,7 @@ Round 4 had no blocking findings. The five consolidated hardening items were:
 | `just fmt` and `just lint`                                                         | passed, 0 errors/warnings |
 | `just test`                                                                        | 186 passed                |
 | `just test-d1`                                                                     | 562 passed                |
-| `just test-browser`                                                                | 204 passed                |
+| `just test-browser`                                                                | 206 passed                |
 | `just test-sync`                                                                   | 49 passed, 1 skipped      |
 | `just test-session-proof`                                                          | 18 passed, 3 skipped      |
 | `nix build path:.#web path:.#api path:.#release`                                   | three outputs built       |

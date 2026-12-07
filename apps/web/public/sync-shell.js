@@ -380,7 +380,7 @@ function createCoordinator(config, storage, statusClient, auth) {
   let keyStateTransport = null;
   let e2eeFactory = null;
   enrollmentFactory = null;
-  for (const enrollment of enrollmentCoordinators.values()) enrollment.clear();
+  for (const enrollment of enrollmentCoordinators.values()) enrollment.close();
   enrollmentCoordinators.clear();
   if (config.mode === M.SESSION) {
     deviceStore = createDeviceKeyStore({
