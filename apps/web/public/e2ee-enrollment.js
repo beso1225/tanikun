@@ -1742,7 +1742,11 @@ export function createEnrollmentCoordinator({
   async function reconcileCancel(record) {
     if (!record) return;
     const pin = await readPin();
-    if (pin && pin.pairingId !== record.pairingId) return;
+    if (pin && pin.pairingId !== record.pairingId) {
+      await grants.clearGrant(scope, record.pairingId);
+      await grants.clearApproval(scope, record.pairingId);
+      return;
+    }
     if (pin && pin.round > record.round) return;
     if (pin && pin.round === record.round) {
       await clearCeremony(pin.pairingId, pin.round);
