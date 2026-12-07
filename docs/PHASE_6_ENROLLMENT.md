@@ -186,18 +186,18 @@ Errors use `{"error":{"code":"CODE"}}`. `429` adds `Retry-After`, `405` adds
 `Allow`, and `409 key_state_conflict` adds the current `key_state` at the top
 level.
 
-| Status | Codes                                                                                                                                                                                  |
-| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 400    | `malformed_request`                                                                                                                                                                    |
-| 401    | `unauthorized`                                                                                                                                                                         |
-| 403    | `origin_forbidden`, `csrf_forbidden`, `recent_auth_required`, `device_revoked`, `device_session_invalid`                                                                               |
-| 404    | `not_found`                                                                                                                                                                            |
-| 405    | `method_not_allowed`                                                                                                                                                                   |
-| 409    | `key_state_conflict`, `roster_mismatch`, `pairing_expired`, `pairing_replayed`, `pairing_round_stale`, `attempts_exceeded`, `device_pending`, `write_paused`, `epoch_budget_exhausted` |
-| 413    | `request_too_large`                                                                                                                                                                    |
-| 415    | `unsupported_media_type`                                                                                                                                                               |
-| 429    | `rate_limited`                                                                                                                                                                         |
-| 503    | `temporarily_unavailable`                                                                                                                                                              |
+| Status | Codes                                                                                                                                                                                                                                                         |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400    | `malformed_request`                                                                                                                                                                                                                                           |
+| 401    | `unauthorized`                                                                                                                                                                                                                                                |
+| 403    | `origin_forbidden`, `csrf_forbidden`, `recent_auth_required`, `device_revoked`, `device_session_invalid`                                                                                                                                                      |
+| 404    | `not_found`                                                                                                                                                                                                                                                   |
+| 405    | `method_not_allowed`                                                                                                                                                                                                                                          |
+| 409    | `key_state_conflict`, `roster_mismatch`, `pairing_expired`, `pairing_replayed`, `pairing_round_stale`, `attempts_exceeded`, `device_pending`, `device_key_conflict`, `device_limit_exceeded`, `key_not_initialized`, `write_paused`, `epoch_budget_exhausted` |
+| 413    | `request_too_large`                                                                                                                                                                                                                                           |
+| 415    | `unsupported_media_type`                                                                                                                                                                                                                                      |
+| 429    | `rate_limited`                                                                                                                                                                                                                                                |
+| 503    | `temporarily_unavailable`                                                                                                                                                                                                                                     |
 
 Pairing creation is limited to 5 per 10 minutes per `(account, new device)` and
 20 per hour per account. Approval is limited to 10 per hour per account. The
@@ -206,12 +206,14 @@ limits are owned by `E2EE_RATE_LIMIT_POLICIES` and the shared auth limiter.
 ## Browser storage
 
 The module uses the existing `tanikun-e2ee` database at version 1 and adds no
-store. Both keys use the existing `grants` store.
+store. These records use the existing `grants` store.
 
-| Key                                       | Record                                                                                                           |
-| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `tanikun-e2ee-pairing-v1:<scope>`         | Pinned ceremony: pairing, round, role, both participant tuples, own nonce and commitment, consent, expiry, state |
-| `tanikun-e2ee-grant-v1:<scope>:<pairing>` | Staged grant snapshot, wraps, and closed historical epoch pages; never unwrapped before local confirmation       |
+| Key                                          | Record                                                                                                           |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `tanikun-e2ee-pairing-v1:<scope>`            | Pinned ceremony: pairing, round, role, both participant tuples, own nonce and commitment, consent, expiry, state |
+| `tanikun-e2ee-grant-v1:<scope>:<pairing>`    | Staged grant snapshot, wraps, and closed historical epoch pages; never unwrapped before local confirmation       |
+| `tanikun-e2ee-approval-v1:<scope>:<pairing>` | Exact `{grant_id, manifest, mac}` approval request, persisted before the trusted POST and reused on loss/reload  |
+| `tanikun-e2ee-cancel-v1:<scope>`             | Minimal round-bound cancel retry retained only when the server cancel could not be confirmed                     |
 
 `<scope>` is the existing Phase 6 session scope, the JSON array
 `["tanikun-e2ee-session-v1", account_handle, normalized_api_origin, document_id, profile_id]`.
@@ -225,11 +227,13 @@ device" consent bound to `(pairing_id, round, sas_transcript_binding)`.
 After activation the active epoch handle is persisted in
 `tanikun-e2ee-epoch-v1:<scope>`, its wraps for every retained epoch in
 `tanikun-e2ee-wrap-v1:<scope>:<epoch>`, and the active counter starts at `0` in
-`tanikun-e2ee-counter-v1:<scope>:<epoch>`. The coordinator sweeps expired pins
-and staged grants at creation and on a thirty-second timer, and every method
-awaits the sweep before using local ceremony state. Reservations opportunistically
-call the bounded `cleanupExpired` primitive for pairings and snapshots whose
-read-back window closed; the share counter is never refunded.
+`tanikun-e2ee-counter-v1:<scope>:<epoch>`. The coordinator performs an expiry
+sweep at creation and on a thirty-second timer, both under the same scoped
+per-device Web Lock as ceremony writes; public methods await the creation sweep.
+Reservations call the bounded `cleanupExpired` primitive only after device
+eligibility and both pairing-creation rate buckets pass; the share counter is
+never refunded. A pending exact approval request is cleared after the confirmed
+approval or terminal cleanup.
 
 ## Verification counts
 
@@ -250,17 +254,17 @@ read-back window closed; the share counter is never refunded.
   epoch chain, closed historical epochs and terminal rotation identifier, sealed
   prefix, then its own confirmation and the retained-change sample.
 - Step 9 decrypts the lowest-sequence retained change of every transferred epoch
-  and checks the decrypted bytes against `change_id`: whole-byte SHA-256 for a
-  canonical fixture, and the Automerge chunk hash (SHA-256 after the 8-byte
-  chunk magic and checksum header) for a real change. An epoch with no retained
-  change is proved by its authenticated confirmation; the empty-log own
-  confirmation is the same proof.
+  and verifies `Automerge.decodeChange(plaintext).hash === change_id`, the same
+  decoder and change-hash rule as ordinary sync. An epoch with no retained change
+  is proved by its authenticated confirmation; the empty-log own confirmation is
+  the same proof.
 - A failed step drops the provisional handles and fails closed with
   `grant_unverified`, `membership_unverified`, `transition_unverified`, or
   `decrypt_failed`. Activation is never attempted.
-- Two tabs use a canonical per-`(scope, pairing)` Web Lock and the account
+- Two tabs use one canonical per-scoped-device Web Lock and the account
   generation fence. Approval and activation recheck the live session and the
-  generation before and after the proof.
+  generation before and after the proof; cleanup is conditional on the
+  `(pairing_id, round)` it observed.
 
 ## Round 1 review revisions
 
@@ -291,14 +295,45 @@ implementation. The resolved changes are:
   the manifest, membership, confirmation, transition, wrap, missing-epoch,
   expiry, and lost-approval failures.
 
+## Round 2 review revisions
+
+The round 2 review found no blocking issues and requested eight hardening
+changes. The resolved changes are:
+
+- Enrollment prefix and retained-change scans use validated monotonic cursor
+  progress under the same 10,000-page ceiling as the Phase 6 prefix staging path;
+  they no longer derive a page budget from `ceil(highWater / 100)`, which was
+  wrong for byte-capped pages. The pending-device peek fails closed on an
+  incomplete scan.
+- Status identity, including `pairing_id`, is checked before a reset is
+  interpreted; an inconsistent `last_reset` is `pairing_round_stale` rather
+  than a SAS burn, and `confirmCompared` resolves the round first.
+- Malformed first-page grants and `roster_mismatch` proof failures use the
+  terminal `grant_unverified` burn path; a transient cancel failure leaves a
+  minimal round-bound cancel record that the next reservation retries after
+  dropping the staged bytes.
+- Startup and timer expiry sweeps share the scoped per-device lock, pin writes
+  recheck the deadline, local expiry attempts a round-bound `user_cancel`, and
+  the shell caches one coordinator per scope with an explicit `close()`.
+- An exact approval remains readable by the original approver after the
+  recipient activates; the trusted browser reuses its saved request for that
+  read-back and does not cancel an already-approved pairing when its local draft
+  is missing.
+- Approval authority diagnosis uses a fresh clock and a true mid-flight D1 batch
+  test; opportunistic cleanup runs only after device eligibility and both
+  creation rate buckets pass.
+- The documentation now lists the three additional 409 codes, the approval and
+  cancel records, the Automerge hash rule, the scoped per-device lock, and the
+  creation/timer sweep.
+
 ## Local verification (2026-12-07)
 
 | Command                                                                            | Result                    |
 | ---------------------------------------------------------------------------------- | ------------------------- |
 | `just fmt` and `just lint`                                                         | passed, 0 errors/warnings |
 | `just test`                                                                        | 186 passed                |
-| `just test-d1`                                                                     | 554 passed                |
-| `just test-browser`                                                                | 184 passed                |
+| `just test-d1`                                                                     | 557 passed                |
+| `just test-browser`                                                                | 193 passed                |
 | `just test-sync`                                                                   | 49 passed, 1 skipped      |
 | `just test-session-proof`                                                          | 18 passed, 3 skipped      |
 | `nix build path:.#web path:.#api path:.#release`                                   | three outputs built       |
