@@ -1850,6 +1850,100 @@ describe("approval staging", () => {
     expect((await epochByVersion(1)).share_count).toBe(2);
   });
 
+  it("rejects an activated approval receipt past its read-back deadline", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await revealedPairing(repository);
+    const fixture = await grantFixture();
+    expect((await approve(repository, fixture)).status).toBe("approved");
+    expect((await activate(repository, fixture)).status).toBe("activated");
+    const later = NOW + 1_300_000;
+    await env.DB.prepare(
+      "UPDATE sessions SET recent_auth_at = ?2 WHERE digest = ?1",
+    )
+      .bind(sessionDigest, later)
+      .run();
+    const late = createE2eeTransactionRepository(env.DB, {
+      now: () => later,
+      rateLimit: async () => {},
+    });
+    const failure = await captureError(() => approve(late, fixture));
+    expect(failure).toMatchObject({ code: "pairing_expired" });
+    expect(await countRows("pairing_grant_snapshots")).toBe(1);
+    expect((await epochByVersion(1)).share_count).toBe(2);
+  });
+
+  it("returns the exact snapshot when a batch race reaches diagnosis after activation", async () => {
+    await seedEpochOne();
+    const normal = repositoryFor(env.DB);
+    await revealedPairing(normal);
+    const fixture = await grantFixture();
+    const racing = faultyDb({
+      beforeBatch: async () => {
+        await approve(normal, fixture);
+        await activate(normal, fixture);
+      },
+    });
+    const result = await approve(repositoryFor(racing), fixture);
+    expect(result.status).toBe("read_back");
+    expect(result.snapshot.grantId).toBe(fixture.grantId);
+    expect(await countRows("pairing_grant_snapshots")).toBe(1);
+    expect((await epochByVersion(1)).share_count).toBe(2);
+    expect((await deviceBy(deviceB.device_id)).state).toBe("active");
+  });
+
+  it("uses a fresh clock for a recent-auth deadline crossed after preflight", async () => {
+    await seedEpochOne();
+    await revealedPairing((await context()).repository);
+    const fixture = await grantFixture();
+    let clock = NOW;
+    const racing = faultyDb({
+      beforeBatch: () => {
+        clock = NOW + 300_001;
+      },
+      failAt: 0,
+    });
+    const repository = createE2eeTransactionRepository(racing, {
+      now: () => clock,
+      rateLimit: async () => {},
+    });
+    const failure = await captureError(() => approve(repository, fixture));
+    expect(failure).toMatchObject({ code: "recent_auth_required" });
+    expect(await countRows("pairing_grant_snapshots")).toBe(0);
+    expect((await epochByVersion(1)).share_count).toBe(1);
+  });
+
+  it("does not expire a newer round from a stale approval diagnosis", async () => {
+    await seedEpochOne();
+    const normal = repositoryFor(env.DB);
+    await revealedPairing(normal);
+    const fixture = await grantFixture();
+    let clock = NOW;
+    const racing = faultyDb({
+      beforeBatch: async () => {
+        await normal.rejectPairing({
+          ownerId,
+          documentId,
+          pairingId,
+          expectedRound: 1,
+          deviceId: deviceA.device_id,
+          rejectId: b64url(bytes(0x11, 16)),
+        });
+        clock = NOW + 600_001;
+      },
+      failAt: 0,
+    });
+    const repository = createE2eeTransactionRepository(racing, {
+      now: () => clock,
+      rateLimit: async () => {},
+    });
+    const failure = await captureError(() => approve(repository, fixture));
+    expect(failure).toMatchObject({ code: "pairing_round_stale" });
+    const row = await pairingState();
+    expect(row.state).toBe("reserved");
+    expect(row.round).toBe(2);
+  });
+
   it("reads back an exact approval after the recipient activates", async () => {
     await seedEpochOne();
     const { repository } = await context();

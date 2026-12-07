@@ -891,11 +891,14 @@ export function createE2eeTransactionRepository(db, options = {}) {
     ownerId,
     documentId,
     pairingId,
+    expectedRound,
     current,
   ) {
     const row = await pairingRow(ownerId, documentId, pairingId);
-    if (row && isLivePairingState(row.state) && row.expires_at <= current)
-      await expirePairing(row, row.round, current);
+    if (!row) return;
+    if (row.round !== expectedRound) throw new SyncError("pairing_round_stale");
+    if (isLivePairingState(row.state) && row.expires_at <= current)
+      await expirePairing(row, expectedRound, current);
   }
 
   async function approvalAuthorityError({
@@ -1936,12 +1939,47 @@ export function createE2eeTransactionRepository(db, options = {}) {
     ]);
   }
 
+  async function readApprovalSnapshot({
+    ownerId,
+    documentId,
+    pairingId,
+    deviceId,
+    sessionDigest,
+    credentialDigest,
+    identity,
+    row,
+  }) {
+    const current = currentTime();
+    const lost = await approvalAuthorityError({
+      ownerId,
+      sessionDigest,
+      credentialDigest,
+      deviceId,
+      current,
+    });
+    if (lost) throw lost;
+    const stored = await snapshotRow(ownerId, documentId, pairingId);
+    if (!stored || stored.expires_at <= current)
+      throw new SyncError("pairing_expired");
+    if (!matchesSnapshot(stored, identity)) return null;
+    const keyState = await keyStateRow(documentId);
+    return {
+      status: "read_back",
+      pairing: pairingStateRecord(row),
+      snapshot: snapshotRecord(stored),
+      keyState: keyState ? keyStateWire(keyState) : null,
+      epoch: epochRecord(await epochRow(documentId, stored.base_key_version)),
+    };
+  }
+
   async function diagnoseApprovalFailure({
     ownerId,
     documentId,
     pairingId,
     deviceId,
     expectedRound,
+    sessionDigest,
+    credentialDigest,
     identity,
   }) {
     const current = currentTime();
@@ -1952,18 +1990,18 @@ export function createE2eeTransactionRepository(db, options = {}) {
       await expirePairing(row, expectedRound, current);
     const keyState = await keyStateRow(documentId);
     const keyStateWireValue = keyState ? keyStateWire(keyState) : null;
-    if (row.state === "approved") {
-      const stored = await snapshotRow(ownerId, documentId, pairingId);
-      if (stored && matchesSnapshot(stored, identity))
-        return {
-          status: "read_back",
-          pairing: pairingStateRecord(row),
-          snapshot: snapshotRecord(stored),
-          keyState: keyStateWireValue,
-          epoch: epochRecord(
-            await epochRow(documentId, stored.base_key_version),
-          ),
-        };
+    if (row.state === "approved" || row.state === "activated") {
+      const readBack = await readApprovalSnapshot({
+        ownerId,
+        documentId,
+        pairingId,
+        deviceId,
+        sessionDigest,
+        credentialDigest,
+        identity,
+        row,
+      });
+      if (readBack) return readBack;
       throw conflict("key_state_conflict", keyStateWireValue);
     }
     if (!isLivePairingState(row.state)) throw new SyncError("pairing_replayed");
@@ -2758,7 +2796,10 @@ export function createE2eeTransactionRepository(db, options = {}) {
       if (newDevice.state === "revoked") throw new SyncError("device_revoked");
       if (
         newDevice.state !== "pending" &&
-        !(row.state === "activated" && newDevice.state === "active")
+        !(
+          (row.state === "approved" || row.state === "activated") &&
+          newDevice.state === "active"
+        )
       )
         throw new SyncError("pairing_replayed");
       // Canonical validation is live-free, so an already-approved retry is
@@ -2796,18 +2837,18 @@ export function createE2eeTransactionRepository(db, options = {}) {
         rosterBytes: envelope.proposedRosterBytes,
       };
       if (row.state === "approved" || row.state === "activated") {
-        const stored = await snapshotRow(ownerId, documentId, pairingId);
+        const readBack = await readApprovalSnapshot({
+          ownerId,
+          documentId,
+          pairingId,
+          deviceId,
+          sessionDigest: sessionBytes,
+          credentialDigest: credentialBytes,
+          identity,
+          row,
+        });
+        if (readBack) return readBack;
         const keyState = await keyStateRow(documentId);
-        if (stored && matchesSnapshot(stored, identity))
-          return {
-            status: "read_back",
-            pairing: pairingStateRecord(row),
-            snapshot: snapshotRecord(stored),
-            keyState: keyState ? keyStateWire(keyState) : null,
-            epoch: epochRecord(
-              await epochRow(documentId, stored.base_key_version),
-            ),
-          };
         throw conflict(
           "key_state_conflict",
           keyState ? keyStateWire(keyState) : null,
@@ -2932,6 +2973,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
           ownerId,
           documentId,
           pairingId,
+          row.round,
           failedAt,
         );
         const lost = await approvalAuthorityError({
@@ -2948,6 +2990,8 @@ export function createE2eeTransactionRepository(db, options = {}) {
           pairingId,
           deviceId,
           expectedRound: row.round,
+          sessionDigest: sessionBytes,
+          credentialDigest: credentialBytes,
           identity,
         });
       }
@@ -2957,6 +3001,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
           ownerId,
           documentId,
           pairingId,
+          row.round,
           failedAt,
         );
         const lost = await approvalAuthorityError({
@@ -2973,6 +3018,8 @@ export function createE2eeTransactionRepository(db, options = {}) {
           pairingId,
           deviceId,
           expectedRound: row.round,
+          sessionDigest: sessionBytes,
+          credentialDigest: credentialBytes,
           identity,
         });
       }
