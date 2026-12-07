@@ -326,14 +326,37 @@ changes. The resolved changes are:
   cancel records, the Automerge hash rule, the scoped per-device lock, and the
   creation/timer sweep.
 
+## Round 3 review revisions
+
+Round 3 had no blocking findings. The six consolidated hardening items were:
+
+- The durable cancel retry record is written before the first cancel request;
+  SAS burns use the same lifecycle, and `device_session_invalid` keeps the
+  record until a later credential refresh flushes it.
+- An inconsistent reset or identity response is `pairing_round_stale` without
+  deleting the pinned state. A verified continuation requires a matching
+  committed reset record. Server `pairing_round_stale`/`pairing_expired` reveal
+  errors are preserved rather than converted to `sas_mismatch`.
+- Approval read-back has one authority-checked, receipt-deadline-checked path
+  for normal and post-batch diagnosis, including a pairing that activates
+  between the row and recipient reads.
+- Passive startup/timer expiry sweeps use the scoped device lock without
+  `verifySession` or a session-touch request; user operations and remote
+  mutations keep the live authority check. Local expiry still clears the pin
+  when the session is inactive.
+- Approval failure diagnosis keeps the admission `expectedRound` fence before
+  expiring a pairing, and uses a fresh clock.
+- A closed coordinator is evicted from the shell cache and recreated with a
+  fresh startup sweep and timer; resume/reveal errors remain retryable.
+
 ## Local verification (2026-12-07)
 
 | Command                                                                            | Result                    |
 | ---------------------------------------------------------------------------------- | ------------------------- |
 | `just fmt` and `just lint`                                                         | passed, 0 errors/warnings |
 | `just test`                                                                        | 186 passed                |
-| `just test-d1`                                                                     | 557 passed                |
-| `just test-browser`                                                                | 193 passed                |
+| `just test-d1`                                                                     | 561 passed                |
+| `just test-browser`                                                                | 199 passed                |
 | `just test-sync`                                                                   | 49 passed, 1 skipped      |
 | `just test-session-proof`                                                          | 18 passed, 3 skipped      |
 | `nix build path:.#web path:.#api path:.#release`                                   | three outputs built       |
