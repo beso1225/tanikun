@@ -152,6 +152,7 @@ const PAGE = `<!doctype html>
           this.reserveGate = null;
           this.cancelErrorCode = null;
           this.cancelResponseStatus = null;
+          this.statusErrorOnce = false;
           this.cancelMalformedOnce = false;
           this.revealErrorCode = null;
           this.failApproveOnce = false;
@@ -371,6 +372,10 @@ const PAGE = `<!doctype html>
             return error("pairing_round_stale", 409);
 
           if (method === "GET" && action === null) {
+            if (this.statusErrorOnce) {
+              this.statusErrorOnce = false;
+              throw new TypeError("network");
+            }
             const newDevice = this.devices.get(pairing.new_device_id);
             const trustedDevice = pairing.trusted_device_id
               ? this.devices.get(pairing.trusted_device_id)
@@ -3658,4 +3663,77 @@ test("non-terminal and malformed cancel responses retain the retry record", asyn
     assert.equal(outcome.serverState, "canceled", outcome.scenario);
     assert.equal(outcome.after, null, outcome.scenario);
   }
+});
+
+test("an inconclusive failure-cancel response retains the retry record", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const reserved = await harness.newCoordinator.reserveAsNewDevice();
+      const pairingId = reserved.pairingId;
+      await harness.trustedCoordinator.joinAsTrustedDevice(pairingId);
+      await harness.newCoordinator.readSas(pairingId);
+      harness.worker.pairings.get(pairingId).trusted_commitment =
+        globalThis.enrollmentTest.b64(globalThis.enrollmentTest.random(32));
+      harness.worker.cancelResponseStatus = "reserved";
+      let code = null;
+      try {
+        await harness.newCoordinator.readSas(pairingId);
+      } catch (error) {
+        code = error.code;
+      }
+      const retained = await harness.newStore.readCancel(harness.newScope);
+      const stateBefore = harness.worker.pairings.get(pairingId).state;
+      harness.worker.cancelResponseStatus = null;
+      const fresh = await harness.newCoordinator.reserveAsNewDevice();
+      return {
+        code,
+        retained,
+        stateBefore,
+        fresh,
+        stateAfter: harness.worker.pairings.get(pairingId).state,
+        after: await harness.newStore.readCancel(harness.newScope),
+      };
+    }),
+  );
+  assert.equal(result.code, "sas_mismatch");
+  assert.notEqual(result.retained, null);
+  assert.equal(result.stateBefore, "trusted_committed");
+  assert.match(result.fresh.pairingId, /^[A-Za-z0-9_-]{22}$/u);
+  assert.equal(result.stateAfter, "failed");
+  assert.equal(result.after, null);
+});
+
+test("a transient status failure during cancel keeps the cancel intent", async () => {
+  const result = await withPage(async (page) =>
+    page.evaluate(async () => {
+      const harness = await globalThis.enrollmentTest.makeHarness();
+      const reserved = await harness.newCoordinator.reserveAsNewDevice();
+      const pairingId = reserved.pairingId;
+      harness.worker.statusErrorOnce = true;
+      let code = null;
+      try {
+        await harness.newCoordinator.cancel(pairingId);
+      } catch (error) {
+        code = error.code;
+      }
+      const retained = await harness.newStore.readCancel(harness.newScope);
+      const pin = await harness.newStore.readPairingPin(harness.newScope);
+      const fresh = await harness.newCoordinator.reserveAsNewDevice();
+      return {
+        code,
+        retained,
+        pin,
+        fresh,
+        serverState: harness.worker.pairings.get(pairingId).state,
+        after: await harness.newStore.readCancel(harness.newScope),
+      };
+    }),
+  );
+  assert.equal(result.code, "network");
+  assert.notEqual(result.retained, null);
+  assert.notEqual(result.pin, null);
+  assert.match(result.fresh.pairingId, /^[A-Za-z0-9_-]{22}$/u);
+  assert.equal(result.serverState, "canceled");
+  assert.equal(result.after, null);
 });

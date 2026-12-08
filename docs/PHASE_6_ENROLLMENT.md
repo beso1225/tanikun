@@ -394,6 +394,18 @@ new round-bound `user_cancel`, and reports success only after a terminal server
 state. Non-terminal and malformed cancel responses retain the durable retry
 record; cryptographic burn failures remain tied to the round that failed.
 
+## Round 7 review revisions
+
+Round 7 had no blocking findings. The two final hardening items were:
+
+- Failure cancellations use the same terminal-response check as foreground
+  cancellation; a non-terminal HTTP 200 keeps the round-bound durable intent and
+  is flushed by the next authorized action. Cryptographic burns still never
+  retarget a newer round.
+- A user cancellation persists its known pin/reset round before the first status
+  read, so a transient network failure during that read preserves the intent for
+  a later foreground flush.
+
 ## Local verification (2026-12-07)
 
 | Command                                                                            | Result                    |
@@ -401,7 +413,7 @@ record; cryptographic burn failures remain tied to the round that failed.
 | `just fmt` and `just lint`                                                         | passed, 0 errors/warnings |
 | `just test`                                                                        | 186 passed                |
 | `just test-d1`                                                                     | 562 passed                |
-| `just test-browser`                                                                | 208 passed                |
+| `just test-browser`                                                                | 210 passed                |
 | `just test-sync`                                                                   | 49 passed, 1 skipped      |
 | `just test-session-proof`                                                          | 18 passed, 3 skipped      |
 | `nix build path:.#web path:.#api path:.#release`                                   | three outputs built       |

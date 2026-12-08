@@ -1806,11 +1806,12 @@ export function createEnrollmentCoordinator({
   async function cancelRound(pairingId, pin, reason) {
     if (!pin) return true;
     try {
-      await transport.cancel(scope.documentId, pairingId, {
+      const response = await transport.cancel(scope.documentId, pairingId, {
         expected_round: pin.round,
         reason,
       });
-      return true;
+      const state = response?.pairing?.state ?? response?.status;
+      return isTerminalCancelState(state);
     } catch (error) {
       // A burn is tied to the round that failed. A stale result means that
       // round is already gone, so do not retarget a newer live round.
@@ -2620,16 +2621,36 @@ export function createEnrollmentCoordinator({
 
     async cancel(pairingId, reason = "user_cancel") {
       return withDeviceLock(async () => {
+        const pin = await readPin();
+        const reset = await grants.readReset(scope);
+        const knownRound =
+          pin?.pairingId === pairingId
+            ? pin.round
+            : reset?.pairingId === pairingId
+              ? reset.toRound
+              : null;
+        if (knownRound === null) {
+          if (!(await flushCancel())) fail("temporarily_unavailable");
+          return { status: "canceled" };
+        }
+        // Persist the intent from local state before the first status read so
+        // a transient network failure cannot lose the user's cancellation.
+        let record = await recordCancelIntent(
+          pairingId,
+          { pairingId, round: knownRound },
+          reason,
+        );
         const targetRound = await resolveCancelTarget(pairingId);
         if (targetRound === null) {
           if (!(await flushCancel())) fail("temporarily_unavailable");
           return { status: "canceled" };
         }
-        const record = await recordCancelIntent(
-          pairingId,
-          { pairingId, round: targetRound },
-          reason,
-        );
+        if (record.round !== targetRound)
+          record = await recordCancelIntent(
+            pairingId,
+            { pairingId, round: targetRound },
+            reason,
+          );
         let outcome = await attemptCancel(record);
         if (
           !outcome.confirmed &&
