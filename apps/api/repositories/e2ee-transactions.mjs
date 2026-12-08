@@ -51,6 +51,7 @@ import {
   E2eeError,
   encodeBase64Url,
   encodeGrantManifest,
+  decodeGrantManifest,
   encodeRoster,
   validateGrant,
 } from "../../../packages/sync-contract/e2ee.mjs";
@@ -58,6 +59,7 @@ import {
   E2EE_RATE_LIMIT_POLICIES,
   E2EE_ROTATION_SPACING_MS,
 } from "../rate-limits/policy.mjs";
+import { AUTH_STORAGE_LIMITS } from "./auth-data.mjs";
 import {
   E2EE_STORAGE_LIMITS,
   bytesToBase64Url,
@@ -723,6 +725,10 @@ function activationGuardSql(clock) {
   return `UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND (active_key_version <> ?2 OR rotation_id <> ?3 OR roster_hash <> ?4 OR write_paused = 1 OR NOT EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?1 AND e.key_version = ?2 AND e.closed_at IS NULL) OR NOT EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?5 AND t.owner_id = ?6 AND t.state = 'active') OR NOT EXISTS (SELECT 1 FROM devices n WHERE n.device_id = ?7 AND n.owner_id = ?6 AND n.state = 'pending') OR NOT EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?8 AND s.user_id = ?6 AND s.revoked_at IS NULL AND s.expires_at > ${clock(13)} AND s.idle_expires_at > ${clock(13)}) OR NOT EXISTS (SELECT 1 FROM pairing_grant_snapshots g WHERE g.pairing_id = ?10 AND g.grant_id = ?11 AND g.manifest_mac = ?12 AND g.expires_at > ${clock(13)}))`;
 }
 
+function approvalAuthorityGuardSql(clockIndex) {
+  return `UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND (NOT EXISTS (SELECT 1 FROM sessions s WHERE s.digest = ?2 AND s.user_id = ?3 AND s.revoked_at IS NULL AND s.expires_at > ${clockSql(clockIndex)} AND s.idle_expires_at > ${clockSql(clockIndex)} AND s.recent_auth_at IS NOT NULL AND s.recent_auth_at > ${clockSql(clockIndex)} - ?4) OR NOT EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?5 AND t.owner_id = ?3 AND t.state = 'active' AND t.credential_digest = ?6 AND t.credential_expires_at > ${clockSql(clockIndex)}))`;
+}
+
 export function createE2eeTransactionRepository(db, options = {}) {
   const { now = Date.now, rateLimit } = options;
   const testClock = typeof options.now === "function";
@@ -871,10 +877,61 @@ export function createE2eeTransactionRepository(db, options = {}) {
 
   function sessionRow(ownerId, sessionDigest) {
     return read(
-      "SELECT digest, user_id, expires_at, idle_expires_at, revoked_at FROM sessions WHERE digest = ?1 AND user_id = ?2",
+      "SELECT digest, user_id, expires_at, idle_expires_at, recent_auth_at, revoked_at FROM sessions WHERE digest = ?1 AND user_id = ?2",
       sessionDigest,
       ownerId,
     );
+  }
+
+  // The approval batch's authority predicate. The route's admission is the
+  // first check; this one runs in the same D1 batch as the snapshot insert and
+  // share debit, so a revoked session, expired recent-auth window, or rotated
+  // device credential cannot publish a grant after admission.
+  async function expireApprovalPairingIfNeeded(
+    ownerId,
+    documentId,
+    pairingId,
+    expectedRound,
+    current,
+  ) {
+    const row = await pairingRow(ownerId, documentId, pairingId);
+    if (!row) return;
+    if (row.round !== expectedRound) throw new SyncError("pairing_round_stale");
+    if (isLivePairingState(row.state) && row.expires_at <= current)
+      await expirePairing(row, expectedRound, current);
+  }
+
+  async function approvalAuthorityError({
+    ownerId,
+    sessionDigest,
+    credentialDigest,
+    deviceId,
+    current,
+  }) {
+    const session = await sessionRow(ownerId, sessionDigest);
+    if (
+      !session ||
+      session.user_id !== ownerId ||
+      session.revoked_at !== null ||
+      session.expires_at <= current ||
+      session.idle_expires_at <= current
+    )
+      return new SyncError("unauthorized");
+    if (
+      session.recent_auth_at === null ||
+      session.recent_auth_at <= current - AUTH_STORAGE_LIMITS.recentAuthWindowMs
+    )
+      return new SyncError("recent_auth_required");
+    const device = await deviceRow(ownerId, deviceId);
+    if (!device || device.state === "revoked")
+      return new SyncError("device_revoked");
+    if (
+      device.state !== "active" ||
+      !sameBytes(device.credential_digest, credentialDigest) ||
+      device.credential_expires_at <= current
+    )
+      return new SyncError("device_session_invalid");
+    return null;
   }
 
   function ledgerRow(documentId, kind, operationId) {
@@ -1884,12 +1941,47 @@ export function createE2eeTransactionRepository(db, options = {}) {
     ]);
   }
 
+  async function readApprovalSnapshot({
+    ownerId,
+    documentId,
+    pairingId,
+    deviceId,
+    sessionDigest,
+    credentialDigest,
+    identity,
+    row,
+  }) {
+    const current = currentTime();
+    const lost = await approvalAuthorityError({
+      ownerId,
+      sessionDigest,
+      credentialDigest,
+      deviceId,
+      current,
+    });
+    if (lost) throw lost;
+    const stored = await snapshotRow(ownerId, documentId, pairingId);
+    if (!stored || stored.expires_at <= current)
+      throw new SyncError("pairing_expired");
+    if (!matchesSnapshot(stored, identity)) return null;
+    const keyState = await keyStateRow(documentId);
+    return {
+      status: "read_back",
+      pairing: pairingStateRecord(row),
+      snapshot: snapshotRecord(stored),
+      keyState: keyState ? keyStateWire(keyState) : null,
+      epoch: epochRecord(await epochRow(documentId, stored.base_key_version)),
+    };
+  }
+
   async function diagnoseApprovalFailure({
     ownerId,
     documentId,
     pairingId,
     deviceId,
     expectedRound,
+    sessionDigest,
+    credentialDigest,
     identity,
   }) {
     const current = currentTime();
@@ -1900,18 +1992,18 @@ export function createE2eeTransactionRepository(db, options = {}) {
       await expirePairing(row, expectedRound, current);
     const keyState = await keyStateRow(documentId);
     const keyStateWireValue = keyState ? keyStateWire(keyState) : null;
-    if (row.state === "approved") {
-      const stored = await snapshotRow(ownerId, documentId, pairingId);
-      if (stored && matchesSnapshot(stored, identity))
-        return {
-          status: "read_back",
-          pairing: pairingStateRecord(row),
-          snapshot: snapshotRecord(stored),
-          keyState: keyStateWireValue,
-          epoch: epochRecord(
-            await epochRow(documentId, stored.base_key_version),
-          ),
-        };
+    if (row.state === "approved" || row.state === "activated") {
+      const readBack = await readApprovalSnapshot({
+        ownerId,
+        documentId,
+        pairingId,
+        deviceId,
+        sessionDigest,
+        credentialDigest,
+        identity,
+        row,
+      });
+      if (readBack) return readBack;
       throw conflict("key_state_conflict", keyStateWireValue);
     }
     if (!isLivePairingState(row.state)) throw new SyncError("pairing_replayed");
@@ -2053,6 +2145,17 @@ export function createE2eeTransactionRepository(db, options = {}) {
       await admit([E2EE_RATE_LIMIT_POLICIES.pairingCreationAccount], {
         account: ownerId,
       });
+      // Opportunistic, bounded cleanup of pairings and snapshots whose
+      // read-back window closed. It runs only after admission and both creation
+      // buckets pass, and never reclaims the independent share counter.
+      try {
+        await sideRecords.cleanupExpired({
+          limit: E2EE_STORAGE_LIMITS.cleanupBatch,
+        });
+      } catch {
+        // Cleanup is opportunistic; reservation correctness does not depend on
+        // it and a storage failure is handled by the reservation's own writes.
+      }
       await sideRecords.reservePairing({
         ownerId,
         documentId,
@@ -2502,6 +2605,146 @@ export function createE2eeTransactionRepository(db, options = {}) {
       };
     },
 
+    // The approved new device's frozen grant snapshot and the immutable closed
+    // historical epochs. It never reads a live base row: the base key state,
+    // active-epoch memberships, confirmations, entering transition, and the
+    // caller's own wraps all come from the stored manifest. Historical closed
+    // epochs below the base are the only live rows read, and they are immutable.
+    // `after` is an exclusive key-version cursor with at most
+    // `E2EE_LIMITS.maxEpochPage` records in one page.
+    async readPairingKeyMaterial({
+      ownerId,
+      documentId,
+      pairingId,
+      deviceId,
+      after = 0,
+      limit = E2EE_LIMITS.maxEpochPage,
+    }) {
+      const current = currentTime();
+      await ownedDocument(ownerId, documentId);
+      requirePairingId(pairingId);
+      requireDeviceId(deviceId);
+      if (!Number.isSafeInteger(after) || after < 0)
+        throw new SyncError("malformed_request");
+      if (
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > E2EE_LIMITS.maxEpochPage
+      )
+        throw new SyncError("malformed_request");
+      const row = await requirePairingRow(ownerId, documentId, pairingId);
+      if (row.new_device_id !== deviceId) throw new SyncError("not_found");
+      const device = await deviceRow(ownerId, deviceId);
+      if (!device) throw new SyncError("not_found");
+      if (device.state === "revoked") throw new SyncError("device_revoked");
+      if (isLivePairingState(row.state) && row.expires_at <= current) {
+        await expirePairing(row, row.round, current);
+        throw new SyncError("pairing_expired");
+      }
+      if (row.state === "activated") throw new SyncError("pairing_replayed");
+      if (!isLivePairingState(row.state))
+        throw new SyncError("pairing_replayed");
+      if (row.state !== "approved") {
+        const keyState = await keyStateRow(documentId);
+        if (device.state === "pending") throw new SyncError("device_pending");
+        throw conflict(
+          "key_state_conflict",
+          keyState ? keyStateWire(keyState) : null,
+        );
+      }
+      const stored = await snapshotRow(ownerId, documentId, pairingId);
+      if (!stored || stored.expires_at <= current)
+        throw new SyncError("pairing_expired");
+      const manifestBytes = toBytes(stored.manifest);
+      const proposedRosterBytes = toBytes(stored.proposed_roster);
+      if (!manifestBytes || !proposedRosterBytes)
+        throw new SyncError("temporarily_unavailable");
+      let manifest;
+      try {
+        manifest = decodeGrantManifest(manifestBytes);
+      } catch {
+        throw new SyncError("temporarily_unavailable");
+      }
+      if (
+        manifest.document_id !== documentId ||
+        manifest.pairing_id !== pairingId ||
+        manifest.round !== row.round ||
+        manifest.new_device_id !== deviceId ||
+        manifest.new_public_key.x !== device.public_key_x ||
+        manifest.new_public_key.y !== device.public_key_y ||
+        row.trusted_device_id === null ||
+        manifest.trusted_device_id !== row.trusted_device_id
+      )
+        throw new SyncError("temporarily_unavailable");
+      const baseVersion = stored.base_key_version;
+      const wraps = manifest.wraps.map((entry) => ({
+        document_id: documentId,
+        key_version: entry.key_version,
+        device_id: deviceId,
+        wrap_algorithm: wrapAlgorithm,
+        suite: wrapSuite,
+        context: "enrollment",
+        sender_device_id: manifest.trusted_device_id,
+        sender_public_key: manifest.trusted_public_key,
+        recipient_device_id: deviceId,
+        recipient_public_key: manifest.new_public_key,
+        ephemeral_public_key: entry.ephemeral_public_key,
+        hkdf_salt: entry.hkdf_salt,
+        nonce: entry.nonce,
+        wrapped_key: entry.wrapped_key,
+        pairing_id: pairingId,
+        sas_transcript_binding: manifest.sas_transcript_binding,
+      }));
+      for (const wrap of wraps) requireKeyEnvelope(wrap);
+      const historical =
+        baseVersion === 1
+          ? []
+          : await readAll(
+              `SELECT ${epochColumns} FROM document_epochs WHERE document_id = ?1 AND key_version < ?2 AND closed_at IS NOT NULL ORDER BY key_version`,
+              documentId,
+              baseVersion,
+            );
+      const page = historical
+        .filter((epoch) => epoch.key_version > after)
+        .slice(0, limit);
+      const versions = page.map((epoch) => epoch.key_version);
+      const memberships = [];
+      const confirmations = [];
+      const transitions = [];
+      for (const keyVersion of versions) {
+        memberships.push(...(await membershipWires(documentId, keyVersion)));
+        confirmations.push(
+          ...(await confirmationWires(documentId, keyVersion)),
+        );
+        const transition = await transitionWireRow(documentId, keyVersion);
+        if (transition) transitions.push(transition);
+      }
+      return {
+        pairing: pairingStateRecord(row),
+        grantId: stored.grant_id,
+        baseKeyVersion: baseVersion,
+        baseRotationId: stored.base_rotation_id,
+        baseRosterHash: bytesToBase64Url(stored.base_roster_hash),
+        proposedRosterHash: bytesToBase64Url(stored.proposed_roster_hash),
+        manifest,
+        manifestBytes,
+        manifestMac: bytesToBase64Url(stored.manifest_mac),
+        proposedRoster: proposedRosterBytes,
+        wraps,
+        epochs: page.map(epochRecord),
+        memberships,
+        confirmations,
+        transitions,
+        page: {
+          after,
+          nextAfter: versions.length === 0 ? after : versions.at(-1),
+          hasMore:
+            historical.length > 0 &&
+            historical.at(-1).key_version > (versions.at(-1) ?? after),
+        },
+      };
+    },
+
     // Approval stages one immutable grant snapshot, debits exactly one durable
     // active-epoch share, and moves the pairing to `approved`, all in one batch.
     // The parsed manifest is validated with the shared canonical encoder, its
@@ -2516,10 +2759,17 @@ export function createE2eeTransactionRepository(db, options = {}) {
       pairingId,
       expectedRound,
       deviceId,
+      sessionDigest,
+      credentialDigest,
       grantId,
       grant,
     }) {
       const current = currentTime();
+      const sessionBytes = requireDigestBytes(sessionDigest, "session_digest");
+      const credentialBytes = requireDigestBytes(
+        credentialDigest,
+        "credential_digest",
+      );
       const row = await admission({
         ownerId,
         documentId,
@@ -2535,10 +2785,24 @@ export function createE2eeTransactionRepository(db, options = {}) {
       if (!approver) throw new SyncError("not_found");
       if (approver.state === "revoked") throw new SyncError("device_revoked");
       if (approver.state !== "active") throw new SyncError("device_pending");
+      const lostAuthority = await approvalAuthorityError({
+        ownerId,
+        sessionDigest: sessionBytes,
+        credentialDigest: credentialBytes,
+        deviceId,
+        current,
+      });
+      if (lostAuthority) throw lostAuthority;
       const newDevice = await deviceRow(ownerId, row.new_device_id);
       if (!newDevice) throw new SyncError("not_found");
       if (newDevice.state === "revoked") throw new SyncError("device_revoked");
-      if (newDevice.state !== "pending")
+      if (
+        newDevice.state !== "pending" &&
+        !(
+          (row.state === "approved" || row.state === "activated") &&
+          newDevice.state === "active"
+        )
+      )
         throw new SyncError("pairing_replayed");
       // Canonical validation is live-free, so an already-approved retry is
       // answered from the immutable snapshot before any live base check.
@@ -2574,19 +2838,19 @@ export function createE2eeTransactionRepository(db, options = {}) {
         manifestMacBytes,
         rosterBytes: envelope.proposedRosterBytes,
       };
-      if (row.state === "approved") {
-        const stored = await snapshotRow(ownerId, documentId, pairingId);
+      if (row.state === "approved" || row.state === "activated") {
+        const readBack = await readApprovalSnapshot({
+          ownerId,
+          documentId,
+          pairingId,
+          deviceId,
+          sessionDigest: sessionBytes,
+          credentialDigest: credentialBytes,
+          identity,
+          row,
+        });
+        if (readBack) return readBack;
         const keyState = await keyStateRow(documentId);
-        if (stored && matchesSnapshot(stored, identity))
-          return {
-            status: "read_back",
-            pairing: pairingStateRecord(row),
-            snapshot: snapshotRecord(stored),
-            keyState: keyState ? keyStateWire(keyState) : null,
-            epoch: epochRecord(
-              await epochRow(documentId, stored.base_key_version),
-            ),
-          };
         throw conflict(
           "key_state_conflict",
           keyState ? keyStateWire(keyState) : null,
@@ -2637,6 +2901,17 @@ export function createE2eeTransactionRepository(db, options = {}) {
       let results;
       try {
         results = await db.batch([
+          db
+            .prepare(approvalAuthorityGuardSql(7))
+            .bind(
+              documentId,
+              sessionBytes,
+              ownerId,
+              AUTH_STORAGE_LIMITS.recentAuthWindowMs,
+              deviceId,
+              credentialBytes,
+              writeClock.offset,
+            ),
           db
             .prepare(
               `INSERT INTO pairing_grant_snapshots (grant_id, pairing_id, document_id, owner_id, base_key_version, base_rotation_id, base_roster_hash, proposed_roster_hash, manifest, manifest_mac, proposed_roster, created_at, expires_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 WHERE EXISTS (SELECT 1 FROM pairings p WHERE p.pairing_id = ?2 AND p.document_id = ?3 AND p.owner_id = ?4 AND p.state = 'revealed' AND p.round = ?14 AND p.expires_at > ${clockSql(22)} AND p.trusted_device_id = ?15 AND p.new_nonce IS NOT NULL AND p.new_reveal_mac IS NOT NULL AND p.trusted_nonce IS NOT NULL AND p.trusted_reveal_mac IS NOT NULL AND p.attempts = p.round - 1) AND EXISTS (SELECT 1 FROM documents d WHERE d.id = ?3 AND d.owner_id = ?4) AND EXISTS (SELECT 1 FROM document_key_state k WHERE k.document_id = ?3 AND k.active_key_version = ?5 AND k.rotation_id = ?6 AND k.roster_hash = ?7 AND k.write_paused = 0) AND EXISTS (SELECT 1 FROM document_epochs e WHERE e.document_id = ?3 AND e.key_version = ?5 AND e.closed_at IS NULL AND e.share_count < ?17) AND EXISTS (SELECT 1 FROM devices t WHERE t.device_id = ?15 AND t.owner_id = ?4 AND t.state = 'active' AND t.public_key_x = ?18 AND t.public_key_y = ?19) AND EXISTS (SELECT 1 FROM devices n WHERE n.device_id = ?16 AND n.owner_id = ?4 AND n.state = 'pending' AND n.public_key_x = ?20 AND n.public_key_y = ?21)`,
@@ -2695,24 +2970,61 @@ export function createE2eeTransactionRepository(db, options = {}) {
           keyStateGuardStatement(documentId),
         ]);
       } catch {
+        const failedAt = currentTime();
+        await expireApprovalPairingIfNeeded(
+          ownerId,
+          documentId,
+          pairingId,
+          row.round,
+          failedAt,
+        );
+        const lost = await approvalAuthorityError({
+          ownerId,
+          sessionDigest: sessionBytes,
+          credentialDigest: credentialBytes,
+          deviceId,
+          current: failedAt,
+        });
+        if (lost) throw lost;
         return diagnoseApprovalFailure({
           ownerId,
           documentId,
           pairingId,
           deviceId,
           expectedRound: row.round,
+          sessionDigest: sessionBytes,
+          credentialDigest: credentialBytes,
           identity,
         });
       }
-      if (results[0].meta.changes !== 1)
+      if (results[1].meta.changes !== 1) {
+        const failedAt = currentTime();
+        await expireApprovalPairingIfNeeded(
+          ownerId,
+          documentId,
+          pairingId,
+          row.round,
+          failedAt,
+        );
+        const lost = await approvalAuthorityError({
+          ownerId,
+          sessionDigest: sessionBytes,
+          credentialDigest: credentialBytes,
+          deviceId,
+          current: failedAt,
+        });
+        if (lost) throw lost;
         return diagnoseApprovalFailure({
           ownerId,
           documentId,
           pairingId,
           deviceId,
           expectedRound: row.round,
+          sessionDigest: sessionBytes,
+          credentialDigest: credentialBytes,
           identity,
         });
+      }
       const stored = await snapshotRow(ownerId, documentId, pairingId);
       const updated = await requirePairingRow(ownerId, documentId, pairingId);
       const nextState = await keyStateRow(documentId);

@@ -28,6 +28,7 @@ Start with the current phase documents.
 - [Phase 6 encryption, key-envelope, and device-enrollment contract](PHASE_6.md)
 - [Phase 6 device identity and credential routes (#207)](PHASE_6_DEVICE_ROUTES.md)
 - [Phase 6 session payload encryption (#208)](PHASE_6_SESSION_SYNC.md)
+- [Phase 6 approved-device enrollment (#209)](PHASE_6_ENROLLMENT.md)
 - [Phase 6 canonical E2EE fixture](contracts/e2ee-v1.json)
 - [Phase 6 E2EE decision](adr/0016-phase-6-e2ee.md)
 - [Accessibility baseline](ACCESSIBILITY.md)
