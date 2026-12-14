@@ -18,6 +18,7 @@ const statusByCode = Object.freeze({
   epoch_unknown: 409,
   key_not_initialized: 409,
   key_state_conflict: 409,
+  last_device_revocation: 409,
   nonce_reuse: 409,
   plaintext_not_allowed: 409,
   roster_mismatch: 409,

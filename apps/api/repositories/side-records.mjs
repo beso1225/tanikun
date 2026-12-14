@@ -722,6 +722,30 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       return rows.results.map(transitionWire);
     },
 
+    // The transitions that close the epochs in one key-state page. A transition
+    // is keyed by its destination epoch, so `to_key_version` is the page range.
+    async listTransitionPage(
+      ownerId,
+      documentId,
+      { afterKeyVersion = 0, throughKeyVersion } = {},
+    ) {
+      await ownedDocument(ownerId, documentId);
+      if (!Number.isSafeInteger(afterKeyVersion) || afterKeyVersion < 0)
+        throw new SyncError("malformed_request");
+      if (
+        !Number.isSafeInteger(throughKeyVersion) ||
+        throughKeyVersion <= afterKeyVersion
+      )
+        throw new SyncError("malformed_request");
+      const rows = await db
+        .prepare(
+          `SELECT ${transitionColumns} FROM epoch_transitions WHERE document_id = ?1 AND to_key_version > ?2 AND to_key_version <= ?3 ORDER BY to_key_version`,
+        )
+        .bind(documentId, afterKeyVersion, throughKeyVersion)
+        .all();
+      return rows.results.map(transitionWire);
+    },
+
     // Reservation creates round 1 and no expected round. One live pairing per
     // (document, new device); a second live reservation is pairing_replayed.
     // The pairing state machine itself belongs to issue #206.

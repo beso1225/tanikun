@@ -3,6 +3,7 @@ import {
   matchDeviceRoute,
   readPhase6DeviceConfig,
 } from "./devices.mjs";
+import { handleEpochRequest, matchEpochRoute } from "./epochs.mjs";
 import {
   handleKeyStateRequest,
   matchKeyStateRoute,
@@ -42,6 +43,11 @@ export async function handleApiRequest(request, env, dependencies = {}) {
   // namespace, so the closed response stays indistinguishable.
   if (matchKeyStateRoute(pathname) && readPhase6KeyStateConfig(env))
     return handleKeyStateRequest(request, env, dependencies);
+  // Epoch rotation and device revocation reuse the key-state Phase 6 gate: the
+  // same session, environment, gate, and exact Origin checks. A closed gate
+  // falls through to the active mode's ordinary unknown-route path.
+  if (matchEpochRoute(pathname) && readPhase6KeyStateConfig(env))
+    return handleEpochRequest(request, env, dependencies);
   // Pairing and enrollment share the same fail-closed gate. A closed gate falls
   // through to the active mode's ordinary unknown-route path.
   if (matchPairingRoute(pathname) && readPhase6PairingConfig(env))
