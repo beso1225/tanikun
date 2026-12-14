@@ -101,10 +101,11 @@ test-browser: build-web
 # 4-vCPU Linux CI runner the heaviest file (browser-sync-status, ~46s when the
 # run is healthy) reached the old 60s cap under cross-file CPU contention and
 # was cancelled, so the slow file rotated between runs. Running two files at a
-# time halves that contention, and a 120s cap keeps a slow but healthy file
-# from being cancelled. This only widens scheduling headroom: no file, test, or
-# assertion is removed. The serialized worst case measures 126s locally on an
-# 8-vCPU Mac, so the 10-minute CI step keeps a wide margin.
+# time reduces that contention, and a 120s cap keeps a slow but healthy file
+# from being cancelled. The suite measured 65-68s locally at this setting, and
+# this only widens scheduling headroom: no file, test, or assertion is removed.
+# Even the fully serialized run measures 126s on this 8-vCPU Mac, so the
+# 10-minute CI step keeps a wide margin.
 
 # Test existing browser assets without requiring the source build tools.
 test-browser-built:
