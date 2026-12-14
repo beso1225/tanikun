@@ -1464,6 +1464,78 @@ epoch-acceptance rule before appending.
 A device that cannot authenticate a transition stops with
 `transition_unverified`, keeps its cursor, and does not append.
 
+### Rotation, revocation, and key-state routes (#222)
+
+Two session-mode routes expose the transactions above. Both require the Phase 6
+gate, the exact Origin, a live session, the account-scoped
+`X-Tanikun-Device` credential, and CSRF, and only an active device may call
+them. The Worker keeps the repository's caller-authority, compare-and-set,
+roster, ledger, rate-limit, and commit checks; a route never re-authorizes a
+request on its own.
+
+| Method | Path                                      | Recent auth | Rate limit                                                 |
+| ------ | ----------------------------------------- | ----------- | ---------------------------------------------------------- |
+| POST   | `/api/v1/sync/documents/{id}/rotations`   | no          | 5 per hour per document; 60 seconds minimum spacing        |
+| POST   | `/api/v1/sync/documents/{id}/revocations` | yes         | A cutover counts as a rotation; a paused-only one does not |
+
+- The rotation body is `expected_active_key_version`, `expected_rotation_id`,
+  `expected_roster_hash`, `rotation_id`, `roster_hash`, `survivors`, `wraps`,
+  `memberships`, `confirmations`, and `transition`. It never carries a
+  revocation or a membership change.
+- The revocation body is `revocation_id`, `device_id`,
+  `expected_active_key_version`, `expected_rotation_id`,
+  `expected_roster_hash`, optional `acknowledge_unrecoverable`, and an optional
+  `cutover` with its own `rotation_id`, `roster_hash`, `survivors`, `wraps`,
+  `memberships`, `confirmations`, and `transition`. Without `cutover` the
+  request commits the intentional `write_paused` + `pending_cutover` fallback.
+- Success is `200` with the committed result. A rotation returns `key_state`,
+  `epoch`, `wraps`, `memberships`, `confirmations`, and `transition`; a
+  revocation returns `device`, `key_state`, an optional `epoch`, and `cutover`
+  (`null` for the paused-only fallback).
+- Idempotency: the same `rotation_id` with byte-equal records, or the same
+  `revocation_id` with a byte-equal body, returns `200` with
+  `status: "read_back"`. A regenerated payload under the same identifier is
+  `409 rotation_conflict`, or `409 roster_mismatch` for a revocation whose
+  target is already revoked. A concurrent rotation loser is
+  `409 rotation_conflict` with the current `key_state`; a stale roster is
+  `409 roster_mismatch`, also with the current `key_state`. A conflicting or
+  malformed request leaves `key_state`, epochs, roster, wraps, records, and
+  pause flags byte-identical.
+- Revoking the last active device is `409 last_device_revocation` unless the
+  body sends `acknowledge_unrecoverable: true`; the refusal deletes nothing.
+- A revoked caller is `403 device_revoked`, a pending caller is
+  `409 device_pending`, and a missing, mismatched, or expired credential is
+  `403 device_session_invalid`. None of them writes a row.
+- A closed gate is the active mode's ordinary unknown-route `404`, with the
+  same Origin and CORS handling.
+
+`GET /api/v1/sync/documents/{id}/key-state` pages retained epochs:
+
+| Query               | Meaning                                                                                      |
+| ------------------- | -------------------------------------------------------------------------------------------- |
+| `after_key_version` | Ascending epoch cursor; `0` starts at epoch 1.                                               |
+| `limit`             | Epochs per page, `1` through `16`; default `16`.                                             |
+| `snapshot`          | The opaque chain pin carried by `page.next`; required when `after_key_version` is above `0`. |
+
+The response keeps `key_state`, `cursor`, `caller`, `epochs`, `wraps`,
+`memberships`, `confirmations`, and `transitions`, and adds
+`page: {after_key_version, limit, next, has_more}`. A page contains only its own
+epochs, those epochs' memberships, confirmations, and transitions, and the
+caller's wraps for that epoch range, so following `page.next` reconstructs the
+complete chain without one oversized response. A request without a query still
+returns the first page, which for a single-epoch document is the complete
+state.
+
+The cursor pins `(active_key_version, rotation_id, roster_hash, write_paused,
+pending_cutover)`. A rotation, an activation, and a revocation write every
+pinned field in the same batch as the epoch, roster, or pause rows they change.
+The server reads the pin before and after assembling a page, so a concurrent
+commit makes the page fail closed with `409 key_state_conflict` and the current
+`key_state`, and the client reloads from `after_key_version=0`. It never
+returns a torn chain, and a continuation without its pin is
+`400 malformed_request`. Per-epoch `change_count` and the server `updated_at`
+are not part of the pin: they are statistics, not chain identity.
+
 ## Append, retry, supersession, and the outbox
 
 ### Evaluation order
