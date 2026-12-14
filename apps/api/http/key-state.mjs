@@ -36,7 +36,7 @@ import {
 } from "../session/admission.mjs";
 import { readSessionAuthConfig } from "../webauthn/config.mjs";
 import { sha256 } from "../webauthn/session-material.mjs";
-import { ApiError, methodNotAllowed } from "./errors.mjs";
+import { ApiError, STATUS_BY_CODE, methodNotAllowed } from "./errors.mjs";
 import { assertEmptyBody, readJsonBody } from "./json.mjs";
 import { jsonResponse } from "./respond.mjs";
 
@@ -47,26 +47,9 @@ const BODY_MAX_BYTES = 64 * 1024;
 const CANONICAL_TOKEN = /^[A-Za-z0-9_-]{43}$/u;
 const keyStatePath = /^\/api\/v1\/sync\/documents\/([^/]+)\/key-state$/u;
 
-const statusByCode = Object.freeze({
-  malformed_request: 400,
-  unauthorized: 401,
-  origin_forbidden: 403,
-  csrf_forbidden: 403,
-  recent_auth_required: 403,
-  device_revoked: 403,
-  device_session_invalid: 403,
-  device_key_conflict: 409,
-  not_found: 404,
-  method_not_allowed: 405,
-  key_state_conflict: 409,
-  cutoff_conflict: 409,
-  key_not_initialized: 409,
-  change_conflict: 409,
-  request_too_large: 413,
-  unsupported_media_type: 415,
-  rate_limited: 429,
-  temporarily_unavailable: 503,
-});
+// The shared Phase 6 status table; a local subset would drift from the
+// contract when a new code is added.
+const statusByCode = STATUS_BY_CODE;
 
 export function matchKeyStateRoute(pathname) {
   if (typeof pathname !== "string") return null;
@@ -263,40 +246,73 @@ async function readKeyState(
   // snapshot before and after the page therefore bounds a concurrent commit:
   // a change between the reads is an explicit abort, never a torn chain.
   const keyState = await keyStateRepository.readKeyState(ownerId, documentId);
-  if (page.snapshot !== null && !matchesSnapshot(page.snapshot, keyState))
+  if (
+    page.paged &&
+    page.snapshot !== null &&
+    !matchesSnapshot(page.snapshot, keyState)
+  )
     throw keyStateConflict(keyState);
 
-  const { epochs, hasMore } = await keyStateRepository.listEpochPage(
-    ownerId,
-    documentId,
-    { afterKeyVersion: page.after, limit: page.limit },
-  );
-  const lastVersion =
-    epochs.length > 0 ? epochs[epochs.length - 1].keyVersion : page.after;
+  let epochs;
+  let hasMore = false;
   let wraps = [];
   let memberships = [];
   let confirmations = [];
   let transitions = [];
-  if (epochs.length > 0) {
+  if (!page.paged) {
+    // The legacy no-query read: every retained epoch, the caller's wraps, and
+    // every transition in one response, exactly as before paging existed.
+    epochs = await keyStateRepository.listEpochs(ownerId, documentId);
     [wraps, transitions, memberships, confirmations] = await Promise.all([
       envelopeRepository.listDeviceEnvelopes(
         ownerId,
         documentId,
         device.deviceId,
-        { afterKeyVersion: page.after, throughKeyVersion: lastVersion },
       ),
-      sideRecords.listTransitionPage(ownerId, documentId, {
-        afterKeyVersion: page.after,
-        throughKeyVersion: lastVersion,
-      }),
-      readPageMemberships(sideRecords, ownerId, documentId, epochs),
-      readPageConfirmations(sideRecords, ownerId, documentId, epochs),
+      sideRecords.listTransitions(ownerId, documentId),
+      sideRecords.listMembershipsBetween(ownerId, documentId),
+      sideRecords.listConfirmationsBetween(ownerId, documentId),
     ]);
+  } else {
+    ({ epochs, hasMore } = await keyStateRepository.listEpochPage(
+      ownerId,
+      documentId,
+      { afterKeyVersion: page.after, limit: page.limit },
+    ));
+    if (epochs.length > 0) {
+      const lastVersion = epochs[epochs.length - 1].keyVersion;
+      [wraps, transitions, memberships, confirmations] = await Promise.all([
+        envelopeRepository.listDeviceEnvelopes(
+          ownerId,
+          documentId,
+          device.deviceId,
+          { afterKeyVersion: page.after, throughKeyVersion: lastVersion },
+        ),
+        sideRecords.listTransitionPage(ownerId, documentId, {
+          afterKeyVersion: page.after,
+          throughKeyVersion: lastVersion,
+        }),
+        sideRecords.listMembershipsBetween(ownerId, documentId, {
+          afterKeyVersion: page.after,
+          throughKeyVersion: lastVersion,
+        }),
+        sideRecords.listConfirmationsBetween(ownerId, documentId, {
+          afterKeyVersion: page.after,
+          throughKeyVersion: lastVersion,
+        }),
+      ]);
+    }
   }
   const document = await changeCursor(env.DB, ownerId, documentId);
   const current = await keyStateRepository.readKeyState(ownerId, documentId);
   if (!sameSnapshot(pinOf(keyState), pinOf(current)))
     throw keyStateConflict(current);
+  const lastVersion =
+    epochs.length > 0
+      ? epochs[epochs.length - 1].keyVersion
+      : page.paged
+        ? page.after
+        : 0;
   const body = {
     key_state: current,
     cursor: document,
@@ -306,15 +322,16 @@ async function readKeyState(
     memberships,
     confirmations,
     transitions,
-    page: {
+  };
+  if (page.paged)
+    body.page = {
       after_key_version: lastVersion,
       limit: page.limit,
       next: hasMore
         ? nextCursor(lastVersion, page.limit, pinOf(current))
         : null,
       has_more: hasMore,
-    },
-  };
+    };
   // A page keeps the unchanged ADR-0013 response cap as a defensive bound.
   if (
     new TextEncoder().encode(JSON.stringify(body)).length >
@@ -418,6 +435,12 @@ function decodeSnapshot(text) {
 }
 
 function parseKeyStatePage(url) {
+  // An empty query keeps the legacy full response so an existing client that
+  // reads `epochs` and `wraps` directly keeps working beyond 16 epochs. Paging
+  // applies only when the client sends at least one cursor parameter.
+  const keys = [...url.searchParams.keys()];
+  if (keys.length === 0)
+    return { paged: false, after: 0, limit: null, snapshot: null };
   const values = new Map();
   for (const [key, value] of url.searchParams) {
     if (
@@ -445,7 +468,7 @@ function parseKeyStatePage(url) {
   // A continuation without its pinned chain cannot be verified, so it is a
   // malformed request rather than an unverified page.
   if (snapshot === null && after > 0) throw new ApiError("malformed_request");
-  return { after, limit, snapshot };
+  return { paged: true, after, limit, snapshot };
 }
 
 function nextCursor(lastVersion, limit, pin) {
@@ -454,32 +477,6 @@ function nextCursor(lastVersion, limit, pin) {
   params.set("limit", String(limit));
   params.set("snapshot", encodeSnapshot(pin));
   return params.toString();
-}
-
-async function readPageMemberships(sideRecords, ownerId, documentId, epochs) {
-  const records = [];
-  for (const epoch of epochs)
-    records.push(
-      ...(await sideRecords.listMemberships(
-        ownerId,
-        documentId,
-        epoch.keyVersion,
-      )),
-    );
-  return records;
-}
-
-async function readPageConfirmations(sideRecords, ownerId, documentId, epochs) {
-  const records = [];
-  for (const epoch of epochs)
-    records.push(
-      ...(await sideRecords.listConfirmations(
-        ownerId,
-        documentId,
-        epoch.keyVersion,
-      )),
-    );
-  return records;
 }
 
 async function initializeEpochOne(

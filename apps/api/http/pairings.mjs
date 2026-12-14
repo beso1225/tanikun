@@ -39,7 +39,7 @@ import {
 } from "../session/admission.mjs";
 import { readSessionAuthConfig } from "../webauthn/config.mjs";
 import { sha256 } from "../webauthn/session-material.mjs";
-import { ApiError, methodNotAllowed } from "./errors.mjs";
+import { ApiError, STATUS_BY_CODE, methodNotAllowed } from "./errors.mjs";
 import { assertEmptyBody, readJsonBody } from "./json.mjs";
 import { jsonResponse } from "./respond.mjs";
 
@@ -122,33 +122,9 @@ const PAIRING_ROUTES = Object.freeze({
   }),
 });
 
-const statusByCode = Object.freeze({
-  malformed_request: 400,
-  unauthorized: 401,
-  origin_forbidden: 403,
-  csrf_forbidden: 403,
-  recent_auth_required: 403,
-  device_revoked: 403,
-  device_session_invalid: 403,
-  not_found: 404,
-  method_not_allowed: 405,
-  key_state_conflict: 409,
-  roster_mismatch: 409,
-  pairing_expired: 409,
-  pairing_replayed: 409,
-  pairing_round_stale: 409,
-  attempts_exceeded: 409,
-  device_pending: 409,
-  device_key_conflict: 409,
-  device_limit_exceeded: 409,
-  key_not_initialized: 409,
-  write_paused: 409,
-  epoch_budget_exhausted: 409,
-  request_too_large: 413,
-  unsupported_media_type: 415,
-  rate_limited: 429,
-  temporarily_unavailable: 503,
-});
+// The shared Phase 6 status table; a local subset would drift from the
+// contract when a new code is added.
+const statusByCode = STATUS_BY_CODE;
 
 export function readPhase6PairingConfig(env) {
   const session = readSessionAuthConfig(env);

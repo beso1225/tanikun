@@ -1574,6 +1574,29 @@ export function createE2eeTransactionRepository(db, options = {}) {
     ];
   }
 
+  // The authenticated caller must still be an active member of the expected
+  // epoch when the paused-only batch executes. The route resolves the caller
+  // before admission, but a concurrent revocation can land between that read
+  // and the write, and the route must never commit on a stale authority. The
+  // guard aborts through the NOT NULL write, exactly like the other batch
+  // predicates, so the whole revocation rolls back. It runs before the target
+  // statement so a caller that is also the target (last-device revocation) is
+  // still an active member when the guard evaluates.
+  function callerAuthorityStatements({
+    ownerId,
+    documentId,
+    deviceId,
+    expectedVersion,
+  }) {
+    return [
+      db
+        .prepare(
+          "UPDATE document_key_state SET updated_at = NULL WHERE document_id = ?1 AND (NOT EXISTS (SELECT 1 FROM devices v WHERE v.device_id = ?2 AND v.owner_id = ?3 AND v.state = 'active') OR NOT EXISTS (SELECT 1 FROM device_memberships m WHERE m.document_id = ?1 AND m.key_version = ?4 AND m.device_id = ?2))",
+        )
+        .bind(documentId, deviceId, ownerId, expectedVersion),
+    ];
+  }
+
   function buildRotationStatements({
     ownerId,
     documentId,
@@ -1910,10 +1933,27 @@ export function createE2eeTransactionRepository(db, options = {}) {
     expectedRotationId,
     expectedRosterBytes,
     acknowledge,
+    callerDeviceId,
     error,
   }) {
     const keyState = await keyStateRow(documentId);
     const keyStateWireValue = keyState ? keyStateWire(keyState) : null;
+    // Caller authority wins over every target-state diagnosis: a device that
+    // lost its active membership (or was revoked between admission and the
+    // batch) learns only that it may not act, never the target's state.
+    if (callerDeviceId !== undefined && callerDeviceId !== null) {
+      const caller = await deviceRow(ownerId, callerDeviceId);
+      if (!caller) throw new SyncError("not_found");
+      if (caller.state === "revoked") throw new SyncError("device_revoked");
+      if (caller.state !== "active") throw new SyncError("device_pending");
+      const membership = await read(
+        "SELECT 1 AS found FROM device_memberships WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3",
+        documentId,
+        expectedVersion,
+        callerDeviceId,
+      );
+      if (!membership) throw conflict("roster_mismatch", keyStateWireValue);
+    }
     const target = await deviceRow(ownerId, deviceId);
     if (!target) throw new SyncError("not_found");
     if (target.state === "revoked")
@@ -3565,6 +3605,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
       ownerId,
       documentId,
       deviceId,
+      callerDeviceId = null,
       revocationId,
       expectedActiveKeyVersion,
       expectedRotationId,
@@ -3575,6 +3616,21 @@ export function createE2eeTransactionRepository(db, options = {}) {
       const current = currentTime();
       await ownedDocument(ownerId, documentId);
       requireDeviceId(deviceId);
+      // Every revocation names its authenticated caller, with or without a
+      // cutover. The body identity inside a cutover is accepted for the
+      // transaction callers that still pass it, but it must agree with the
+      // explicit caller when both are present.
+      const cutoverCallerId =
+        cutover !== null &&
+        cutover !== undefined &&
+        cutover.callerDeviceId !== undefined
+          ? requireDeviceId(cutover.callerDeviceId)
+          : null;
+      const actorDeviceId = callerDeviceId ?? cutoverCallerId;
+      if (actorDeviceId === null) throw new SyncError("malformed_request");
+      requireDeviceId(actorDeviceId);
+      if (cutoverCallerId !== null && cutoverCallerId !== actorDeviceId)
+        throw new SyncError("malformed_request");
       requireOperationId(revocationId);
       const expectedVersion = requireEpoch(expectedActiveKeyVersion);
       if (typeof expectedRotationId !== "string")
@@ -3599,7 +3655,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
           memberships: cutover.memberships,
           confirmations: cutover.confirmations,
         });
-        requireDeviceId(cutover.callerDeviceId);
+        requireDeviceId(actorDeviceId);
         for (const wrap of cutover.wraps) requireKeyEnvelope(wrap);
         for (const record of cutover.memberships) requireMembership(record);
         for (const record of cutover.confirmations) requireConfirmation(record);
@@ -3618,7 +3674,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
             : {
                 rotationId: nextRotationId,
                 rosterHash: bytesToBase64Url(rosterBytes),
-                callerDeviceId: cutover.callerDeviceId,
+                callerDeviceId: actorDeviceId,
                 survivors: [...cutover.survivors].toSorted(),
                 wraps: cutover.wraps.map(keyEnvelopeIdentity).toSorted(),
                 memberships: cutover.memberships
@@ -3640,7 +3696,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
           await requireRotationCaller({
             ownerId,
             documentId,
-            deviceId: cutover.callerDeviceId,
+            deviceId: actorDeviceId,
           })
         ).keyState;
       }
@@ -3742,6 +3798,12 @@ export function createE2eeTransactionRepository(db, options = {}) {
               current: writeClock.at,
             }),
             ledgerGuardStatement(documentId),
+            ...callerAuthorityStatements({
+              ownerId,
+              documentId,
+              deviceId: actorDeviceId,
+              expectedVersion,
+            }),
             ...revocationStatements({
               ownerId,
               documentId,
@@ -3786,6 +3848,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
             expectedRotationId,
             expectedRosterBytes,
             acknowledge,
+            callerDeviceId: actorDeviceId,
             error,
           });
         }
@@ -3798,7 +3861,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
       const input = await assertRotationSets({
         ownerId,
         documentId,
-        deviceId: cutover.callerDeviceId,
+        deviceId: actorDeviceId,
         expectedVersion,
         expectedRosterBytes,
         rosterBytes,
@@ -3825,7 +3888,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
           await requireRotationCaller({
             ownerId,
             documentId,
-            deviceId: cutover.callerDeviceId,
+            deviceId: actorDeviceId,
           });
           const outcome = limitSnapshotOutcome({
             snapshot: await limitSnapshot({
@@ -3847,7 +3910,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
       }
       const rotationFingerprint = await requestFingerprint(
         rotationRequestIdentity({
-          callerDeviceId: cutover.callerDeviceId,
+          callerDeviceId: actorDeviceId,
           expectedActiveKeyVersion: expectedVersion,
           expectedRotationId,
           expectedRosterHash: bytesToBase64Url(expectedRosterBytes),
@@ -3942,7 +4005,7 @@ export function createE2eeTransactionRepository(db, options = {}) {
         const caller = await requireRotationCaller({
           ownerId,
           documentId,
-          deviceId: cutover.callerDeviceId,
+          deviceId: actorDeviceId,
         });
         const retry = await exactLedgerRetry({
           documentId,

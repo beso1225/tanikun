@@ -9,6 +9,7 @@ import {
 import { handleApiRequest } from "../http/api.mjs";
 import { createDeviceRepository } from "../repositories/devices.mjs";
 import { toBytes } from "../repositories/e2ee-data.mjs";
+import { createE2eeTransactionRepository } from "../repositories/e2ee-transactions.mjs";
 import { createKeyEnvelopeRepository } from "../repositories/key-envelopes.mjs";
 import { createE2eeSideRecordRepository } from "../repositories/side-records.mjs";
 import { base64Url, bytes, queryFirst } from "./auth-fixtures.mts";
@@ -606,6 +607,289 @@ function append(account, changeId, nonceFill, { keyVersion = 1 } = {}) {
   );
 }
 
+function textBytes(text) {
+  return Uint8Array.from(Buffer.from(text, "base64url"));
+}
+
+// A shape-valid epoch-1 grant manifest. The Worker validates the manifest's
+// canonical encoding only; the grant MAC and the client key proof stay
+// client-side, so a revoked caller reaches the pairing state check.
+async function validGrantBody(pairingId) {
+  const baseRosterHash = digestText(0x91);
+  const prefixDigest = digestText(0x92);
+  const baseMembership = membershipFor(deviceA, {
+    role: "self",
+    approver_device_id: "",
+    pairing_id: "",
+    mac: macText(0x93),
+  });
+  const baseConfirmation = confirmationFor(deviceA, {
+    rosterHash: baseRosterHash,
+    cutoff: 0,
+    prefixDigest,
+    context: "self",
+    mac: macText(0x94),
+  });
+  const newMembership = membershipFor(deviceB, {
+    role: "enrolled",
+    approver_device_id: deviceA.device_id,
+    pairing_id: pairingId,
+    mac: macText(0x95),
+  });
+  const memberships = [baseMembership, newMembership].toSorted((left, right) =>
+    left.device_id < right.device_id ? -1 : 1,
+  );
+  const proposedRosterHash = await rosterHashOf(1, memberships);
+  const confirmations = memberships.map((record, index) =>
+    confirmationFor(record, {
+      rosterHash: proposedRosterHash,
+      cutoff: 0,
+      prefixDigest,
+      context: "enrollment",
+      mac: macText(0xa0 + index),
+    }),
+  );
+  return {
+    grant_id: b64url(bytes(16, 0xa6)),
+    grant: {
+      manifest: {
+        document_id: DOCUMENT,
+        pairing_id: pairingId,
+        round: 1,
+        base_key_version: 1,
+        base_rotation_id: "",
+        base_roster_hash: baseRosterHash,
+        proposed_roster_hash: proposedRosterHash,
+        new_device_id: deviceB.device_id,
+        new_public_key: deviceB.public_key,
+        trusted_device_id: deviceA.device_id,
+        trusted_public_key: deviceA.public_key,
+        sas_transcript_binding: digestText(0xa2),
+        wraps: [
+          {
+            key_version: 1,
+            ephemeral_public_key: e2eeFixture.identifiers.ephemeral_enrollment,
+            hkdf_salt: digestText(0xa3),
+            nonce: b64url(bytes(12, 0xa4)),
+            wrapped_key: b64url(bytes(48, 0xa5)),
+          },
+        ],
+        memberships,
+        confirmations,
+        base_memberships: [baseMembership],
+        base_confirmations: [baseConfirmation],
+        base_transition: [],
+      },
+      mac: macText(0xa7),
+    },
+  };
+}
+
+async function seedActiveDevice(account, device, fill) {
+  const seeded = await seedDevice(account, device, fill);
+  const repository = createDeviceRepository(env.DB, { now: () => NOW });
+  await repository.markDeviceActive(account.userId, device.device_id, {
+    activatedAt: NOW,
+  });
+  return seeded;
+}
+
+// Revokes the caller from inside the first revocation transaction batch, after
+// every route and repository pre-check has already read it as active.
+function revokeCallerBeforeTransaction(deviceId) {
+  let armed = false;
+  let fired = false;
+  return {
+    prepare(sql) {
+      if (!fired && sql.includes("INSERT INTO e2ee_operation_ledger"))
+        armed = true;
+      return env.DB.prepare(sql);
+    },
+    async batch(statements) {
+      if (armed && !fired) {
+        fired = true;
+        await env.DB.prepare(
+          "UPDATE devices SET state = 'revoked', revoked_at = ?2, revoked_at_key_version = 1 WHERE device_id = ?1",
+        )
+          .bind(deviceId, NOW)
+          .run();
+      }
+      return env.DB.batch(statements);
+    },
+  };
+}
+
+// Commits a rotation when the page assembles its transition query, which is
+// after the route's first snapshot read and before its second one.
+function rotateOnTransitionRead(account, rotation) {
+  let fired = false;
+  const fire = async () => {
+    if (fired) return;
+    fired = true;
+    const repository = createE2eeTransactionRepository(env.DB, {
+      now: () => NOW,
+      rateLimit: async () => {},
+    });
+    await repository.rotateDocumentEpoch({
+      ownerId: account.userId,
+      documentId: DOCUMENT,
+      deviceId: deviceA.device_id,
+      expectedActiveKeyVersion: rotation.expected_active_key_version,
+      expectedRotationId: rotation.expected_rotation_id,
+      expectedRosterHash: textBytes(rotation.expected_roster_hash),
+      rotationId: rotation.rotation_id,
+      rosterHash: textBytes(rotation.roster_hash),
+      survivors: rotation.survivors,
+      wraps: rotation.wraps,
+      memberships: rotation.memberships,
+      confirmations: rotation.confirmations,
+      transition: rotation.transition,
+    });
+  };
+  return {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!sql.includes("FROM epoch_transitions")) return statement;
+      return {
+        bind(...args) {
+          const bound = statement.bind(...args);
+          return {
+            first: () => bound.first(),
+            run: () => bound.run(),
+            all: async () => {
+              await fire();
+              return bound.all();
+            },
+          };
+        },
+        first: () => statement.first(),
+        run: () => statement.run(),
+      };
+    },
+    async batch(statements) {
+      return env.DB.batch(statements);
+    },
+  };
+}
+
+// Read-only fixture for paging and response-size bounds. Epoch 1 already exists
+// from initialization; every later epoch gets its transition, the caller's wrap,
+// and a full per-epoch membership and confirmation set. The rows are inserted
+// directly because the contract caps an epoch roster at 10 devices and creating
+// them through enrollment would need 16 rotations.
+async function seedRetainedEpochs(count, { devices = 1 } = {}) {
+  const keyState = await liveKeyState();
+  const rosterHashBytes = textBytes(blobText(keyState.roster_hash)).slice();
+  const prefixDigest = textBytes(blobText(keyState.plaintext_prefix_digest));
+  const generated = Array.from({ length: devices }, (_, index) =>
+    b64url(bytes(32, 0x40 + index)),
+  );
+  const owner = (
+    await queryFirst("SELECT owner_id FROM documents WHERE id = ?1", DOCUMENT)
+  ).owner_id;
+  const statements = [
+    env.DB.prepare(
+      "UPDATE document_epochs SET closed_at = ?2 WHERE document_id = ?1 AND key_version = 1",
+    ).bind(DOCUMENT, NOW + 1),
+  ];
+  // Memberships and confirmations reference devices, so the full-roster rows
+  // need device rows first. They are revoked so they do not consume the account
+  // device cap and the read path does not filter on device state.
+  for (const [index, deviceId] of generated.entries()) {
+    statements.push(
+      env.DB.prepare(
+        "INSERT INTO devices (device_id, owner_id, key_algorithm, public_key_crv, public_key_x, public_key_y, recovery_public_key_crv, recovery_public_key_x, recovery_public_key_y, state, credential_digest, credential_expires_at, registration_recovery_digest, credential_revision, recovery_key_revision, created_at, activated_at, revoked_at, revoked_at_key_version) VALUES (?1, ?2, 'ECDH-P-256', 'P-256', ?3, ?4, 'P-256', ?3, ?4, 'revoked', ?5, ?6, ?5, 0, 0, ?7, ?7, ?7, 1)",
+      ).bind(
+        deviceId,
+        owner,
+        deviceA.public_key.x,
+        deviceA.public_key.y,
+        bytes(32, 0xf0 + index),
+        NOW + 1,
+        NOW,
+      ),
+    );
+  }
+  let lastRotationId = "";
+  for (let version = 2; version <= count; version += 1) {
+    const rotationId = b64url(bytes(16, 0x10 + version));
+    lastRotationId = rotationId;
+    statements.push(
+      env.DB.prepare(
+        "INSERT INTO document_epochs (document_id, key_version, created_at, closed_at, change_count, roster_hash, share_count) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+      ).bind(
+        DOCUMENT,
+        version,
+        NOW + version,
+        version === count ? null : NOW + version + 1,
+        rosterHashBytes,
+        devices,
+      ),
+      env.DB.prepare(
+        "INSERT INTO epoch_transitions (document_id, from_key_version, to_key_version, rotation_id, roster_hash_from, roster_hash_to, successor_key_commitment, mac_from, mac_to, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?6, ?6, ?7)",
+      ).bind(
+        DOCUMENT,
+        version - 1,
+        version,
+        rotationId,
+        rosterHashBytes,
+        textBytes(digestText(0xb0 + version)),
+        NOW + version,
+      ),
+      env.DB.prepare(
+        "INSERT INTO device_key_envelopes (document_id, key_version, device_id, wrap_algorithm, suite, context, sender_device_id, sender_public_key_crv, sender_public_key_x, sender_public_key_y, recipient_device_id, recipient_public_key_crv, recipient_public_key_x, recipient_public_key_y, ephemeral_public_key_crv, ephemeral_public_key_x, ephemeral_public_key_y, hkdf_salt, nonce, wrapped_key, pairing_id, sas_transcript_binding, created_at) VALUES (?1, ?2, ?3, 'AES-256-GCM', 'P-256/HKDF-SHA-256/AES-256-GCM', 'rotation', ?3, 'P-256', ?4, ?5, ?3, 'P-256', ?4, ?5, 'P-256', ?4, ?5, ?6, ?7, ?8, '', NULL, ?9)",
+      ).bind(
+        DOCUMENT,
+        version,
+        deviceA.device_id,
+        deviceA.public_key.x,
+        deviceA.public_key.y,
+        textBytes(digestText(0xc0 + version)),
+        bytes(12, 0xc1 + version),
+        bytes(48, 0xc2 + version),
+        NOW + version,
+      ),
+    );
+    for (const [index, deviceId] of generated.entries()) {
+      statements.push(
+        env.DB.prepare(
+          "INSERT INTO device_memberships (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, role, approver_device_id, pairing_id, mac, created_at) VALUES (?1, ?2, ?3, 'P-256', ?4, ?5, 'rotation', ?6, '', ?7, ?8)",
+        ).bind(
+          DOCUMENT,
+          version,
+          deviceId,
+          deviceA.public_key.x,
+          deviceA.public_key.y,
+          deviceA.device_id,
+          textBytes(digestText(0xd0 + index)),
+          NOW + version,
+        ),
+        env.DB.prepare(
+          "INSERT INTO key_confirmations (document_id, key_version, device_id, public_key_crv, public_key_x, public_key_y, context, roster_hash, plaintext_cutoff_seq, plaintext_prefix_digest, mac, created_at) VALUES (?1, ?2, ?3, 'P-256', ?4, ?5, 'rotation', ?6, ?7, ?8, ?9, ?10)",
+        ).bind(
+          DOCUMENT,
+          version,
+          deviceId,
+          deviceA.public_key.x,
+          deviceA.public_key.y,
+          rosterHashBytes,
+          keyState.plaintext_cutoff_seq,
+          prefixDigest,
+          textBytes(digestText(0xe0 + index)),
+          NOW + version,
+        ),
+      );
+    }
+  }
+  await env.DB.batch(statements);
+  await env.DB.prepare(
+    "UPDATE document_key_state SET active_key_version = ?2, rotation_id = ?3 WHERE document_id = ?1",
+  )
+    .bind(DOCUMENT, count, lastRotationId)
+    .run();
+  return { lastRotationId };
+}
+
 beforeEach(async () => {
   await reset();
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
@@ -1028,6 +1312,193 @@ describe("Phase 6 device revocation routes", () => {
     });
   });
 
+  it("rejects a second paused-only revocation with write_paused", async () => {
+    const alice = await registerAccount({ idFill: 0x27 });
+    const { trusted } = await seedEpochOne(alice);
+    await addSecondMember(alice);
+    await refreshRecentAuth(alice);
+    expect(
+      (
+        await revoke(
+          alice,
+          trusted.credential,
+          await revocationBody({ target: deviceB }),
+        )
+      ).status,
+    ).toBe(200);
+    const before = await stateFingerprint();
+
+    // The paused document has one active member left. With the explicit
+    // acknowledgement the last-device guard passes and the pause guard refuses
+    // the second revocation instead of letting it ride the existing pause.
+    const second = await revoke(
+      alice,
+      trusted.credential,
+      await revocationBody({
+        revocationId: b64url(bytes(16, 0x62)),
+        target: deviceA,
+        acknowledge: true,
+      }),
+    );
+    expect(second.status).toBe(409);
+    expect(await second.json()).toEqual({
+      error: { code: "write_paused" },
+    });
+    expect(await stateFingerprint()).toEqual(before);
+  });
+
+  it("denies a paused-only revocation whose caller is revoked before the commit", async () => {
+    const alice = await registerAccount({ idFill: 0x28 });
+    const { trusted } = await seedEpochOne(alice);
+    await addSecondMember(alice);
+    await refreshRecentAuth(alice);
+    const before = await stateFingerprint();
+
+    // The route and repository both read the caller as active; the injected
+    // revoke lands inside the transaction batch, so only the atomic guard can
+    // stop the commit.
+    const response = await call(alice, {
+      path: revocationPath(),
+      body: await revocationBody({ target: deviceB }),
+      device: trusted.credential,
+      environment: sessionEnv({
+        DB: revokeCallerBeforeTransaction(deviceA.device_id),
+      }),
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      error: { code: "device_revoked" },
+    });
+
+    const after = await stateFingerprint();
+    const { devices: beforeDevices, ...beforeRest } = before;
+    const { devices: afterDevices, ...afterRest } = after;
+    expect(beforeDevices).not.toEqual(afterDevices);
+    expect(afterRest).toEqual(beforeRest);
+    expect(
+      await queryFirst(
+        "SELECT state FROM devices WHERE device_id = ?1",
+        deviceB.device_id,
+      ),
+    ).toEqual({ state: "active" });
+  });
+
+  it("rejects a paused-only revocation from an active caller outside the epoch roster", async () => {
+    const alice = await registerAccount({ idFill: 0x29 });
+    await seedEpochOne(alice);
+    await addSecondMember(alice);
+    const outsider = await seedActiveDevice(alice, deviceC, 0x41);
+    await refreshRecentAuth(alice);
+    const before = await stateFingerprint();
+
+    const response = await revoke(
+      alice,
+      outsider.credential,
+      await revocationBody({ target: deviceB }),
+    );
+    expect(response.status).toBe(409);
+    const body = await response.json();
+    expect(body.error.code).toBe("roster_mismatch");
+    expect(body.key_state).toBeDefined();
+    expect(await stateFingerprint()).toEqual(before);
+  });
+
+  it("denies a revoked caller's pairing approval", async () => {
+    const alice = await registerAccount({ idFill: 0x2a });
+    const { trusted } = await seedEpochOne(alice);
+    await refreshRecentAuth(alice);
+    expect(
+      (
+        await revoke(
+          alice,
+          trusted.credential,
+          await revocationBody({ target: deviceA, acknowledge: true }),
+        )
+      ).status,
+    ).toBe(200);
+    const pairingId = e2eeFixture.identifiers.pairing_id;
+    const grant = await validGrantBody(pairingId);
+    const before = await stateFingerprint();
+
+    // The body is a shape-valid grant, so the denial is the device state and
+    // not a request-shape failure.
+    const response = await call(alice, {
+      path: `/api/v1/sync/documents/${DOCUMENT}/pairings/${pairingId}/approve`,
+      device: trusted.credential,
+      body: {
+        expected_round: 1,
+        grant_id: grant.grant_id,
+        grant: grant.grant,
+      },
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      error: { code: "device_revoked" },
+    });
+    expect(await stateFingerprint()).toEqual(before);
+  });
+
+  it("denies the caller state before parsing the body", async () => {
+    const alice = await registerAccount({ idFill: 0x2b });
+    const { trusted } = await seedEpochOne(alice);
+    const pending = await seedDevice(alice, deviceC, 0x51);
+    await refreshRecentAuth(alice);
+    expect(
+      (
+        await revoke(
+          alice,
+          trusted.credential,
+          await revocationBody({ target: deviceA, acknowledge: true }),
+        )
+      ).status,
+    ).toBe(200);
+    const before = await stateFingerprint();
+
+    // A revoked caller with malformed JSON gets the state denial, not 400.
+    const revokedMalformed = await handleApiRequest(
+      new Request(`${ORIGIN}${revocationPath()}`, {
+        method: "POST",
+        headers: {
+          Origin: ORIGIN,
+          Cookie: alice.cookie,
+          "X-CSRF-Token": alice.csrf,
+          "X-Tanikun-Device": trusted.credential,
+          "Content-Type": "application/json",
+        },
+        body: "{not-json",
+      }),
+      sessionEnv(),
+      { now: () => NOW },
+    );
+    expect(revokedMalformed.status).toBe(403);
+    expect(await revokedMalformed.json()).toEqual({
+      error: { code: "device_revoked" },
+    });
+
+    // A pending caller with an unsupported media type gets device_pending, not
+    // 415.
+    const pendingWrongMedia = await handleApiRequest(
+      new Request(`${ORIGIN}${rotationPath()}`, {
+        method: "POST",
+        headers: {
+          Origin: ORIGIN,
+          Cookie: alice.cookie,
+          "X-CSRF-Token": alice.csrf,
+          "X-Tanikun-Device": pending.credential,
+          "Content-Type": "text/plain",
+        },
+        body: "{}",
+      }),
+      sessionEnv(),
+      { now: () => NOW },
+    );
+    expect(pendingWrongMedia.status).toBe(409);
+    expect(await pendingWrongMedia.json()).toEqual({
+      error: { code: "device_pending" },
+    });
+    expect(await stateFingerprint()).toEqual(before);
+  });
+
   it("rejects a last-device revocation without the explicit acknowledgement and keeps all key material", async () => {
     const alice = await registerAccount({ idFill: 0x23 });
     const { trusted } = await seedEpochOne(alice);
@@ -1110,7 +1581,7 @@ describe("Phase 6 device revocation routes", () => {
     expect(await stateFingerprint()).toEqual(before);
   });
 
-  it("denies revoked and pending callers with no side effects", async () => {
+  it("denies revoked and pending callers on key mutations with no side effects", async () => {
     const alice = await registerAccount({ idFill: 0x25 });
     const { trusted } = await seedEpochOne(alice);
     const { peer } = await addSecondMember(alice);
@@ -1125,8 +1596,10 @@ describe("Phase 6 device revocation routes", () => {
       ).status,
     ).toBe(200);
 
-    // A revoked device is denied rotation, pairing creation, registration with
-    // a different key, and a new append under the still-open epoch.
+    // A revoked device is denied every key mutation. Registration with a
+    // different key is refused as an identifier rebind (`device_key_conflict`),
+    // and an append is denied by the document pause, not by caller attribution,
+    // because the append envelope stays device-blind.
     const revokedBefore = await stateFingerprint();
     const revokedRotation = await rotate(
       alice,
@@ -1159,10 +1632,20 @@ describe("Phase 6 device revocation routes", () => {
     const pausedAppend = await append(alice, "3".repeat(64), 0x13);
     expect(pausedAppend.status).toBe(409);
     expect((await pausedAppend.json()).error.code).toBe("write_paused");
+    // Credential maintenance is the one mutation a revoked device keeps, so it
+    // is refused by the renewal window rather than by the device state.
+    const revokedRenew = await call(alice, {
+      path: `/api/v1/sync/documents/${DOCUMENT}/devices/${deviceB.device_id}/renew/options`,
+      device: peer.credential,
+    });
+    expect(revokedRenew.status).toBe(409);
+    expect((await revokedRenew.json()).error.code).toBe(
+      "credential_rotation_stale",
+    );
     expect(await stateFingerprint()).toEqual(revokedBefore);
 
-    // A pending device is denied active-device rotation, approval, and device
-    // management before any write.
+    // A pending device is denied active-device rotation, a trusted-only pairing
+    // action, and device management before any write.
     const pending = await seedDevice(alice, deviceC, 0x31);
     const pendingBefore = await stateFingerprint();
     const pendingRotation = await rotate(
@@ -1268,7 +1751,8 @@ describe("Phase 6 key-state paging", () => {
       ROTATION_TWO,
     ]);
 
-    // No-query behavior still returns the complete key state in one response.
+    // No-query behavior keeps the legacy complete response: every epoch, the
+    // caller's wraps, and every transition, with no page cursor.
     const full = await readKeyStatePage(alice, trusted.credential, undefined);
     expect(full.status).toBe(200);
     const fullBody = await full.json();
@@ -1279,12 +1763,7 @@ describe("Phase 6 key-state paging", () => {
     expect(
       fullBody.transitions.map((transition) => transition.to_key_version),
     ).toEqual([2, 3]);
-    expect(fullBody.page).toMatchObject({
-      has_more: false,
-      next: null,
-      after_key_version: 3,
-      limit: 16,
-    });
+    expect(fullBody.page).toBeUndefined();
 
     // A one-epoch page keeps each epoch's records and its own wrap together, and
     // the next cursor collects the complete chain.
@@ -1391,5 +1870,101 @@ describe("Phase 6 key-state paging", () => {
     expect(reloadBody.transitions.map((entry) => entry.to_key_version)).toEqual(
       [2, 3],
     );
+  });
+
+  it("keeps the legacy no-query response complete beyond one page and bounds a page", async () => {
+    const alice = await registerAccount({ idFill: 0x33 });
+    const { trusted } = await seedEpochOne(alice);
+    await seedRetainedEpochs(17, { devices: 10 });
+
+    // A client that never sends a cursor receives every retained epoch, its own
+    // wrap for each epoch, and every transition, with no page object.
+    const legacy = await readKeyStatePage(alice, trusted.credential, undefined);
+    expect(legacy.status).toBe(200);
+    const legacyBody = await legacy.json();
+    expect(legacyBody.key_state.active_key_version).toBe(17);
+    expect(legacyBody.page).toBeUndefined();
+    expect(legacyBody.epochs.map((epoch) => epoch.key_version)).toEqual(
+      Array.from({ length: 17 }, (_, index) => index + 1),
+    );
+    expect(legacyBody.wraps.map((wrap) => wrap.key_version)).toEqual(
+      Array.from({ length: 17 }, (_, index) => index + 1),
+    );
+    expect(legacyBody.transitions.map((entry) => entry.to_key_version)).toEqual(
+      Array.from({ length: 16 }, (_, index) => index + 2),
+    );
+
+    // A full 16-epoch page with the contract's 10-device roster on every epoch
+    // and the caller's wrap for each stays far under the 8 MiB response cap.
+    const first = await readKeyStatePage(
+      alice,
+      trusted.credential,
+      "after_key_version=0&limit=16",
+    );
+    expect(first.status).toBe(200);
+    const firstBody = await first.json();
+    expect(firstBody.epochs).toHaveLength(16);
+    expect(firstBody.wraps).toHaveLength(16);
+    expect(firstBody.transitions).toHaveLength(15);
+    // Epoch 1 keeps only the initialized self membership; epochs 2 through 16
+    // each carry the seeded 10-device roster.
+    expect(firstBody.memberships).toHaveLength(15 * 10 + 1);
+    expect(firstBody.confirmations).toHaveLength(15 * 10 + 1);
+    expect(firstBody.page).toMatchObject({
+      after_key_version: 16,
+      has_more: true,
+    });
+    const serializedBytes = new TextEncoder().encode(
+      JSON.stringify(firstBody),
+    ).length;
+    expect(serializedBytes).toBeLessThan(8 * 1024 * 1024);
+
+    const second = await readKeyStatePage(
+      alice,
+      trusted.credential,
+      firstBody.page.next,
+    );
+    expect(second.status).toBe(200);
+    const secondBody = await second.json();
+    expect(secondBody.epochs.map((epoch) => epoch.key_version)).toEqual([17]);
+    expect(secondBody.wraps.map((wrap) => wrap.key_version)).toEqual([17]);
+    expect(secondBody.transitions.map((entry) => entry.to_key_version)).toEqual(
+      [17],
+    );
+    expect(secondBody.page).toMatchObject({ has_more: false, next: null });
+  });
+
+  it("aborts a page when a rotation commits between the snapshot reads", async () => {
+    const alice = await registerAccount({ idFill: 0x34 });
+    const { trusted } = await seedEpochOne(alice);
+    const rotation = await rotationBody({ rotationId: ROTATION_ONE });
+    const racing = sessionEnv({
+      DB: rotateOnTransitionRead(alice, rotation),
+    });
+
+    const response = await call(alice, {
+      method: "GET",
+      path: `${keyStatePath()}?after_key_version=0&limit=1`,
+      device: trusted.credential,
+      environment: racing,
+    });
+    expect(response.status).toBe(409);
+    const body = await response.json();
+    expect(body.error.code).toBe("key_state_conflict");
+    expect(body.key_state).toMatchObject({
+      active_key_version: 2,
+      rotation_id: ROTATION_ONE,
+    });
+    // The abort carries no partially assembled chain.
+    expect(body.epochs).toBeUndefined();
+    expect(body.transitions).toBeUndefined();
+    expect(
+      (
+        await rows(
+          "SELECT key_version FROM document_epochs WHERE document_id = ?1",
+          DOCUMENT,
+        )
+      ).length,
+    ).toBe(2);
   });
 });

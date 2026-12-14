@@ -1471,7 +1471,8 @@ gate, the exact Origin, a live session, the account-scoped
 `X-Tanikun-Device` credential, and CSRF, and only an active device may call
 them. The Worker keeps the repository's caller-authority, compare-and-set,
 roster, ledger, rate-limit, and commit checks; a route never re-authorizes a
-request on its own.
+request on its own. A revoked or pending caller is rejected before the request
+body is parsed, so a malformed body or media type cannot mask the state denial.
 
 | Method | Path                                      | Recent auth | Rate limit                                                 |
 | ------ | ----------------------------------------- | ----------- | ---------------------------------------------------------- |
@@ -1497,19 +1498,27 @@ request on its own.
   `status: "read_back"`. A regenerated payload under the same identifier is
   `409 rotation_conflict`, or `409 roster_mismatch` for a revocation whose
   target is already revoked. A concurrent rotation loser is
-  `409 rotation_conflict` with the current `key_state`; a stale roster is
-  `409 roster_mismatch`, also with the current `key_state`. A conflicting or
-  malformed request leaves `key_state`, epochs, roster, wraps, records, and
-  pause flags byte-identical.
+  `409 rotation_conflict` with the current `key_state`; a compare-and-set
+  roster conflict is `409 roster_mismatch`, also with the current `key_state`
+  (a plain survivor-set, membership, or caller-membership mismatch does not add
+  it). A conflicting or malformed request leaves `key_state`, epochs, roster,
+  wraps, records, and pause flags byte-identical.
 - Revoking the last active device is `409 last_device_revocation` unless the
   body sends `acknowledge_unrecoverable: true`; the refusal deletes nothing.
+- A second paused-only revocation while the document is paused is
+  `409 write_paused`; it cannot ride the existing pause to revoke another
+  device.
 - A revoked caller is `403 device_revoked`, a pending caller is
   `409 device_pending`, and a missing, mismatched, or expired credential is
-  `403 device_session_invalid`. None of them writes a row.
+  `403 device_session_invalid`. None of them writes a row. The revocation batch
+  re-checks the authenticated caller's active membership in the expected epoch
+  as a guard of the same D1 batch, so a caller revoked between admission and
+  commit fails `device_revoked` (or `device_pending`) and an active caller that
+  is not in that epoch fails `roster_mismatch`, without any write.
 - A closed gate is the active mode's ordinary unknown-route `404`, with the
   same Origin and CORS handling.
 
-`GET /api/v1/sync/documents/{id}/key-state` pages retained epochs:
+`GET /api/v1/sync/documents/{id}/key-state` accepts an opt-in epoch page:
 
 | Query               | Meaning                                                                                      |
 | ------------------- | -------------------------------------------------------------------------------------------- |
@@ -1518,13 +1527,16 @@ request on its own.
 | `snapshot`          | The opaque chain pin carried by `page.next`; required when `after_key_version` is above `0`. |
 
 The response keeps `key_state`, `cursor`, `caller`, `epochs`, `wraps`,
-`memberships`, `confirmations`, and `transitions`, and adds
-`page: {after_key_version, limit, next, has_more}`. A page contains only its own
-epochs, those epochs' memberships, confirmations, and transitions, and the
+`memberships`, `confirmations`, and `transitions`. When at least one paging
+query parameter is present it also adds
+`page: {after_key_version, limit, next, has_more}`, and a page contains only its
+own epochs, those epochs' memberships, confirmations, and transitions, and the
 caller's wraps for that epoch range, so following `page.next` reconstructs the
-complete chain without one oversized response. A request without a query still
-returns the first page, which for a single-epoch document is the complete
-state.
+complete chain without one oversized response. A request with no query keeps the
+legacy response: every retained epoch, the caller's wraps for every epoch, and
+every transition, still bounded by the 8 MiB response cap. An existing client
+that reads `epochs` and `wraps` directly therefore keeps working beyond 16
+epochs; paging is never implicit.
 
 The cursor pins `(active_key_version, rotation_id, roster_hash, write_paused,
 pending_cutover)`. A rotation, an activation, and a revocation write every

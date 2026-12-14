@@ -41,7 +41,7 @@ import {
   createSessionAdmission,
 } from "../session/admission.mjs";
 import { sha256 } from "../webauthn/session-material.mjs";
-import { ApiError, methodNotAllowed } from "./errors.mjs";
+import { ApiError, STATUS_BY_CODE, methodNotAllowed } from "./errors.mjs";
 import { readJsonBody } from "./json.mjs";
 import { readPhase6KeyStateConfig } from "./key-state.mjs";
 import { jsonResponse } from "./respond.mjs";
@@ -65,33 +65,11 @@ const ROTATION_KEYS = Object.freeze([
   "transition",
 ]);
 
-// The contract table in docs/PHASE_6.md. `key_state_conflict`,
-// `rotation_conflict`, and `roster_mismatch` carry the current key state;
-// `rate_limited` carries `Retry-After`.
-const statusByCode = Object.freeze({
-  malformed_request: 400,
-  unauthorized: 401,
-  origin_forbidden: 403,
-  csrf_forbidden: 403,
-  recent_auth_required: 403,
-  device_revoked: 403,
-  device_session_invalid: 403,
-  not_found: 404,
-  method_not_allowed: 405,
-  device_pending: 409,
-  device_key_conflict: 409,
-  epoch_budget_exhausted: 409,
-  epoch_limit_exceeded: 409,
-  key_not_initialized: 409,
-  key_state_conflict: 409,
-  last_device_revocation: 409,
-  roster_mismatch: 409,
-  rotation_conflict: 409,
-  request_too_large: 413,
-  unsupported_media_type: 415,
-  rate_limited: 429,
-  temporarily_unavailable: 503,
-});
+// The shared Phase 6 status table keeps this route from drifting from the
+// contract: a missing `write_paused` used to degrade to 503 here. The three
+// conflict codes carry the current key state; `rate_limited` carries
+// `Retry-After`.
+const statusByCode = STATUS_BY_CODE;
 
 const KEY_STATE_ERRORS = new Set([
   "key_state_conflict",
@@ -449,7 +427,6 @@ async function rotate({
   assertJsonRequest(request);
   const body = await readJsonBody(request, E2EE_LIMITS.maxRequestBytes);
   const parsed = parseRotation(body);
-  requireActiveDevice(device);
 
   // Rotation carries no recent-auth requirement; the fixed-window bucket and the
   // 60-second spacing live in the repository beside the commit.
@@ -492,7 +469,6 @@ async function revoke({
   assertJsonRequest(request);
   const body = await readJsonBody(request, E2EE_LIMITS.maxRequestBytes);
   const parsed = parseRevocation(body);
-  requireActiveDevice(device);
 
   const limiter = await createConfiguredAuthRateLimiter({
     db: env.DB,
@@ -507,15 +483,16 @@ async function revoke({
   const result = await repository.revokeDevice({
     ownerId: admitted.session.userId,
     documentId,
+    // The caller identity always comes from the authenticated credential, with
+    // or without a cutover. The route never trusts a body-supplied caller.
+    callerDeviceId: device.deviceId,
     deviceId: parsed.deviceId,
     revocationId: parsed.revocationId,
     expectedActiveKeyVersion: parsed.expectedActiveKeyVersion,
     expectedRotationId: parsed.expectedRotationId,
     expectedRosterHash: parsed.expectedRosterHash,
     acknowledgeUnrecoverable: parsed.acknowledgeUnrecoverable,
-    cutover: parsed.cutover
-      ? { ...parsed.cutover, callerDeviceId: device.deviceId }
-      : null,
+    cutover: parsed.cutover,
   });
   return jsonResponse(200, revocationWire(result));
 }
@@ -561,6 +538,9 @@ async function dispatch(request, env, dependencies) {
     ownerId: admitted.session.userId,
     now,
   });
+  // A revoked or pending caller is rejected before the body is parsed, so a
+  // malformed body or an unsupported media type cannot mask the state denial.
+  requireActiveDevice(device);
 
   const context = {
     request,
