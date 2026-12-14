@@ -58,6 +58,11 @@ const WRAP_RECORD = "tanikun-e2ee-wrap-v1";
 const COUNTER_RECORD = "tanikun-e2ee-counter-v1";
 const PREFIX_RECORD = "tanikun-e2ee-prefix-v1";
 const INIT_RECORD = "tanikun-e2ee-init-v1";
+const PAIRING_RECORD = "tanikun-e2ee-pairing-v1";
+const GRANT_RECORD = "tanikun-e2ee-grant-v1";
+const APPROVAL_RECORD = "tanikun-e2ee-approval-v1";
+const CANCEL_RECORD = "tanikun-e2ee-cancel-v1";
+const RESET_RECORD = "tanikun-e2ee-reset-v1";
 const HANDLE = /^[A-Za-z0-9_-]{43}$/u;
 const DOCUMENT_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -378,6 +383,14 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     });
   }
 
+  async function clearWrap(scope, keyVersion) {
+    await write(
+      "wraps",
+      keyName(WRAP_RECORD, scope, String(keyVersion)),
+      undefined,
+    );
+  }
+
   // The epoch handle and its share claim are created exactly once, in one
   // transaction. A missing counter beside an existing claim is a lost counter,
   // never a fresh epoch.
@@ -501,6 +514,74 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     await write("grants", keyName(INIT_RECORD, scope), undefined);
   }
 
+  async function readPairingPin(scope) {
+    return (await read("grants", keyName(PAIRING_RECORD, scope))) ?? null;
+  }
+
+  async function writePairingPin(scope, record) {
+    await write("grants", keyName(PAIRING_RECORD, scope), record);
+  }
+
+  async function clearPairingPin(scope) {
+    await write("grants", keyName(PAIRING_RECORD, scope), undefined);
+  }
+
+  async function readGrant(scope, pairingId) {
+    return (
+      (await read("grants", keyName(GRANT_RECORD, scope, pairingId))) ?? null
+    );
+  }
+
+  async function writeGrant(scope, pairingId, record) {
+    await write("grants", keyName(GRANT_RECORD, scope, pairingId), record);
+  }
+
+  async function clearGrant(scope, pairingId) {
+    await write("grants", keyName(GRANT_RECORD, scope, pairingId), undefined);
+  }
+
+  async function readApproval(scope, pairingId) {
+    return (
+      (await read("grants", keyName(APPROVAL_RECORD, scope, pairingId))) ?? null
+    );
+  }
+
+  async function writeApproval(scope, pairingId, record) {
+    await write("grants", keyName(APPROVAL_RECORD, scope, pairingId), record);
+  }
+
+  async function clearApproval(scope, pairingId) {
+    await write(
+      "grants",
+      keyName(APPROVAL_RECORD, scope, pairingId),
+      undefined,
+    );
+  }
+
+  async function readCancel(scope) {
+    return (await read("grants", keyName(CANCEL_RECORD, scope))) ?? null;
+  }
+
+  async function writeCancel(scope, record) {
+    await write("grants", keyName(CANCEL_RECORD, scope), record);
+  }
+
+  async function clearCancel(scope) {
+    await write("grants", keyName(CANCEL_RECORD, scope), undefined);
+  }
+
+  async function readReset(scope) {
+    return (await read("grants", keyName(RESET_RECORD, scope))) ?? null;
+  }
+
+  async function writeReset(scope, record) {
+    await write("grants", keyName(RESET_RECORD, scope), record);
+  }
+
+  async function clearReset(scope) {
+    await write("grants", keyName(RESET_RECORD, scope), undefined);
+  }
+
   async function clearAll(scope) {
     const database = await open();
     const transaction = database.transaction(
@@ -523,6 +604,7 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     updateEpoch,
     readWrap,
     writeWrap,
+    clearWrap,
     readCounter,
     takeNonce,
     markCompromised,
@@ -531,6 +613,21 @@ export function createE2eeStore({ indexedDB, crypto, now = Date.now } = {}) {
     readPendingInit,
     writePendingInit,
     clearPendingInit,
+    readPairingPin,
+    writePairingPin,
+    clearPairingPin,
+    readGrant,
+    writeGrant,
+    clearGrant,
+    readApproval,
+    writeApproval,
+    clearApproval,
+    readCancel,
+    writeCancel,
+    clearCancel,
+    readReset,
+    writeReset,
+    clearReset,
     clearAll,
     close() {
       opening?.then((database) => database.close()).catch(() => {});
@@ -710,7 +807,11 @@ export async function sealConfirmation(
 // are derived from the DEK bytes. The returned document handle is
 // non-extractable. This path is the reload recovery path; it is also the one an
 // authorized device uses before wrapping a retained epoch for another device.
-export async function unwrapEpochRecords(
+// Recover the exact DEK bytes of one epoch from this device's own wrap. The
+// handle is intentionally extractable for one operation only: Phase 6 permits
+// re-wrapping a retained epoch into an enrollment wrap, and nothing else needs
+// raw DEK bytes. The caller must drop the reference immediately after use.
+export async function unwrapEpochDek(
   cryptoProvider,
   { documentId, keyVersion, devicePrivateKey, wrap },
 ) {
@@ -775,6 +876,7 @@ export async function unwrapEpochRecords(
     "decrypt",
   ]);
   return {
+    dekBytes,
     documentHandle,
     membershipKey: await deriveHmacKey(
       cryptoProvider,
@@ -790,6 +892,16 @@ export async function unwrapEpochRecords(
       }),
     ),
   };
+}
+
+// The reload path keeps no raw DEK bytes: only the non-extractable document
+// handle and the two derived HMAC keys survive.
+export async function unwrapEpochRecords(cryptoProvider, options) {
+  const { dekBytes: _dekBytes, ...records } = await unwrapEpochDek(
+    cryptoProvider,
+    options,
+  );
+  return records;
 }
 
 export async function encryptSessionChange(
@@ -1878,8 +1990,55 @@ export function createE2eeSession({
   }
 
   // A pending device that reaches initialization but loses to an existing key
-  // state is waiting for #209 enrollment, not recovering a key conflict.
+  // state is waiting for #209 enrollment, not recovering a key conflict. One
+  // cheap read-only pull detects an already-encrypted log before prefix staging
+  // turns that fact into `plaintext_prefix_mismatch`; a plaintext-only log still
+  // falls through to the epoch-1 compare-and-set, which answers the same
+  // question authoritatively.
   async function initializePending({ syncTransport, signal }) {
+    let incomplete = false;
+    try {
+      let cursor = 0;
+      let highWater = null;
+      let pages = 0;
+      for (;;) {
+        const peek = await syncTransport.pull(scope.documentId, {
+          after: cursor,
+          limit: 100,
+          signal,
+        });
+        if (!isRecord(peek) || !Array.isArray(peek.changes)) break;
+        if (
+          peek.changes.some(
+            (change) =>
+              change?.crypto_algorithm !== undefined &&
+              change.crypto_algorithm !== "none",
+          )
+        )
+          fail("device_pending");
+        if (peek.has_more !== true) break;
+        if (
+          !Number.isSafeInteger(peek.cursor) ||
+          !Number.isSafeInteger(peek.next_cursor) ||
+          peek.next_cursor <= cursor
+        )
+          break;
+        if (highWater === null) highWater = peek.cursor;
+        if (peek.cursor < highWater) break;
+        highWater = Math.max(highWater, peek.cursor);
+        cursor = peek.next_cursor;
+        pages += 1;
+        if (pages >= 10_000) {
+          incomplete = true;
+          break;
+        }
+      }
+    } catch (error) {
+      if (error?.code === "device_pending") throw error;
+      // A transient or malformed peek is not the decision. Initialization's
+      // own compare-and-set and read-back remain authoritative.
+    }
+    if (incomplete) fail("temporarily_unavailable");
     try {
       return await initialize({ syncTransport, signal });
     } catch (error) {

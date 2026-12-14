@@ -8,6 +8,11 @@ import {
   matchKeyStateRoute,
   readPhase6KeyStateConfig,
 } from "./key-state.mjs";
+import {
+  handlePairingRequest,
+  matchPairingRoute,
+  readPhase6PairingConfig,
+} from "./pairings.mjs";
 import { jsonResponse } from "./respond.mjs";
 import { handleSessionAuthRequest } from "./session-auth.mjs";
 import { handleSyncRequest } from "./sync.mjs";
@@ -37,6 +42,10 @@ export async function handleApiRequest(request, env, dependencies = {}) {
   // namespace, so the closed response stays indistinguishable.
   if (matchKeyStateRoute(pathname) && readPhase6KeyStateConfig(env))
     return handleKeyStateRequest(request, env, dependencies);
+  // Pairing and enrollment share the same fail-closed gate. A closed gate falls
+  // through to the active mode's ordinary unknown-route path.
+  if (matchPairingRoute(pathname) && readPhase6PairingConfig(env))
+    return handlePairingRequest(request, env, dependencies);
   // Sync owns its remaining route matching so the exact development and
   // session rejection orders stay in one place.
   return handleSyncRequest(request, env, dependencies);

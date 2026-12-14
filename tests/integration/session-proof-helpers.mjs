@@ -414,3 +414,100 @@ export async function assertHarnessCleaned(harness, port = 4300) {
   assert.deepEqual(cleanup.problems, []);
   await assertPortClosed(port);
 }
+
+/**
+ * Enroll a second real browser profile through the #209 ceremony. Both pages
+ * are signed into the same account; the new page is a pending device and the
+ * trusted page holds epoch 1. Every flow value is produced by the production
+ * browser modules and accepted by the real Worker.
+ */
+export async function enrollReplica({
+  trustedPage,
+  newPage,
+  documentId,
+  timeout = 120_000,
+}) {
+  const reserved = await newPage.evaluate(async (document) => {
+    const coordinator = globalThis.tanikunSyncShell.createEnrollment(document);
+    if (!coordinator) throw new Error("enrollment_unavailable");
+    globalThis.tanikunEnrollmentTest = coordinator;
+    return coordinator.reserveAsNewDevice();
+  }, documentId);
+  assert.match(reserved.pairingId, /^[A-Za-z0-9_-]{22}$/u);
+
+  await trustedPage.evaluate(
+    async ({ document, pairingId }) => {
+      const coordinator =
+        globalThis.tanikunSyncShell.createEnrollment(document);
+      if (!coordinator) throw new Error("enrollment_unavailable");
+      globalThis.tanikunEnrollmentTest = coordinator;
+      await coordinator.joinAsTrustedDevice(pairingId);
+    },
+    { document: documentId, pairingId: reserved.pairingId },
+  );
+
+  const deadline = Date.now() + timeout;
+  let newSas = null;
+  let trustedSas = null;
+  while (Date.now() < deadline) {
+    newSas = await newPage.evaluate(async (pairingId) => {
+      try {
+        return await globalThis.tanikunEnrollmentTest.readSas(pairingId);
+      } catch (error) {
+        return { kind: "error", code: error.code ?? "unknown" };
+      }
+    }, reserved.pairingId);
+    trustedSas = await trustedPage.evaluate(async (pairingId) => {
+      try {
+        return await globalThis.tanikunEnrollmentTest.readSas(pairingId);
+      } catch (error) {
+        return { kind: "error", code: error.code ?? "unknown" };
+      }
+    }, reserved.pairingId);
+    if (
+      newSas?.kind === "awaiting_comparison" &&
+      trustedSas?.kind === "awaiting_comparison"
+    )
+      break;
+    if (newSas?.kind === "reset" || trustedSas?.kind === "reset")
+      throw new Error("unexpected enrollment round reset");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  assert.equal(newSas?.kind, "awaiting_comparison");
+  assert.equal(trustedSas?.kind, "awaiting_comparison");
+  assert.equal(newSas.formattedCode, trustedSas.formattedCode);
+  assert.match(newSas.formattedCode, /^[0-9]{3} [0-9]{3}$/u);
+  assert.equal(newSas.transcriptBinding, trustedSas.transcriptBinding);
+
+  await newPage.evaluate(
+    (pairingId) => globalThis.tanikunEnrollmentTest.confirmCompared(pairingId),
+    reserved.pairingId,
+  );
+  await trustedPage.evaluate(
+    (pairingId) => globalThis.tanikunEnrollmentTest.confirmCompared(pairingId),
+    reserved.pairingId,
+  );
+  await trustedPage.evaluate(() =>
+    globalThis.tanikunAuthController.ensureRecentAuth(),
+  );
+  const approved = await trustedPage.evaluate(
+    (pairingId) => globalThis.tanikunEnrollmentTest.approveAsTrusted(pairingId),
+    reserved.pairingId,
+  );
+  await newPage.evaluate(
+    (pairingId) => globalThis.tanikunEnrollmentTest.downloadGrant(pairingId),
+    reserved.pairingId,
+  );
+  const activated = await newPage.evaluate(
+    (pairingId) => globalThis.tanikunEnrollmentTest.activate(pairingId),
+    reserved.pairingId,
+  );
+  assert.equal(approved.status, "approved");
+  assert.equal(activated.state, "active");
+  return {
+    pairingId: reserved.pairingId,
+    code: newSas.formattedCode,
+    binding: newSas.transcriptBinding,
+    keyVersion: activated.keyVersion,
+  };
+}

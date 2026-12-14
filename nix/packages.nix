@@ -18,6 +18,7 @@ let
       ../apps/web/public/auth-shell.js
       ../apps/web/public/auth-state.js
       ../apps/web/public/device-keys.js
+      ../apps/web/public/e2ee-enrollment.js
       ../apps/web/public/e2ee-sync.js
       ../apps/web/public/persistence-transactions.js
       ../apps/web/public/persistence.js
@@ -155,7 +156,7 @@ let
     installPhase = ''
       mkdir -p "$out/apps/api/bridges" "$out/apps/api/http" "$out/apps/api/repositories" "$out/apps/api/rate-limits" "$out/apps/api/migrations" "$out/apps/api/session" "$out/apps/api/webauthn" "$out/packages/sync-contract" "$out/_build/js/release/build/beso1225/tanikun-api"
       cp apps/api/bridges/*.mjs "$out/apps/api/bridges/"
-      cp apps/api/http/auth.mjs apps/api/http/auth-routes.mjs apps/api/http/devices.mjs apps/api/http/key-state.mjs apps/api/http/errors.mjs apps/api/http/json.mjs apps/api/http/respond.mjs apps/api/http/session-auth.mjs apps/api/http/sync.mjs apps/api/http/webauthn.mjs "$out/apps/api/http/"
+      cp apps/api/http/auth.mjs apps/api/http/auth-routes.mjs apps/api/http/devices.mjs apps/api/http/key-state.mjs apps/api/http/pairings.mjs apps/api/http/errors.mjs apps/api/http/json.mjs apps/api/http/respond.mjs apps/api/http/session-auth.mjs apps/api/http/sync.mjs apps/api/http/webauthn.mjs "$out/apps/api/http/"
       cp apps/api/repositories/*.mjs "$out/apps/api/repositories/"
       cp apps/api/rate-limits/*.mjs "$out/apps/api/rate-limits/"
       cp apps/api/session/*.mjs "$out/apps/api/session/"
