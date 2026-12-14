@@ -719,6 +719,44 @@ function revokeCallerBeforeTransaction(deviceId) {
   };
 }
 
+// Revokes the caller when the repository first reads it, which is after route
+// admission and the route's own active-state check.
+function revokeCallerOnDeviceRead(deviceId) {
+  let fired = false;
+  const sqlMatch = "FROM devices WHERE device_id = ?1 AND owner_id = ?2";
+  return {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!sql.includes(sqlMatch)) return statement;
+      return {
+        bind(...args) {
+          const bound = statement.bind(...args);
+          return {
+            first: async () => {
+              if (!fired) {
+                fired = true;
+                await env.DB.prepare(
+                  "UPDATE devices SET state = 'revoked', revoked_at = ?2, revoked_at_key_version = 1 WHERE device_id = ?1",
+                )
+                  .bind(deviceId, NOW)
+                  .run();
+              }
+              return bound.first();
+            },
+            run: () => bound.run(),
+            all: () => bound.all(),
+          };
+        },
+        first: () => statement.first(),
+        run: () => statement.run(),
+      };
+    },
+    async batch(statements) {
+      return env.DB.batch(statements);
+    },
+  };
+}
+
 // Commits a rotation when the page assembles its transition query, which is
 // after the route's first snapshot read and before its second one.
 function rotateOnTransitionRead(account, rotation) {
@@ -1403,6 +1441,83 @@ describe("Phase 6 device revocation routes", () => {
     expect(await stateFingerprint()).toEqual(before);
   });
 
+  it("reports the caller authority before the target's state", async () => {
+    const alice = await registerAccount({ idFill: 0x2c });
+    const { trusted } = await seedEpochOne(alice);
+    await addSecondMember(alice);
+    await refreshRecentAuth(alice);
+    expect(
+      (
+        await revoke(
+          alice,
+          trusted.credential,
+          await revocationBody({ target: deviceB }),
+        )
+      ).status,
+    ).toBe(200);
+    const before = await stateFingerprint();
+
+    // A new request targets the already revoked deviceB, but the caller is
+    // revoked after admission: the caller code wins over the target state.
+    const response = await call(alice, {
+      path: revocationPath(),
+      body: await revocationBody({
+        revocationId: b64url(bytes(16, 0x63)),
+        target: deviceB,
+      }),
+      device: trusted.credential,
+      environment: sessionEnv({
+        DB: revokeCallerOnDeviceRead(deviceA.device_id),
+      }),
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      error: { code: "device_revoked" },
+    });
+
+    // The injected caller revoke is the only change this request can cause.
+    const after = await stateFingerprint();
+    const { devices: beforeDevices, ...beforeRest } = before;
+    const { devices: afterDevices, ...afterRest } = after;
+    expect(afterDevices).toHaveLength(beforeDevices.length);
+    expect(afterRest).toEqual(beforeRest);
+    expect(
+      await queryFirst(
+        "SELECT state FROM devices WHERE device_id = ?1",
+        deviceA.device_id,
+      ),
+    ).toEqual({ state: "revoked" });
+  });
+
+  it("reports a removed caller before a pending target's state", async () => {
+    const alice = await registerAccount({ idFill: 0x2d });
+    await seedEpochOne(alice);
+    await addSecondMember(alice);
+    const outsider = await seedActiveDevice(alice, deviceC, 0x71);
+    const pendingTargetId = b64url(bytes(32, 0x72));
+    await createDevice({
+      owner: alice.userId,
+      device: { device_id: pendingTargetId, public_key: deviceB.public_key },
+      now: NOW,
+      credentialDigest: bytes(32, 0xf5),
+    });
+    await refreshRecentAuth(alice);
+    const before = await stateFingerprint();
+
+    // The target is pending, which used to answer device_pending; the active
+    // caller is not in the epoch, so the caller roster conflict wins.
+    const response = await revoke(
+      alice,
+      outsider.credential,
+      await revocationBody({ target: { device_id: pendingTargetId } }),
+    );
+    expect(response.status).toBe(409);
+    const body = await response.json();
+    expect(body.error.code).toBe("roster_mismatch");
+    expect(body.key_state).toBeDefined();
+    expect(await stateFingerprint()).toEqual(before);
+  });
+
   it("denies a revoked caller's pairing approval", async () => {
     const alice = await registerAccount({ idFill: 0x2a });
     const { trusted } = await seedEpochOne(alice);
@@ -1893,6 +2008,11 @@ describe("Phase 6 key-state paging", () => {
     expect(legacyBody.transitions.map((entry) => entry.to_key_version)).toEqual(
       Array.from({ length: 16 }, (_, index) => index + 2),
     );
+    // The no-query response also keeps every retained membership and
+    // confirmation: epoch 1 holds the initialized self record and epochs 2
+    // through 17 each hold the seeded 10-device roster.
+    expect(legacyBody.memberships).toHaveLength(16 * 10 + 1);
+    expect(legacyBody.confirmations).toHaveLength(16 * 10 + 1);
 
     // A full 16-epoch page with the contract's 10-device roster on every epoch
     // and the caller's wrap for each stays far under the 8 MiB response cap.

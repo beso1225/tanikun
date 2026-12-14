@@ -3141,6 +3141,40 @@ describe("revocation", () => {
     expect(await transactionalState()).toEqual(before);
   });
 
+  it("reports a revoked caller before an already revoked target", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const keyState = await liveKeyState();
+    const rosterHash = blobText(keyState.roster_hash);
+    await repository.revokeDevice({
+      ownerId,
+      documentId,
+      callerDeviceId: deviceA.device_id,
+      deviceId: deviceB.device_id,
+      revocationId: b64url(bytes(0x9f, 16)),
+      expectedActiveKeyVersion: 1,
+      expectedRotationId: "",
+      expectedRosterHash: rosterHash,
+    });
+    await revokeDeviceRow(deviceA.device_id);
+    const error = await captureError(() =>
+      repository.revokeDevice({
+        ownerId,
+        documentId,
+        callerDeviceId: deviceA.device_id,
+        deviceId: deviceB.device_id,
+        revocationId: b64url(bytes(0xa0, 16)),
+        expectedActiveKeyVersion: 1,
+        expectedRotationId: "",
+        expectedRosterHash: rosterHash,
+      }),
+    );
+    // The target is already revoked; the caller authority still wins.
+    expect(error).toMatchObject({ code: "device_revoked" });
+    expect(await countRows("e2ee_operation_ledger")).toBe(1);
+  });
+
   it("guards the last active device and keeps every key-material row", async () => {
     await seedEpochOne();
     const { repository } = await context();

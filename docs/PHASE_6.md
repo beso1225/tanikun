@@ -1499,10 +1499,12 @@ body is parsed, so a malformed body or media type cannot mask the state denial.
   `409 rotation_conflict`, or `409 roster_mismatch` for a revocation whose
   target is already revoked. A concurrent rotation loser is
   `409 rotation_conflict` with the current `key_state`; a compare-and-set
-  roster conflict is `409 roster_mismatch`, also with the current `key_state`
-  (a plain survivor-set, membership, or caller-membership mismatch does not add
-  it). A conflicting or malformed request leaves `key_state`, epochs, roster,
-  wraps, records, and pause flags byte-identical.
+  roster conflict, and an active caller that is not a member of the expected
+  epoch, are `409 roster_mismatch` with the current `key_state`. A plain
+  survivor-set, membership-set, or wrap-set mismatch raised by the transaction
+  predicate does not add the current `key_state`. A conflicting or malformed
+  request leaves `key_state`, epochs, roster, wraps, records, and pause flags
+  byte-identical.
 - Revoking the last active device is `409 last_device_revocation` unless the
   body sends `acknowledge_unrecoverable: true`; the refusal deletes nothing.
 - A second paused-only revocation while the document is paused is
@@ -1514,7 +1516,10 @@ body is parsed, so a malformed body or media type cannot mask the state denial.
   re-checks the authenticated caller's active membership in the expected epoch
   as a guard of the same D1 batch, so a caller revoked between admission and
   commit fails `device_revoked` (or `device_pending`) and an active caller that
-  is not in that epoch fails `roster_mismatch`, without any write.
+  is not in that epoch fails `roster_mismatch` with the current `key_state`,
+  without any write. The paused-only preflight resolves the same caller
+  authority before it reads the target, so a caller that lost membership never
+  receives a target-state code.
 - A closed gate is the active mode's ordinary unknown-route `404`, with the
   same Origin and CORS handling.
 

@@ -858,6 +858,32 @@ export function createE2eeTransactionRepository(db, options = {}) {
     return { device, keyState, roster };
   }
 
+  // Caller authority for a paused-only revocation, resolved before any
+  // target-state diagnosis. The expected epoch is the one the request
+  // compare-and-sets; an active caller that is not in that epoch is a roster
+  // conflict that carries the current key state, matching the rotation and
+  // cutover caller gates. The batch repeats the same predicate atomically, so
+  // a revocation landing between this read and the write still fails closed.
+  async function requireRevocationCaller({
+    ownerId,
+    documentId,
+    deviceId,
+    expectedVersion,
+    keyState,
+  }) {
+    const device = await deviceRow(ownerId, deviceId);
+    if (!device) throw new SyncError("not_found");
+    if (device.state === "revoked") throw new SyncError("device_revoked");
+    if (device.state !== "active") throw new SyncError("device_pending");
+    const membership = await read(
+      "SELECT 1 AS found FROM device_memberships WHERE document_id = ?1 AND key_version = ?2 AND device_id = ?3",
+      documentId,
+      expectedVersion,
+      deviceId,
+    );
+    if (!membership) throw conflict("roster_mismatch", keyStateWire(keyState));
+  }
+
   function snapshotRow(ownerId, documentId, pairingId) {
     return read(
       `SELECT ${snapshotColumns} FROM pairing_grant_snapshots WHERE pairing_id = ?1 AND document_id = ?2 AND owner_id = ?3`,
@@ -3733,6 +3759,18 @@ export function createE2eeTransactionRepository(db, options = {}) {
       };
       const ledgerRetry = await revocationReadBack();
       if (ledgerRetry) return ledgerRetry;
+      // The exact committed retry above wins because it returns the caller's
+      // own committed result. Every other paused-only request resolves caller
+      // authority before the target is read, so a revoked, pending, or removed
+      // caller never learns the target's state from this response.
+      if (nextRotationId === null)
+        await requireRevocationCaller({
+          ownerId,
+          documentId,
+          deviceId: actorDeviceId,
+          expectedVersion,
+          keyState,
+        });
       if (nextRotationId !== null) {
         // The document-scoped rotation identifier is shared with the standalone
         // rotation path, so one identifier can never name two transitions.

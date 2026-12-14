@@ -38,13 +38,12 @@ import { readSessionAuthConfig } from "../webauthn/config.mjs";
 import { sha256 } from "../webauthn/session-material.mjs";
 import { ApiError, STATUS_BY_CODE, methodNotAllowed } from "./errors.mjs";
 import { assertEmptyBody, readJsonBody } from "./json.mjs";
+import { assertJsonRequest, readDeviceCredential } from "./phase6-shared.mjs";
 import { jsonResponse } from "./respond.mjs";
 
 const GATE_ENV = "PHASE6_DEVICE_GATE";
 const GATE_VALUE = "enabled";
-const DEVICE_HEADER = "X-Tanikun-Device";
 const BODY_MAX_BYTES = 64 * 1024;
-const CANONICAL_TOKEN = /^[A-Za-z0-9_-]{43}$/u;
 const keyStatePath = /^\/api\/v1\/sync\/documents\/([^/]+)\/key-state$/u;
 
 // The shared Phase 6 status table; a local subset would drift from the
@@ -76,17 +75,6 @@ function requireCount(value) {
   if (!Number.isSafeInteger(value) || value < 0)
     throw new ApiError("malformed_request");
   return value;
-}
-
-async function readDeviceCredential(request) {
-  const raw = request.headers.get(DEVICE_HEADER);
-  if (raw === null || !CANONICAL_TOKEN.test(raw))
-    throw new SyncError("device_session_invalid");
-  try {
-    return decodeBase64Url(raw, 32, "device_credential");
-  } catch {
-    throw new SyncError("device_session_invalid");
-  }
 }
 
 function epochWire(record) {
@@ -520,14 +508,6 @@ async function initializeEpochOne(
     membership: result.membership ?? null,
     confirmation: result.confirmation ?? null,
   });
-}
-
-function assertJsonRequest(request) {
-  const contentType = request.headers.get("Content-Type");
-  if (contentType === null) throw new ApiError("unsupported_media_type");
-  const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
-  if (mediaType !== "application/json")
-    throw new ApiError("unsupported_media_type");
 }
 
 export function keyStateErrorResponse(error) {

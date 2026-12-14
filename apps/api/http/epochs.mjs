@@ -44,10 +44,8 @@ import { sha256 } from "../webauthn/session-material.mjs";
 import { ApiError, STATUS_BY_CODE, methodNotAllowed } from "./errors.mjs";
 import { readJsonBody } from "./json.mjs";
 import { readPhase6KeyStateConfig } from "./key-state.mjs";
+import { assertJsonRequest, readDeviceCredential } from "./phase6-shared.mjs";
 import { jsonResponse } from "./respond.mjs";
-
-const DEVICE_HEADER = "X-Tanikun-Device";
-const CANONICAL_TOKEN = /^[A-Za-z0-9_-]{43}$/u;
 
 const rotationPath = /^\/api\/v1\/sync\/documents\/([^/]+)\/rotations$/u;
 const revocationPath = /^\/api\/v1\/sync\/documents\/([^/]+)\/revocations$/u;
@@ -102,14 +100,6 @@ export function epochErrorResponse(error) {
   return jsonResponse(statusByCode[code], body, headers);
 }
 
-function assertJsonRequest(request) {
-  const contentType = request.headers.get("Content-Type");
-  if (contentType === null) throw new ApiError("unsupported_media_type");
-  const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
-  if (mediaType !== "application/json")
-    throw new ApiError("unsupported_media_type");
-}
-
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -123,17 +113,6 @@ function exactObject(value, keys) {
   )
     throw new ApiError("malformed_request");
   return value;
-}
-
-async function readDeviceCredential(request) {
-  const raw = request.headers.get(DEVICE_HEADER);
-  if (raw === null || !CANONICAL_TOKEN.test(raw))
-    throw new SyncError("device_session_invalid");
-  try {
-    return decodeBase64Url(raw, 32, "device_credential");
-  } catch {
-    throw new SyncError("device_session_invalid");
-  }
 }
 
 // Both routes are active-device-only. The credential must be current, and the
