@@ -38,19 +38,29 @@ for (const ordering of ["committed", "refresh-first", "expiry-first"]) {
     await page.addInitScript(() => {
       globalThis["__TANIKUN_SYNC_CONFIG__"] = { mode: "session", maxRetry: 0 };
     });
-    let holdNextStatus = false;
+    // Hold every status read while the gate is closed. Holding only the next
+    // read races with the sync shell's own session status client: when that
+    // request takes the hold, the refresh under test resolves its status at
+    // once and then queues a write behind the auth lock this test holds, so
+    // `await refresh` below never returns. Keeping the gate sticky makes the
+    // interruption order deterministic without weakening the assertions.
+    let holdStatus = false;
     let releaseStatus;
     const released = new Promise((resolveRelease) => {
       releaseStatus = resolveRelease;
     });
     let statusCalls = 0;
+    let signalHeldStatus;
+    const statusHeld = new Promise((resolveHeld) => {
+      signalHeldStatus = resolveHeld;
+    });
     await page.route(`${origin}/api/v1/**`, async (route) => {
       const request = route.request();
       const url = new URL(request.url());
       if (url.pathname === "/api/v1/auth/session") {
         statusCalls += 1;
-        if (holdNextStatus) {
-          holdNextStatus = false;
+        if (holdStatus) {
+          signalHeldStatus();
           await released;
         }
         await route.fulfill(json(200, active()));
@@ -87,8 +97,9 @@ for (const ordering of ["committed", "refresh-first", "expiry-first"]) {
             });
           }),
       );
-    // Hold a status response while injecting the state transition made by a 401.
-    holdNextStatus = true;
+    // Hold the status response while injecting the state transition made by a
+    // 401.
+    holdStatus = true;
     if (ordering === "expiry-first")
       await page.evaluate(() =>
         globalThis.tanikunAuthController.onSyncStatus({ code: "unauthorized" }),
@@ -99,6 +110,22 @@ for (const ordering of ["committed", "refresh-first", "expiry-first"]) {
     await page.waitForFunction(
       () => globalThis.tanikunAuthController?.state?.sessionState === "loading",
     );
+    // Prove the status read is in flight before the 401 is injected. The gate
+    // above stays closed, so the refresh cannot resolve that read early.
+    let statusTimer;
+    try {
+      await Promise.race([
+        statusHeld,
+        new Promise((_resolveHeld, reject) => {
+          statusTimer = setTimeout(
+            () => reject(new Error("the session status read was not held")),
+            10_000,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(statusTimer);
+    }
     if (ordering === "refresh-first") {
       await page.evaluate(() =>
         globalThis.tanikunAuthController.onSyncStatus({ code: "unauthorized" }),
@@ -117,6 +144,7 @@ for (const ordering of ["committed", "refresh-first", "expiry-first"]) {
       state: globalThis.tanikunAuthController?.state,
     }));
     releaseStatus();
+    holdStatus = false;
     if (ordering === "expiry-first")
       await page.evaluate(() => globalThis.releaseAuthLock());
     if (ordering === "refresh-first") {
