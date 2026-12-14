@@ -97,9 +97,18 @@ test-browser: build-web
     node --test tests/integration/browser-allocations.test.mjs
     just test-browser-built
 
+# Node runs these Chromium suites in parallel, one process per file. On the
+# 4-vCPU Linux CI runner the heaviest file (browser-sync-status, ~46s when the
+# run is healthy) reached the old 60s cap under cross-file CPU contention and
+# was cancelled, so the slow file rotated between runs. Running two files at a
+# time halves that contention, and a 120s cap keeps a slow but healthy file
+# from being cancelled. This only widens scheduling headroom: no file, test, or
+# assertion is removed. The serialized worst case measures 126s locally on an
+# 8-vCPU Mac, so the 10-minute CI step keeps a wide margin.
+
 # Test existing browser assets without requiring the source build tools.
 test-browser-built:
-    node --test --test-timeout=60000 tests/integration/browser-display.test.mjs tests/integration/browser.test.mjs tests/integration/browser-phase2.test.mjs tests/integration/browser-persistence.test.mjs tests/integration/browser-persistence-convergence.test.mjs tests/integration/browser-sync-status.test.mjs tests/integration/auth-stale-status.test.mjs tests/integration/auth-rate-status.test.mjs tests/integration/auth-stale-logout.test.mjs tests/integration/auth-credentials.test.mjs tests/integration/auth-credential-faults.test.mjs tests/integration/device-keys-browser.test.mjs tests/integration/e2ee-session-browser.test.mjs tests/integration/e2ee-enrollment-browser.test.mjs
+    node --test --test-concurrency=2 --test-timeout=120000 tests/integration/browser-display.test.mjs tests/integration/browser.test.mjs tests/integration/browser-phase2.test.mjs tests/integration/browser-persistence.test.mjs tests/integration/browser-persistence-convergence.test.mjs tests/integration/browser-sync-status.test.mjs tests/integration/auth-stale-status.test.mjs tests/integration/auth-rate-status.test.mjs tests/integration/auth-stale-logout.test.mjs tests/integration/auth-credentials.test.mjs tests/integration/auth-credential-faults.test.mjs tests/integration/device-keys-browser.test.mjs tests/integration/e2ee-session-browser.test.mjs tests/integration/e2ee-enrollment-browser.test.mjs
 
 # Verify the Phase 6 device key and E2EE IndexedDB store in Chromium. This
 # reads the source modules and needs no built page, Worker, or D1.
