@@ -1,37 +1,5 @@
 import { ALLOWED_ORIGIN } from "./auth.mjs";
-
-const statusByCode = Object.freeze({
-  malformed_request: 400,
-  unauthorized: 401,
-  origin_forbidden: 403,
-  csrf_forbidden: 403,
-  not_found: 404,
-  method_not_allowed: 405,
-  change_conflict: 409,
-  cursor_ahead: 409,
-  log_gap: 409,
-  // Phase 6 session append policy. These codes exist only in session mode;
-  // dev-bearer never runs the key-state, pause, epoch, nonce, or budget rules.
-  cutoff_conflict: 409,
-  epoch_budget_exhausted: 409,
-  epoch_superseded: 409,
-  epoch_unknown: 409,
-  key_not_initialized: 409,
-  key_state_conflict: 409,
-  nonce_reuse: 409,
-  plaintext_not_allowed: 409,
-  roster_mismatch: 409,
-  rotation_conflict: 409,
-  write_paused: 409,
-  device_revoked: 403,
-  device_session_invalid: 403,
-  recent_auth_required: 403,
-  request_too_large: 413,
-  unsupported_media_type: 415,
-  rate_limited: 429,
-  temporarily_unavailable: 503,
-  sequence_exhausted: 503,
-});
+import { STATUS_BY_CODE } from "./errors.mjs";
 
 export function jsonResponse(status, body, headers = {}) {
   return new Response(JSON.stringify(body), {
@@ -53,7 +21,7 @@ export function emptyResponse(status, headers = {}) {
 
 function syncError(error, { bearer }) {
   const code =
-    typeof error?.code === "string" && Object.hasOwn(statusByCode, error.code)
+    typeof error?.code === "string" && Object.hasOwn(STATUS_BY_CODE, error.code)
       ? error.code
       : "temporarily_unavailable";
   const body = { error: { code } };
@@ -68,7 +36,7 @@ function syncError(error, { bearer }) {
     headers.Allow = error.allow;
   if (code === "rate_limited" && Number.isSafeInteger(error?.retryAfter))
     headers["Retry-After"] = String(error.retryAfter);
-  return jsonResponse(statusByCode[code], body, headers);
+  return jsonResponse(STATUS_BY_CODE[code], body, headers);
 }
 
 export function errorResponse(error) {

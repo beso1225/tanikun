@@ -42,7 +42,7 @@ import {
 } from "../session/admission.mjs";
 import { readSessionAuthConfig } from "../webauthn/config.mjs";
 import { constantTimeEqual, sha256 } from "../webauthn/session-material.mjs";
-import { ApiError, methodNotAllowed } from "./errors.mjs";
+import { ApiError, STATUS_BY_CODE, methodNotAllowed } from "./errors.mjs";
 import { assertEmptyBody, readJsonBody } from "./json.mjs";
 import { jsonResponse } from "./respond.mjs";
 
@@ -118,27 +118,9 @@ const DEVICE_ROUTES = Object.freeze({
   }),
 });
 
-const statusByCode = Object.freeze({
-  malformed_request: 400,
-  unauthorized: 401,
-  authentication_failed: 401,
-  device_recovery_failed: 401,
-  origin_forbidden: 403,
-  csrf_forbidden: 403,
-  recent_auth_required: 403,
-  device_revoked: 403,
-  device_session_invalid: 403,
-  not_found: 404,
-  method_not_allowed: 405,
-  device_key_conflict: 409,
-  device_limit_exceeded: 409,
-  device_pending: 409,
-  credential_rotation_stale: 409,
-  request_too_large: 413,
-  unsupported_media_type: 415,
-  rate_limited: 429,
-  temporarily_unavailable: 503,
-});
+// The shared Phase 6 status table; a local subset would drift from the
+// contract when a new code is added.
+const statusByCode = STATUS_BY_CODE;
 
 // The Phase 6 device gate is fail-closed and layered on the Phase 5 session
 // configuration: session mode, a local or test app environment, the exact

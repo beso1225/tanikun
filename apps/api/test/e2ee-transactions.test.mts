@@ -2968,6 +2968,7 @@ describe("revocation", () => {
       ownerId,
       documentId,
       deviceId: deviceB.device_id,
+      callerDeviceId: deviceA.device_id,
       revocationId,
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
@@ -2978,6 +2979,7 @@ describe("revocation", () => {
       ownerId,
       documentId,
       deviceId: deviceB.device_id,
+      callerDeviceId: deviceA.device_id,
       revocationId,
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
@@ -3006,6 +3008,7 @@ describe("revocation", () => {
         ownerId,
         documentId,
         deviceId: deviceB.device_id,
+        callerDeviceId: deviceA.device_id,
         revocationId: b64url(bytes(0x9a, 16)),
         expectedActiveKeyVersion: 1,
         expectedRotationId: "",
@@ -3039,6 +3042,7 @@ describe("revocation", () => {
       ownerId,
       documentId,
       deviceId: deviceB.device_id,
+      callerDeviceId: deviceA.device_id,
       revocationId: b64url(bytes(0x9b, 16)),
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
@@ -3077,6 +3081,100 @@ describe("revocation", () => {
     });
   });
 
+  it("refuses a paused-only revocation whose caller is revoked before the batch", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const keyState = await liveKeyState();
+    const rosterHash = blobText(keyState.roster_hash);
+    const before = await transactionalState();
+    const error = await captureError(() =>
+      repositoryFor(
+        faultyDb({ beforeBatch: () => revokeDeviceRow(deviceA.device_id) }),
+      ).revokeDevice({
+        ownerId,
+        documentId,
+        callerDeviceId: deviceA.device_id,
+        deviceId: deviceB.device_id,
+        revocationId: b64url(bytes(0x9d, 16)),
+        expectedActiveKeyVersion: 1,
+        expectedRotationId: "",
+        expectedRosterHash: rosterHash,
+      }),
+    );
+    expect(error).toMatchObject({ code: "device_revoked" });
+    const after = await transactionalState();
+    expect(after.keyState).toEqual(before.keyState);
+    expect(after.epochs).toEqual(before.epochs);
+    expect(after.counts).toEqual(before.counts);
+    expect((await deviceBy(deviceB.device_id)).state).toBe("active");
+    expect(await countRows("e2ee_operation_ledger")).toBe(0);
+  });
+
+  it("rejects a paused-only revocation from an active caller outside the epoch roster", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    await createDevice({ device: deviceC, credentialDigest: bytes(0xf3, 32) });
+    await env.DB.prepare(
+      "UPDATE devices SET state = 'active', activated_at = ?2 WHERE device_id = ?1",
+    )
+      .bind(deviceC.device_id, NOW)
+      .run();
+    const keyState = await liveKeyState();
+    const rosterHash = blobText(keyState.roster_hash);
+    const before = await transactionalState();
+    const error = await captureError(() =>
+      repository.revokeDevice({
+        ownerId,
+        documentId,
+        callerDeviceId: deviceC.device_id,
+        deviceId: deviceB.device_id,
+        revocationId: b64url(bytes(0x9e, 16)),
+        expectedActiveKeyVersion: 1,
+        expectedRotationId: "",
+        expectedRosterHash: rosterHash,
+      }),
+    );
+    expect(error).toMatchObject({ code: "roster_mismatch" });
+    expect(error.keyState).toBeDefined();
+    expect(await transactionalState()).toEqual(before);
+  });
+
+  it("reports a revoked caller before an already revoked target", async () => {
+    await seedEpochOne();
+    const { repository } = await context();
+    await enrollSecondDevice(repository);
+    const keyState = await liveKeyState();
+    const rosterHash = blobText(keyState.roster_hash);
+    await repository.revokeDevice({
+      ownerId,
+      documentId,
+      callerDeviceId: deviceA.device_id,
+      deviceId: deviceB.device_id,
+      revocationId: b64url(bytes(0x9f, 16)),
+      expectedActiveKeyVersion: 1,
+      expectedRotationId: "",
+      expectedRosterHash: rosterHash,
+    });
+    await revokeDeviceRow(deviceA.device_id);
+    const error = await captureError(() =>
+      repository.revokeDevice({
+        ownerId,
+        documentId,
+        callerDeviceId: deviceA.device_id,
+        deviceId: deviceB.device_id,
+        revocationId: b64url(bytes(0xa0, 16)),
+        expectedActiveKeyVersion: 1,
+        expectedRotationId: "",
+        expectedRosterHash: rosterHash,
+      }),
+    );
+    // The target is already revoked; the caller authority still wins.
+    expect(error).toMatchObject({ code: "device_revoked" });
+    expect(await countRows("e2ee_operation_ledger")).toBe(1);
+  });
+
   it("guards the last active device and keeps every key-material row", async () => {
     await seedEpochOne();
     const { repository } = await context();
@@ -3087,6 +3185,7 @@ describe("revocation", () => {
         ownerId,
         documentId,
         deviceId: deviceA.device_id,
+        callerDeviceId: deviceA.device_id,
         revocationId: b64url(bytes(0x9c, 16)),
         expectedActiveKeyVersion: 1,
         expectedRotationId: "",
@@ -3098,6 +3197,7 @@ describe("revocation", () => {
       ownerId,
       documentId,
       deviceId: deviceA.device_id,
+      callerDeviceId: deviceA.device_id,
       revocationId: b64url(bytes(0x9c, 16)),
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
@@ -3116,6 +3216,7 @@ describe("revocation", () => {
       ownerId,
       documentId,
       deviceId: deviceA.device_id,
+      callerDeviceId: deviceA.device_id,
       revocationId: b64url(bytes(0x9c, 16)),
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
@@ -3137,6 +3238,7 @@ describe("revocation", () => {
       ownerId,
       documentId,
       deviceId: deviceB.device_id,
+      callerDeviceId: deviceA.device_id,
       revocationId: b64url(bytes(0x9d, 16)),
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
@@ -3273,6 +3375,7 @@ describe("isolation, caps, and rate limits", () => {
           ownerId,
           documentId: foreignDocumentId,
           deviceId: foreignDevice.device_id,
+          callerDeviceId: deviceA.device_id,
           revocationId: b64url(bytes(0xdb, 16)),
           expectedActiveKeyVersion: 1,
           expectedRotationId: "",
@@ -3473,19 +3576,21 @@ describe("two independent D1 clients and per-step rollback", () => {
         ownerId,
         documentId,
         deviceId: deviceB.device_id,
+        callerDeviceId: deviceA.device_id,
         revocationId: b64url(bytes(0x9e, 16)),
         expectedActiveKeyVersion: 1,
         expectedRotationId: "",
         expectedRosterHash: first.rosterHash,
       });
     }
-    for (let index = 0; index <= 7; index += 1) {
+    for (let index = 0; index <= 8; index += 1) {
       const state = await preparePausedRevocationRollback();
       const error = await captureError(() =>
         repositoryFor(faultyDb({ failAt: index })).revokeDevice({
           ownerId,
           documentId,
           deviceId: deviceB.device_id,
+          callerDeviceId: deviceA.device_id,
           revocationId: b64url(bytes(0x9e, 16)),
           expectedActiveKeyVersion: 1,
           expectedRotationId: "",
@@ -3795,6 +3900,7 @@ describe("round 2 regressions", () => {
             ownerId,
             documentId,
             deviceId: deviceB.device_id,
+            callerDeviceId: deviceA.device_id,
             revocationId: winnerId,
             expectedActiveKeyVersion: 1,
             expectedRotationId: "",
@@ -3808,6 +3914,7 @@ describe("round 2 regressions", () => {
         ownerId,
         documentId,
         deviceId: deviceB.device_id,
+        callerDeviceId: deviceA.device_id,
         revocationId: loserId,
         expectedActiveKeyVersion: 1,
         expectedRotationId: "",
@@ -3851,6 +3958,7 @@ describe("round 2 regressions", () => {
             ownerId,
             documentId,
             deviceId: deviceB.device_id,
+            callerDeviceId: deviceA.device_id,
             revocationId: b64url(bytes(0xa6, 16)),
             expectedActiveKeyVersion: 1,
             expectedRotationId: "",
@@ -3864,6 +3972,7 @@ describe("round 2 regressions", () => {
         ownerId,
         documentId,
         deviceId: deviceB.device_id,
+        callerDeviceId: deviceA.device_id,
         revocationId: loserId,
         expectedActiveKeyVersion: 1,
         expectedRotationId: "",
@@ -3902,6 +4011,7 @@ describe("round 2 regressions", () => {
             ownerId,
             documentId,
             deviceId: deviceB.device_id,
+            callerDeviceId: deviceA.device_id,
             revocationId: b64url(bytes(0xa8, 16)),
             expectedActiveKeyVersion: 1,
             expectedRotationId: "",
@@ -3915,6 +4025,7 @@ describe("round 2 regressions", () => {
         ownerId,
         documentId,
         deviceId: deviceC.device_id,
+        callerDeviceId: deviceA.device_id,
         revocationId: loserId,
         expectedActiveKeyVersion: 1,
         expectedRotationId: "",
@@ -4298,6 +4409,7 @@ describe("round 3 regressions", () => {
       ownerId,
       documentId,
       deviceId: deviceB.device_id,
+      callerDeviceId: deviceA.device_id,
       revocationId: b64url(bytes(0xd7, 16)),
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
@@ -4414,6 +4526,7 @@ describe("round 3 regressions", () => {
       ownerId,
       documentId,
       deviceId: deviceB.device_id,
+      callerDeviceId: deviceA.device_id,
       revocationId,
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
@@ -4449,6 +4562,7 @@ describe("round 3 regressions", () => {
       ownerId,
       documentId,
       deviceId: deviceB.device_id,
+      callerDeviceId: deviceA.device_id,
       revocationId: b64url(bytes(0xe4, 16)),
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
@@ -4516,6 +4630,7 @@ describe("round 3 regressions", () => {
       ownerId,
       documentId,
       deviceId: deviceB.device_id,
+      callerDeviceId: deviceA.device_id,
       revocationId: b64url(bytes(0xe7, 16)),
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
@@ -5178,6 +5293,7 @@ describe("round 3 regressions", () => {
       ownerId,
       documentId,
       deviceId: deviceB.device_id,
+      callerDeviceId: deviceA.device_id,
       revocationId: b64url(bytes(0xd4, 16)),
       expectedActiveKeyVersion: 1,
       expectedRotationId: "",
@@ -5189,6 +5305,7 @@ describe("round 3 regressions", () => {
       ownerId,
       documentId,
       deviceId: deviceA.device_id,
+      callerDeviceId: deviceA.device_id,
       revocationId: b64url(bytes(0xd5, 16)),
       expectedActiveKeyVersion: 2,
       expectedRotationId: rotationIdOne,

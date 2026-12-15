@@ -168,9 +168,24 @@ export function createKeyEnvelopeRepository(db, { now = Date.now } = {}) {
       return keyEnvelopeWire(results[1].results[0]);
     },
 
-    async listDeviceEnvelopes(ownerId, documentId, deviceId) {
+    // The default range covers every epoch. A key-state page narrows it to its
+    // own epoch range so a retained history never has to fit one response.
+    async listDeviceEnvelopes(
+      ownerId,
+      documentId,
+      deviceId,
+      { afterKeyVersion = 0, throughKeyVersion = null } = {},
+    ) {
       await ownedDocument(ownerId, documentId);
       requireDeviceId(deviceId);
+      if (!Number.isSafeInteger(afterKeyVersion) || afterKeyVersion < 0)
+        throw new SyncError("malformed_request");
+      if (
+        throughKeyVersion !== null &&
+        (!Number.isSafeInteger(throughKeyVersion) ||
+          throughKeyVersion <= afterKeyVersion)
+      )
+        throw new SyncError("malformed_request");
       const device = await db
         .prepare(
           "SELECT 1 AS found FROM devices WHERE device_id = ?1 AND owner_id = ?2",
@@ -178,12 +193,20 @@ export function createKeyEnvelopeRepository(db, { now = Date.now } = {}) {
         .bind(deviceId, ownerId)
         .first();
       if (!device) throw new SyncError("not_found");
-      const rows = await db
-        .prepare(
-          `SELECT ${envelopeColumns} FROM device_key_envelopes WHERE document_id = ?1 AND device_id = ?2 ORDER BY key_version`,
-        )
-        .bind(documentId, deviceId)
-        .all();
+      const rows =
+        throughKeyVersion === null
+          ? await db
+              .prepare(
+                `SELECT ${envelopeColumns} FROM device_key_envelopes WHERE document_id = ?1 AND device_id = ?2 AND key_version > ?3 ORDER BY key_version`,
+              )
+              .bind(documentId, deviceId, afterKeyVersion)
+              .all()
+          : await db
+              .prepare(
+                `SELECT ${envelopeColumns} FROM device_key_envelopes WHERE document_id = ?1 AND device_id = ?2 AND key_version > ?3 AND key_version <= ?4 ORDER BY key_version`,
+              )
+              .bind(documentId, deviceId, afterKeyVersion, throughKeyVersion)
+              .all();
       return rows.results.map(keyEnvelopeWire);
     },
 

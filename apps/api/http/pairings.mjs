@@ -39,14 +39,13 @@ import {
 } from "../session/admission.mjs";
 import { readSessionAuthConfig } from "../webauthn/config.mjs";
 import { sha256 } from "../webauthn/session-material.mjs";
-import { ApiError, methodNotAllowed } from "./errors.mjs";
+import { ApiError, STATUS_BY_CODE, methodNotAllowed } from "./errors.mjs";
 import { assertEmptyBody, readJsonBody } from "./json.mjs";
+import { assertJsonRequest, readDeviceCredential } from "./phase6-shared.mjs";
 import { jsonResponse } from "./respond.mjs";
 
 const GATE_ENV = "PHASE6_DEVICE_GATE";
 const GATE_VALUE = "enabled";
-const DEVICE_HEADER = "X-Tanikun-Device";
-const CANONICAL_TOKEN = /^[A-Za-z0-9_-]{43}$/u;
 const SMALL_BODY_MAX_BYTES = 16 * 1024;
 
 const collectionPath = /^\/api\/v1\/sync\/documents\/([^/]+)\/pairings$/u;
@@ -122,33 +121,9 @@ const PAIRING_ROUTES = Object.freeze({
   }),
 });
 
-const statusByCode = Object.freeze({
-  malformed_request: 400,
-  unauthorized: 401,
-  origin_forbidden: 403,
-  csrf_forbidden: 403,
-  recent_auth_required: 403,
-  device_revoked: 403,
-  device_session_invalid: 403,
-  not_found: 404,
-  method_not_allowed: 405,
-  key_state_conflict: 409,
-  roster_mismatch: 409,
-  pairing_expired: 409,
-  pairing_replayed: 409,
-  pairing_round_stale: 409,
-  attempts_exceeded: 409,
-  device_pending: 409,
-  device_key_conflict: 409,
-  device_limit_exceeded: 409,
-  key_not_initialized: 409,
-  write_paused: 409,
-  epoch_budget_exhausted: 409,
-  request_too_large: 413,
-  unsupported_media_type: 415,
-  rate_limited: 429,
-  temporarily_unavailable: 503,
-});
+// The shared Phase 6 status table; a local subset would drift from the
+// contract when a new code is added.
+const statusByCode = STATUS_BY_CODE;
 
 export function readPhase6PairingConfig(env) {
   const session = readSessionAuthConfig(env);
@@ -187,14 +162,6 @@ export function pairingErrorResponse(error) {
   if (code === "key_state_conflict" && error?.keyState)
     body.key_state = error.keyState;
   return jsonResponse(statusByCode[code], body, headers);
-}
-
-function assertJsonRequest(request) {
-  const contentType = request.headers.get("Content-Type");
-  if (contentType === null) throw new ApiError("unsupported_media_type");
-  const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
-  if (mediaType !== "application/json")
-    throw new ApiError("unsupported_media_type");
 }
 
 function isRecord(value) {
@@ -365,17 +332,6 @@ function grantWire(record) {
     manifest: bytesToBase64Url(record.manifest),
     mac: record.manifestMac,
   };
-}
-
-async function readDeviceCredential(request) {
-  const raw = request.headers.get(DEVICE_HEADER);
-  if (raw === null || !CANONICAL_TOKEN.test(raw))
-    throw new SyncError("device_session_invalid");
-  try {
-    return decodeBase64Url(raw, 32, "device_credential");
-  } catch {
-    throw new SyncError("device_session_invalid");
-  }
 }
 
 async function resolveDevice({ request, env, ownerId, now }) {

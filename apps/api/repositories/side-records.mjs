@@ -379,6 +379,39 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       return rows.results.map(membershipWire);
     },
 
+    // One query for a whole key-state page (or the whole retained history when
+    // `throughKeyVersion` is null) instead of two queries per epoch.
+    async listMembershipsBetween(
+      ownerId,
+      documentId,
+      { afterKeyVersion = 0, throughKeyVersion = null } = {},
+    ) {
+      await ownedDocument(ownerId, documentId);
+      if (!Number.isSafeInteger(afterKeyVersion) || afterKeyVersion < 0)
+        throw new SyncError("malformed_request");
+      if (
+        throughKeyVersion !== null &&
+        (!Number.isSafeInteger(throughKeyVersion) ||
+          throughKeyVersion <= afterKeyVersion)
+      )
+        throw new SyncError("malformed_request");
+      const rows =
+        throughKeyVersion === null
+          ? await db
+              .prepare(
+                `SELECT ${membershipColumns} FROM device_memberships WHERE document_id = ?1 AND key_version > ?2 ORDER BY key_version, device_id`,
+              )
+              .bind(documentId, afterKeyVersion)
+              .all()
+          : await db
+              .prepare(
+                `SELECT ${membershipColumns} FROM device_memberships WHERE document_id = ?1 AND key_version > ?2 AND key_version <= ?3 ORDER BY key_version, device_id`,
+              )
+              .bind(documentId, afterKeyVersion, throughKeyVersion)
+              .all();
+      return rows.results.map(membershipWire);
+    },
+
     async putConfirmation(
       ownerId,
       documentId,
@@ -633,6 +666,37 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
       return rows.results.map(confirmationWire);
     },
 
+    async listConfirmationsBetween(
+      ownerId,
+      documentId,
+      { afterKeyVersion = 0, throughKeyVersion = null } = {},
+    ) {
+      await ownedDocument(ownerId, documentId);
+      if (!Number.isSafeInteger(afterKeyVersion) || afterKeyVersion < 0)
+        throw new SyncError("malformed_request");
+      if (
+        throughKeyVersion !== null &&
+        (!Number.isSafeInteger(throughKeyVersion) ||
+          throughKeyVersion <= afterKeyVersion)
+      )
+        throw new SyncError("malformed_request");
+      const rows =
+        throughKeyVersion === null
+          ? await db
+              .prepare(
+                `SELECT ${confirmationColumns} FROM key_confirmations WHERE document_id = ?1 AND key_version > ?2 ORDER BY key_version, device_id`,
+              )
+              .bind(documentId, afterKeyVersion)
+              .all()
+          : await db
+              .prepare(
+                `SELECT ${confirmationColumns} FROM key_confirmations WHERE document_id = ?1 AND key_version > ?2 AND key_version <= ?3 ORDER BY key_version, device_id`,
+              )
+              .bind(documentId, afterKeyVersion, throughKeyVersion)
+              .all();
+      return rows.results.map(confirmationWire);
+    },
+
     async putTransition(ownerId, documentId, record) {
       await ownedDocument(ownerId, documentId);
       requireTransition(record);
@@ -718,6 +782,30 @@ export function createE2eeSideRecordRepository(db, { now = Date.now } = {}) {
           `SELECT ${transitionColumns} FROM epoch_transitions WHERE document_id = ?1 ORDER BY to_key_version`,
         )
         .bind(documentId)
+        .all();
+      return rows.results.map(transitionWire);
+    },
+
+    // The transitions that close the epochs in one key-state page. A transition
+    // is keyed by its destination epoch, so `to_key_version` is the page range.
+    async listTransitionPage(
+      ownerId,
+      documentId,
+      { afterKeyVersion = 0, throughKeyVersion } = {},
+    ) {
+      await ownedDocument(ownerId, documentId);
+      if (!Number.isSafeInteger(afterKeyVersion) || afterKeyVersion < 0)
+        throw new SyncError("malformed_request");
+      if (
+        !Number.isSafeInteger(throughKeyVersion) ||
+        throughKeyVersion <= afterKeyVersion
+      )
+        throw new SyncError("malformed_request");
+      const rows = await db
+        .prepare(
+          `SELECT ${transitionColumns} FROM epoch_transitions WHERE document_id = ?1 AND to_key_version > ?2 AND to_key_version <= ?3 ORDER BY to_key_version`,
+        )
+        .bind(documentId, afterKeyVersion, throughKeyVersion)
         .all();
       return rows.results.map(transitionWire);
     },

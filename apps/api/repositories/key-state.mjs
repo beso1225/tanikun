@@ -307,6 +307,34 @@ export function createKeyStateRepository(db, { now = Date.now } = {}) {
       return rows.results.map(epochRecord);
     },
 
+    // Ascending key-state page. One extra row is read so `hasMore` needs no
+    // second count query. A closed epoch stays readable and immutable; only the
+    // active epoch changes, so the route pins (active_key_version, rotation_id,
+    // roster_hash, pause flags) around the page reads and aborts on a mismatch.
+    async listEpochPage(
+      ownerId,
+      documentId,
+      { afterKeyVersion = 0, limit } = {},
+    ) {
+      await ownedDocument(ownerId, documentId);
+      if (!Number.isSafeInteger(afterKeyVersion) || afterKeyVersion < 0)
+        throw new SyncError("malformed_request");
+      if (!Number.isSafeInteger(limit) || limit < 1)
+        throw new SyncError("malformed_request");
+      const rows = await db
+        .prepare(
+          `SELECT e.* FROM document_epochs e JOIN documents d ON d.id = e.document_id WHERE e.document_id = ?1 AND d.owner_id = ?2 AND e.key_version > ?3 ORDER BY e.key_version LIMIT ?4`,
+        )
+        .bind(documentId, ownerId, afterKeyVersion, limit + 1)
+        .all();
+      const records = rows.results.map(epochRecord);
+      const hasMore = records.length > limit;
+      return {
+        epochs: hasMore ? records.slice(0, limit) : records,
+        hasMore,
+      };
+    },
+
     // Epoch-1 initialization. Exactly one compare-and-set can commit. The CAS
     // requires the owned document's last_seq to equal the submitted cutoff, no
     // existing key state, and no AES change row, and it verifies the insert with

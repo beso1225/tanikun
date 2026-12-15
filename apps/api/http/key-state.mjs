@@ -16,6 +16,7 @@ import {
   requireDocumentId,
 } from "../../../packages/sync-contract/contract.mjs";
 import {
+  E2EE_LIMITS,
   decodeBase64Url,
   validateEpochConfirmation,
   validateKeyEnvelope,
@@ -35,37 +36,19 @@ import {
 } from "../session/admission.mjs";
 import { readSessionAuthConfig } from "../webauthn/config.mjs";
 import { sha256 } from "../webauthn/session-material.mjs";
-import { ApiError, methodNotAllowed } from "./errors.mjs";
+import { ApiError, STATUS_BY_CODE, methodNotAllowed } from "./errors.mjs";
 import { assertEmptyBody, readJsonBody } from "./json.mjs";
+import { assertJsonRequest, readDeviceCredential } from "./phase6-shared.mjs";
 import { jsonResponse } from "./respond.mjs";
 
 const GATE_ENV = "PHASE6_DEVICE_GATE";
 const GATE_VALUE = "enabled";
-const DEVICE_HEADER = "X-Tanikun-Device";
 const BODY_MAX_BYTES = 64 * 1024;
-const CANONICAL_TOKEN = /^[A-Za-z0-9_-]{43}$/u;
 const keyStatePath = /^\/api\/v1\/sync\/documents\/([^/]+)\/key-state$/u;
 
-const statusByCode = Object.freeze({
-  malformed_request: 400,
-  unauthorized: 401,
-  origin_forbidden: 403,
-  csrf_forbidden: 403,
-  recent_auth_required: 403,
-  device_revoked: 403,
-  device_session_invalid: 403,
-  device_key_conflict: 409,
-  not_found: 404,
-  method_not_allowed: 405,
-  key_state_conflict: 409,
-  cutoff_conflict: 409,
-  key_not_initialized: 409,
-  change_conflict: 409,
-  request_too_large: 413,
-  unsupported_media_type: 415,
-  rate_limited: 429,
-  temporarily_unavailable: 503,
-});
+// The shared Phase 6 status table; a local subset would drift from the
+// contract when a new code is added.
+const statusByCode = STATUS_BY_CODE;
 
 export function matchKeyStateRoute(pathname) {
   if (typeof pathname !== "string") return null;
@@ -92,17 +75,6 @@ function requireCount(value) {
   if (!Number.isSafeInteger(value) || value < 0)
     throw new ApiError("malformed_request");
   return value;
-}
-
-async function readDeviceCredential(request) {
-  const raw = request.headers.get(DEVICE_HEADER);
-  if (raw === null || !CANONICAL_TOKEN.test(raw))
-    throw new SyncError("device_session_invalid");
-  try {
-    return decodeBase64Url(raw, 32, "device_credential");
-  } catch {
-    throw new SyncError("device_session_invalid");
-  }
 }
 
 function epochWire(record) {
@@ -197,7 +169,11 @@ async function dispatch(request, env, dependencies) {
   });
 
   requireDocumentId(route.documentId);
-  if (url.search !== "") throw new ApiError("malformed_request");
+  // The GET page owns its cursor query; initialization accepts none. The query
+  // is request shape, so it is validated before document ownership and device
+  // policy, exactly as the pre-paging route validated its empty query.
+  if (isPost && url.search !== "") throw new ApiError("malformed_request");
+  const page = isPost ? null : parseKeyStatePage(url);
   const ownerId = admitted.session.userId;
   const now = (dependencies.now ?? Date.now)();
 
@@ -223,6 +199,7 @@ async function dispatch(request, env, dependencies) {
       documentId: route.documentId,
       device,
       now,
+      page,
     });
   }
   return initializeEpochOne(request, env, dependencies, {
@@ -238,7 +215,7 @@ async function readKeyState(
   request,
   env,
   dependencies,
-  { ownerId, documentId, device, now },
+  { ownerId, documentId, device, now, page },
 ) {
   await assertEmptyBody(request);
 
@@ -251,27 +228,81 @@ async function readKeyState(
   const sideRecords = createE2eeSideRecordRepository(env.DB, {
     now: () => now,
   });
-  const [keyState, epochs, wraps, memberships, confirmations, transitions] =
-    await Promise.all([
-      keyStateRepository.readKeyState(ownerId, documentId),
-      keyStateRepository.listEpochs(ownerId, documentId),
+  // The cursor pins the authenticated chain identity. Epoch and transition rows
+  // change only through a rotation, and the roster only through an enrollment
+  // or revocation; both write the key state in the same batch. Reading the
+  // snapshot before and after the page therefore bounds a concurrent commit:
+  // a change between the reads is an explicit abort, never a torn chain.
+  const keyState = await keyStateRepository.readKeyState(ownerId, documentId);
+  if (
+    page.paged &&
+    page.snapshot !== null &&
+    !matchesSnapshot(page.snapshot, keyState)
+  )
+    throw keyStateConflict(keyState);
+
+  let epochs;
+  let hasMore = false;
+  let wraps = [];
+  let memberships = [];
+  let confirmations = [];
+  let transitions = [];
+  if (!page.paged) {
+    // The legacy no-query read: every retained epoch, the caller's wraps, and
+    // every transition in one response, exactly as before paging existed.
+    epochs = await keyStateRepository.listEpochs(ownerId, documentId);
+    [wraps, transitions, memberships, confirmations] = await Promise.all([
       envelopeRepository.listDeviceEnvelopes(
         ownerId,
         documentId,
         device.deviceId,
       ),
-      readAllMemberships(sideRecords, keyStateRepository, ownerId, documentId),
-      readAllConfirmations(
-        sideRecords,
-        keyStateRepository,
-        ownerId,
-        documentId,
-      ),
       sideRecords.listTransitions(ownerId, documentId),
+      sideRecords.listMembershipsBetween(ownerId, documentId),
+      sideRecords.listConfirmationsBetween(ownerId, documentId),
     ]);
+  } else {
+    ({ epochs, hasMore } = await keyStateRepository.listEpochPage(
+      ownerId,
+      documentId,
+      { afterKeyVersion: page.after, limit: page.limit },
+    ));
+    if (epochs.length > 0) {
+      const lastVersion = epochs[epochs.length - 1].keyVersion;
+      [wraps, transitions, memberships, confirmations] = await Promise.all([
+        envelopeRepository.listDeviceEnvelopes(
+          ownerId,
+          documentId,
+          device.deviceId,
+          { afterKeyVersion: page.after, throughKeyVersion: lastVersion },
+        ),
+        sideRecords.listTransitionPage(ownerId, documentId, {
+          afterKeyVersion: page.after,
+          throughKeyVersion: lastVersion,
+        }),
+        sideRecords.listMembershipsBetween(ownerId, documentId, {
+          afterKeyVersion: page.after,
+          throughKeyVersion: lastVersion,
+        }),
+        sideRecords.listConfirmationsBetween(ownerId, documentId, {
+          afterKeyVersion: page.after,
+          throughKeyVersion: lastVersion,
+        }),
+      ]);
+    }
+  }
   const document = await changeCursor(env.DB, ownerId, documentId);
+  const current = await keyStateRepository.readKeyState(ownerId, documentId);
+  if (!sameSnapshot(pinOf(keyState), pinOf(current)))
+    throw keyStateConflict(current);
+  const lastVersion =
+    epochs.length > 0
+      ? epochs[epochs.length - 1].keyVersion
+      : page.paged
+        ? page.after
+        : 0;
   const body = {
-    key_state: keyState,
+    key_state: current,
     cursor: document,
     caller: { device_id: device.deviceId, state: device.state },
     epochs: epochs.map(epochWire),
@@ -280,8 +311,16 @@ async function readKeyState(
     confirmations,
     transitions,
   };
-  // #208 has exactly one epoch. #210 owns epoch paging; keep the unchanged
-  // ADR-0013 response cap as a defensive bound in the meantime.
+  if (page.paged)
+    body.page = {
+      after_key_version: lastVersion,
+      limit: page.limit,
+      next: hasMore
+        ? nextCursor(lastVersion, page.limit, pinOf(current))
+        : null,
+      has_more: hasMore,
+    };
+  // A page keeps the unchanged ADR-0013 response cap as a defensive bound.
   if (
     new TextEncoder().encode(JSON.stringify(body)).length >
     SYNC_LIMITS.maxResponseBytes
@@ -298,39 +337,134 @@ async function changeCursor(db, ownerId, documentId) {
   return row ? row.last_seq : null;
 }
 
-async function epochVersions(keyStateRepository, ownerId, documentId) {
-  const epochs = await keyStateRepository.listEpochs(ownerId, documentId);
-  return epochs.map((epoch) => epoch.keyVersion);
+function keyStateConflict(keyState) {
+  const error = new SyncError("key_state_conflict");
+  if (keyState) error.keyState = keyState;
+  return error;
 }
 
-async function readAllMemberships(
-  sideRecords,
-  keyStateRepository,
-  ownerId,
-  documentId,
-) {
-  const versions = await epochVersions(keyStateRepository, ownerId, documentId);
-  const records = [];
-  for (const keyVersion of versions)
-    records.push(
-      ...(await sideRecords.listMemberships(ownerId, documentId, keyVersion)),
-    );
-  return records;
+// The chain identity a page pins. Server write time, append counters, and the
+// plaintext cutoff are not part of it: they either never move after epoch 1 or
+// are per-epoch statistics that no client uses to accept a page.
+function pinOf(keyState) {
+  if (!keyState) return null;
+  return [
+    keyState.active_key_version,
+    keyState.rotation_id,
+    keyState.roster_hash,
+    keyState.write_paused ? 1 : 0,
+    keyState.pending_cutover ? 1 : 0,
+  ];
 }
 
-async function readAllConfirmations(
-  sideRecords,
-  keyStateRepository,
-  ownerId,
-  documentId,
-) {
-  const versions = await epochVersions(keyStateRepository, ownerId, documentId);
-  const records = [];
-  for (const keyVersion of versions)
-    records.push(
-      ...(await sideRecords.listConfirmations(ownerId, documentId, keyVersion)),
-    );
-  return records;
+function sameSnapshot(left, right) {
+  if (left === null && right === null) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+function matchesSnapshot(snapshot, keyState) {
+  return sameSnapshot(snapshot, pinOf(keyState));
+}
+
+function encodeSnapshot(pin) {
+  return [
+    "v1",
+    String(pin[0]),
+    pin[1],
+    pin[2],
+    String(pin[3]),
+    String(pin[4]),
+  ].join(".");
+}
+
+const POSITIVE_INTEGER = /^[1-9][0-9]*$/u;
+const COUNT_INTEGER = /^(0|[1-9][0-9]*)$/u;
+const FLAG = /^[01]$/u;
+
+function canonicalDigestText(value, field) {
+  if (typeof value !== "string") throw new ApiError("malformed_request");
+  try {
+    decodeBase64Url(value, 32, field);
+  } catch {
+    throw new ApiError("malformed_request");
+  }
+  return value;
+}
+
+// The snapshot token is `v1.<epoch>.<rotation_id>.<roster_hash>.<paused>.<pending>`.
+// Rotation id is empty for epoch 1 and a 16-byte canonical token afterwards.
+function decodeSnapshot(text) {
+  const parts = text.split(".");
+  if (parts.length !== 6 || parts[0] !== "v1")
+    throw new ApiError("malformed_request");
+  if (!POSITIVE_INTEGER.test(parts[1])) throw new ApiError("malformed_request");
+  const version = Number(parts[1]);
+  if (!Number.isSafeInteger(version) || version < 1)
+    throw new ApiError("malformed_request");
+  if (version === 1) {
+    if (parts[2] !== "") throw new ApiError("malformed_request");
+  } else if (typeof parts[2] !== "string" || parts[2].length === 0) {
+    throw new ApiError("malformed_request");
+  } else {
+    try {
+      decodeBase64Url(parts[2], 16, "rotation_id");
+    } catch {
+      throw new ApiError("malformed_request");
+    }
+  }
+  const rosterHash = canonicalDigestText(parts[3], "roster_hash");
+  if (!FLAG.test(parts[4]) || !FLAG.test(parts[5]))
+    throw new ApiError("malformed_request");
+  return [version, parts[2], rosterHash, Number(parts[4]), Number(parts[5])];
+}
+
+function parseKeyStatePage(url) {
+  // An empty query keeps the legacy full response so an existing client that
+  // reads `epochs` and `wraps` directly keeps working beyond 16 epochs. Paging
+  // applies only when the client sends at least one cursor parameter.
+  const keys = [...url.searchParams.keys()];
+  if (keys.length === 0)
+    return { paged: false, after: 0, limit: null, snapshot: null };
+  const values = new Map();
+  for (const [key, value] of url.searchParams) {
+    if (
+      (key !== "after_key_version" && key !== "limit" && key !== "snapshot") ||
+      values.has(key)
+    )
+      throw new ApiError("malformed_request");
+    values.set(key, value);
+  }
+  const readInteger = (name, fallback) => {
+    if (!values.has(name)) return fallback;
+    const raw = values.get(name);
+    if (!COUNT_INTEGER.test(raw)) throw new ApiError("malformed_request");
+    const number = Number(raw);
+    if (!Number.isSafeInteger(number)) throw new ApiError("malformed_request");
+    return number;
+  };
+  const after = readInteger("after_key_version", 0);
+  const limit = readInteger("limit", E2EE_LIMITS.maxEpochPage);
+  if (limit < 1 || limit > E2EE_LIMITS.maxEpochPage)
+    throw new ApiError("malformed_request");
+  const snapshot = values.has("snapshot")
+    ? decodeSnapshot(values.get("snapshot"))
+    : null;
+  // A continuation without its pinned chain cannot be verified, so it is a
+  // malformed request rather than an unverified page.
+  if (snapshot === null && after > 0) throw new ApiError("malformed_request");
+  return { paged: true, after, limit, snapshot };
+}
+
+function nextCursor(lastVersion, limit, pin) {
+  const params = new URLSearchParams();
+  params.set("after_key_version", String(lastVersion));
+  params.set("limit", String(limit));
+  params.set("snapshot", encodeSnapshot(pin));
+  return params.toString();
 }
 
 async function initializeEpochOne(
@@ -374,14 +508,6 @@ async function initializeEpochOne(
     membership: result.membership ?? null,
     confirmation: result.confirmation ?? null,
   });
-}
-
-function assertJsonRequest(request) {
-  const contentType = request.headers.get("Content-Type");
-  if (contentType === null) throw new ApiError("unsupported_media_type");
-  const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
-  if (mediaType !== "application/json")
-    throw new ApiError("unsupported_media_type");
 }
 
 export function keyStateErrorResponse(error) {
